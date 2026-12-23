@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
@@ -29,7 +30,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new WarehouseService(dbProvider);
 
-  router.get('/owner-pool', requirePermission('warehouses:manage'), async (req: Request, res: Response, next) => {
+  router.get('/owner-pool', requirePermission('warehouses:edit'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.getOwnerInventoryPool(req.tenant!.organizationId, req.auth!.userId);
       res.json({ success: true, data });
@@ -38,7 +39,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
     }
   });
 
-  router.get('/', requirePermission('inventory:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission(...PICKER_PERMISSIONS.warehouses), async (req: Request, res: Response, next) => {
     try {
       const includeInactive = req.query.includeInactive === 'true';
       const data = await service.listWarehouses(req.tenant!.organizationId, includeInactive);
@@ -50,7 +51,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('warehouses:manage'),
+    requirePermission('warehouses:create'),
     validateBody(createWarehouseSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -68,7 +69,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('warehouses:manage'),
+    requirePermission('warehouses:edit'),
     validateBody(updateWarehouseSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -87,7 +88,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
 
   router.delete(
     '/:id',
-    requirePermission('warehouses:manage'),
+    requirePermission('warehouses:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const wh = await service.archiveWarehouse(
@@ -104,7 +105,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/links',
-    requirePermission('warehouses:manage'),
+    requirePermission('warehouses:edit'),
     validateBody(linkInventorySchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -123,7 +124,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
 
   router.delete(
     '/:id/links/:businessId',
-    requirePermission('warehouses:manage'),
+    requirePermission('warehouses:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const result = await service.unlinkInventoryFromBusiness(
@@ -141,7 +142,7 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id/stock',
-    requirePermission('inventory:view'),
+    requirePermission('warehouses:view', 'stock:view'),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema.parse(req.query);

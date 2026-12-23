@@ -9,7 +9,8 @@
 2. Fill in:
    - `DATABASE_URL`: PostgreSQL connection string (from Supabase Project Settings -> Database).
    - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`: from Supabase Project Settings -> API.
-   - `JWT_SECRET` & `APP_ENCRYPTION_KEY`: random 32+ character secrets.
+   - `JWT_SECRET`: a random 32+ character secret. The API refuses to start in production with a default or short `JWT_SECRET`.
+   - `OTP_PROVIDER`: `mock_onscreen` shows the login OTP on screen. Demo use only; add an SMS provider before real customers use it.
    - `AUTH_EMAIL_VERIFICATION_REQUIRED`: `false` for local development (requires **Supabase Dashboard → Authentication → Sign In / Providers → Email → Confirm email → OFF**); `true` (enforced) in `NODE_ENV=production`.
 3. Never commit `.env` or expose `SUPABASE_SERVICE_ROLE_KEY` in `frontend/`.
 

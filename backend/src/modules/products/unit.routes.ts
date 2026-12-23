@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { ProductService } from './product.service.js';
@@ -14,7 +15,7 @@ export function createUnitRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ProductService(dbProvider);
 
-  router.get('/', requirePermission('products:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission(...PICKER_PERMISSIONS.products), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listUnits(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -39,7 +40,7 @@ export function createUnitRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     validateBody(unitSchema.partial().extend({ isActive: z.boolean().optional() })),
     async (req: Request, res: Response, next) => {
       try {

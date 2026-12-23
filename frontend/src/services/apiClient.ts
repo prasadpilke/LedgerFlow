@@ -27,6 +27,11 @@ export class ApiClientError extends Error {
   }
 }
 
+/** The server's own explanation, or undefined when the failure was not an API error. */
+export function apiErrorMessage(err: unknown): string | undefined {
+  return err instanceof ApiClientError ? err.message : undefined;
+}
+
 let activeOrganizationId: string | null = null;
 
 export function setApiOrganizationId(orgId: string | null): void {

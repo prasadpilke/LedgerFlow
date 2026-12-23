@@ -19,6 +19,7 @@ import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { PurchaseService } from '../purchases/purchase.service.js';
+import { assertProductsAccessible } from '../products/productAccess.js';
 
 export interface CreateGoodsReceiptInput {
   supplierId: string;
@@ -139,7 +140,7 @@ export class GoodsReceiptService {
         .from(goodsReceiptItems)
         .innerJoin(products, eq(products.id, goodsReceiptItems.productId))
         .leftJoin(productVariants, eq(productVariants.id, goodsReceiptItems.variantId))
-        .where(eq(goodsReceiptItems.goodsReceiptId, grnId));
+        .where(and(eq(goodsReceiptItems.organizationId, organizationId), eq(goodsReceiptItems.goodsReceiptId, grnId)));
 
       const [linkedBill] = await tx
         .select({ id: purchases.id, purchaseNumber: purchases.purchaseNumber })
@@ -201,7 +202,7 @@ export class GoodsReceiptService {
         const poItems = await tx
           .select()
           .from(purchaseOrderItems)
-          .where(eq(purchaseOrderItems.purchaseOrderId, po.id));
+          .where(and(eq(purchaseOrderItems.organizationId, organizationId), eq(purchaseOrderItems.purchaseOrderId, po.id)));
         poItemMap = new Map(poItems.map((i) => [i.id, i]));
       }
 
@@ -209,6 +210,8 @@ export class GoodsReceiptService {
         input.warehouseId ||
         poRow?.warehouseId ||
         (await this.inventoryService.getDefaultWarehouseId(tx, organizationId));
+      await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'write');
+      await assertProductsAccessible(tx, organizationId, input.items);
 
       const receiptDate = input.receiptDate || todayIsoDate();
       const grnNumber = await nextSequentialNumber(tx, {
@@ -257,7 +260,7 @@ export class GoodsReceiptService {
             .set({
               receivedQuantity: round4(dec(poItem.receivedQuantity).plus(totalHandled)),
             })
-            .where(eq(purchaseOrderItems.id, poItem.id));
+            .where(and(eq(purchaseOrderItems.organizationId, organizationId), eq(purchaseOrderItems.id, poItem.id)));
         }
 
         let batchId: string | null = null;
@@ -315,7 +318,7 @@ export class GoodsReceiptService {
         const refreshedPoItems = await tx
           .select()
           .from(purchaseOrderItems)
-          .where(eq(purchaseOrderItems.purchaseOrderId, poRow.id));
+          .where(and(eq(purchaseOrderItems.organizationId, organizationId), eq(purchaseOrderItems.purchaseOrderId, poRow.id)));
 
         const allReceived = refreshedPoItems.every((i) =>
           dec(i.receivedQuantity).gte(dec(i.orderedQuantity)),
@@ -326,7 +329,7 @@ export class GoodsReceiptService {
             status: allReceived ? 'received' : 'partially_received',
             updatedAt: new Date(),
           })
-          .where(eq(purchaseOrders.id, poRow.id));
+          .where(and(eq(purchaseOrders.organizationId, organizationId), eq(purchaseOrders.id, poRow.id)));
       }
 
       let linkedBill = null;
@@ -402,7 +405,7 @@ export class GoodsReceiptService {
       const grnItems = await tx
         .select()
         .from(goodsReceiptItems)
-        .where(eq(goodsReceiptItems.goodsReceiptId, grnId));
+        .where(and(eq(goodsReceiptItems.organizationId, organizationId), eq(goodsReceiptItems.goodsReceiptId, grnId)));
 
       const billItems = grnItems
         .filter((i) => Number(i.receivedQuantity) > 0)

@@ -38,11 +38,10 @@ import {
   ChartCard,
   ENTERPRISE_CHART_PALETTE,
   EnterpriseChartTooltip,
-  formatInrTooltip,
 } from '../../../components/charts/ChartCard';
 import { useAuth } from '../../../providers/AuthProvider';
 import { apiClient } from '../../../services/apiClient';
-import { formatCurrency, todayIso } from '../../../utils/format';
+import { formatWholeRupees, formatCurrency, todayIso } from '../../../utils/format';
 
 export type AnalyticsRange = '7d' | '30d' | '90d' | 'fy' | 'custom';
 
@@ -444,7 +443,7 @@ export function VisualAnalyticsTab() {
               <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.gridStroke} horizontal={false} />
               <XAxis
                 type="number"
-                tickFormatter={(v) => formatInrTooltip(v)}
+                tickFormatter={(v) => formatWholeRupees(v)}
                 tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
               />
               <YAxis
@@ -500,7 +499,7 @@ export function VisualAnalyticsTab() {
           title="GST vs. Non-GST Sales Split"
           subtitle={
             d
-              ? `CGST ${formatInrTooltip(d.gstSplit.cgst)} · SGST ${formatInrTooltip(d.gstSplit.sgst)} · IGST ${formatInrTooltip(d.gstSplit.igst)}`
+              ? `CGST ${formatWholeRupees(d.gstSplit.cgst)} · SGST ${formatWholeRupees(d.gstSplit.sgst)} · IGST ${formatWholeRupees(d.gstSplit.igst)}`
               : undefined
           }
           periodBadge={periodLabel}

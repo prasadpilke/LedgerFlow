@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
 import { Decimal } from 'decimal.js';
 import {
   businessInventories,
@@ -20,6 +20,7 @@ import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
 import { dec, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
+import { accessibleProductFilter, assertProductsAccessible } from '../products/productAccess.js';
 
 export type MovementType =
   | 'opening_stock'
@@ -187,7 +188,7 @@ export class InventoryService {
         minStockLevel: products.minStockLevel,
       })
       .from(products)
-      .where(eq(products.id, input.productId))
+      .where(and(eq(products.id, input.productId), accessibleProductFilter(input.organizationId)))
       .limit(1);
 
     if (!prod) {
@@ -584,7 +585,13 @@ export class InventoryService {
       const [prod] = await tx
         .select()
         .from(products)
-        .where(and(eq(products.id, input.productId), isNull(products.deletedAt)))
+        .where(
+          and(
+            eq(products.id, input.productId),
+            accessibleProductFilter(organizationId),
+            isNull(products.deletedAt),
+          ),
+        )
         .limit(1);
 
       if (!prod) {
@@ -718,6 +725,9 @@ export class InventoryService {
       quantityReceived: string | number | Decimal;
     },
   ) {
+    await this.assertWarehouseAccess(tx, input.organizationId, input.warehouseId, 'write');
+    await assertProductsAccessible(tx, input.organizationId, [input]);
+
     const [existing] = await tx
       .select()
       .from(productBatches)

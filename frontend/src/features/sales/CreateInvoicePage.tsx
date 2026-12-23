@@ -6,7 +6,9 @@ import { useNavigate } from 'react-router-dom';
 import {
   QuickAddCustomerModal,
   QuickAddProductModal,
+  QuickAddTermsDrawer,
   QuickAddWarehouseModal,
+  type TermsTemplate,
 } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader } from '../../components/ui/Card';
@@ -17,7 +19,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product, Warehouse } from '../../types/api';
 import { formatCurrency, formatNumber, hasSellingPrice, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -105,13 +107,20 @@ export function CreateInvoicePage() {
     queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
+  const [termsOpen, setTermsOpen] = useState(false);
+  const termsQ = useQuery({
+    queryKey: ['terms-templates', activeOrg?.organizationId],
+    queryFn: () => apiClient.get<{ items: TermsTemplate[] }>('/terms-templates'),
+  });
+  const savedTerms = termsQ.data?.items ?? [];
+
   const productsList = mergeCreated(productsQ.data?.items, extraProducts);
   const customersList = mergeCreated(customersQ.data?.items, extraCustomers);
   const warehousesList = mergeCreated(warehousesQ.data, extraWarehouses);
 
-  const canAddCustomer = hasPermission('customers:manage');
+  const canAddCustomer = hasPermission('customers:create');
   const canAddProduct = hasPermission('products:create');
-  const canAddWarehouse = hasPermission('warehouses:manage');
+  const canAddWarehouse = hasPermission('warehouses:create');
 
   const gstEnabled = Boolean(activeOrg?.gstRegistered);
   const isInterState = Boolean(
@@ -409,7 +418,7 @@ export function CreateInvoicePage() {
       navigate(`/sales/invoices/${res.invoice.id}`);
     },
     onError: (err) => {
-      const msg = err instanceof ApiClientError ? err.message : (err as Error).message;
+      const msg = apiErrorMessage(err) ?? (err as Error).message;
       showToast('error', 'Could not create invoice', msg);
     },
   });
@@ -741,6 +750,20 @@ export function CreateInvoicePage() {
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Thank you for your business"
             />
+            <Select
+              label="Saved Terms"
+              value={savedTerms.find((t) => t.body === termsAndConditions)?.id ?? ''}
+              onChange={(e) => setTermsAndConditions(savedTerms.find((t) => t.id === e.target.value)?.body ?? '')}
+              addNewLabel="Add Terms"
+              onAddNew={() => setTermsOpen(true)}
+            >
+              <option value="">None</option>
+              {savedTerms.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.title}
+                </option>
+              ))}
+            </Select>
             <Textarea
               label="Terms & Conditions (Printed)"
               value={termsAndConditions}
@@ -888,6 +911,11 @@ export function CreateInvoicePage() {
           </div>
         </div>
       </Modal>
+      <QuickAddTermsDrawer
+        open={termsOpen}
+        onClose={() => setTermsOpen(false)}
+        onCreated={(t) => setTermsAndConditions(t.body)}
+      />
       <QuickAddCustomerModal
         open={custQuickOpen}
         onClose={() => setCustQuickOpen(false)}

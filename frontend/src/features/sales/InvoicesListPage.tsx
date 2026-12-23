@@ -104,7 +104,7 @@ export function InvoicesListPage() {
         title="Sales Invoices"
         subtitle="Manage bills, GST invoices, and customer payment statuses"
         actions={
-          hasPermission('sales:create') && (
+          hasPermission('invoices:create') && (
             <Link to="/sales/new">
               <Button>
                 <FilePlus2 className="h-4 w-4" />

@@ -28,7 +28,7 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new TransferService(dbProvider);
 
-  router.get('/', requirePermission('inventory:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('warehouse_transfers:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({ status: z.string().optional() })
@@ -42,7 +42,7 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('transfers:manage'),
+    requirePermission('warehouse_transfers:create'),
     validateBody(createTransferSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -60,7 +60,7 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('inventory:view'),
+    requirePermission('warehouse_transfers:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getTransferById(
@@ -76,7 +76,7 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/dispatch',
-    requirePermission('transfers:manage'),
+    requirePermission('warehouse_transfers:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.dispatchTransfer(
@@ -93,7 +93,7 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/receive',
-    requirePermission('transfers:manage'),
+    requirePermission('warehouse_transfers:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.receiveTransfer(
@@ -110,7 +110,7 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/cancel',
-    requirePermission('transfers:manage'),
+    requirePermission('warehouse_transfers:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.cancelTransfer(

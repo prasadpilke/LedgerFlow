@@ -8,7 +8,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { SalesInvoice } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 
@@ -33,7 +33,7 @@ interface EwayRow {
 }
 
 export function EwayDispatchPage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -67,7 +67,7 @@ export function EwayDispatchPage() {
       showToast('success', 'E-Waybill generated');
       setModalOpen(false);
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   const downloadEwbJson = (row: EwayRow) => {
@@ -86,10 +86,12 @@ export function EwayDispatchPage() {
         title="E-Way Dispatch"
         subtitle="Generate NIC E-Waybill records from finalized Invoices or Dispatch Challans with transporter & vehicle logs"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            Generate E-Waybill
-          </Button>
+          hasPermission('invoices:edit', 'delivery_challans:edit') && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              Generate E-Waybill
+            </Button>
+          )
         }
       />
 

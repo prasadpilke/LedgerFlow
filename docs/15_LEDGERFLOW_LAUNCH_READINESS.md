@@ -21,7 +21,7 @@
 ### Frontend & SEO
 - [LoginPage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/auth/LoginPage.tsx) — Clean `Email Address or Employee ID` login field + contextual optional `Business Name` field, keeping password-manager autocomplete and visibility toggle.
 - [PublicLayout.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/layouts/PublicLayout.tsx) — Wide 5-group **Features Mega Menu** (with pointer/click pin state), **Industries** dropdown, Light/Dark toggle, shared header/footer, Legal links (`/privacy`, `/terms`), and scroll-to-top + `#anchor` smooth navigation.
-- [ProductPreview.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/components/public/ProductPreview.tsx) — Large illustrative multi-warehouse, tax, and role-guard preview card in Hero.
+- [HeroShowcase.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/components/public/landing/HeroShowcase.tsx) — Interactive hero panel: Create Bill, Live Stock and WhatsApp Share tabs that share one sample bill.
 - [DocumentShowcase.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/components/public/DocumentShowcase.tsx) — Interactive 3-column showcase (`Selector` / `Details & Benefits` / `Structured Sheet Preview`) for all **10 implemented LedgerFlow documents**.
 - [HomePage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/HomePage.tsx) — Redesigned substantial Hero, `DocumentShowcase`, `One Connected Business Workflow` flow diagram, 5 grouped Feature Card sections, 10 Industries cards, Transparent Pricing preview, and CTA.
 - [IndustriesPage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/IndustriesPage.tsx), [FeaturesPage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/FeaturesPage.tsx), [WhyLedgerFlowPage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/WhyLedgerFlowPage.tsx), [PricingPage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/PricingPage.tsx), [PartnersPage.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/PartnersPage.tsx), [LegalPages.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/pages/public/LegalPages.tsx) — Dedicated routes with dynamic SEO metadata (`usePageSeo`).
@@ -51,7 +51,7 @@
 ---
 
 ## 6. Public Website Sections Implemented
-1. Substantial Hero (`Everything Your Business Needs. One Connected Platform.`) + interactive-style `ProductPreview` (`Products`, `Warehouses`, `Team EMP-0002`, `Stock Movements`, `GST Split & Role Guard`).
+1. Substantial Hero (`Everything Your Business Needs. One Connected Platform.`) + interactive `HeroShowcase` (`Products`, `Warehouses`, `Team EMP-0002`, `Stock Movements`, `GST Split & Role Guard`).
 2. 5-Column **Features Mega Menu** in sticky header (`Inventory Management`, `Sales & Billing`, `Purchase Management`, `Finance & Reporting`, `Team & Business`).
 3. Interactive 3-Column **Document Showcase** (`Every Business Document. One Connected Workflow.`).
 4. Visual **One Connected Business Workflow** (`Purchase Order -> Goods Receipt -> Inventory Update -> Sales Invoice -> Payment -> Reports`).
@@ -99,7 +99,7 @@
 
 ## 11. Remaining Blockers & External Deployment Actions Required
 1. **Production Environment Variables**:
-   - Set `NODE_ENV=production`, `AUTH_EMAIL_VERIFICATION_REQUIRED=true`, `COOKIE_SECURE=true`, HTTPS `FRONTEND_URL`/`BACKEND_URL`, and ensure `DEMO_DATA_ENABLED=false` (enforced by startup validation).
+   - Set `NODE_ENV=production`, `AUTH_EMAIL_VERIFICATION_REQUIRED=true`, `COOKIE_SECURE=true`, HTTPS `FRONTEND_URL`, and ensure `DEMO_DATA_ENABLED=false` (enforced by startup validation).
    - Optionally populate `PUBLIC_CONTACT_EMAIL`, `PUBLIC_CONTACT_PHONE`, and `PUBLIC_CONTACT_LOCATION` in production env so Footer contact details render.
 2. **Pre-Launch Demo Data Cleanup**:
    - Run `npm run db:clean:demo` before production launch so `Hardware Shop Demo` (`is_demo = true`) is removed cleanly.

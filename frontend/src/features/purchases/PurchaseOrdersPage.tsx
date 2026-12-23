@@ -18,7 +18,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Product, Supplier, Warehouse } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -55,7 +55,9 @@ export function PurchaseOrdersPage() {
   const { showToast } = useToast();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const canManage = hasPermission('purchases:manage');
+  const canCreate = hasPermission('purchase_orders:create');
+  const canManage = hasPermission('purchase_orders:edit');
+  const canReceive = hasPermission('goods_receipts:create');
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
@@ -142,7 +144,7 @@ export function PurchaseOrdersPage() {
       showToast('success', 'Purchase order created');
     },
     onError: (err) => {
-      showToast('error', 'Failed to create PO', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to create PO', apiErrorMessage(err));
     },
   });
 
@@ -155,7 +157,7 @@ export function PurchaseOrdersPage() {
       showToast('success', `Purchase order ${vars.status}`);
     },
     onError: (err) => {
-      showToast('error', 'Status update failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Status update failed', apiErrorMessage(err));
     },
   });
 
@@ -178,7 +180,7 @@ export function PurchaseOrdersPage() {
             <Eye className="w-3.5 h-3.5 mr-1" />
             View
           </Button>
-          {canManage && ['approved', 'ordered', 'partially_received'].includes(p.status) && (
+          {canReceive && ['approved', 'ordered', 'partially_received'].includes(p.status) && (
             <Button
               size="sm"
               variant="primary"
@@ -199,7 +201,7 @@ export function PurchaseOrdersPage() {
         title="Purchase Orders"
         subtitle="Create supplier purchase orders, submit for approval, and receive stock via GRNs"
         actions={
-          canManage ? (
+          canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
               <Plus className="w-4 h-4 mr-1.5" />
               New Purchase Order
@@ -261,7 +263,7 @@ export function PurchaseOrdersPage() {
               onChange={(e) => setSupplierId(e.target.value)}
               addNewLabel="Add New Supplier"
               onAddNew={
-                hasPermission('suppliers:manage')
+                hasPermission('vendors:create')
                   ? (q) => {
                       setSupInitialName(q);
                       setSupQuickOpen(true);
@@ -282,7 +284,7 @@ export function PurchaseOrdersPage() {
               onChange={(e) => setWarehouseId(e.target.value)}
               addNewLabel="Add New Warehouse"
               onAddNew={
-                hasPermission('warehouses:manage')
+                hasPermission('warehouses:create')
                   ? (q) => {
                       setWhInitialName(q);
                       setWhQuickOpen(true);

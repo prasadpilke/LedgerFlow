@@ -5,13 +5,14 @@ import { QuickAddCustomerModal } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, PaymentRecord, SalesInvoice } from '../../types/api';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -118,8 +119,10 @@ export function CustomerPaymentsPage() {
       setBaseAmount('');
       setRefNo('');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
+
+  useCreateParam(() => setModalOpen(true));
 
   const customerRows = (paymentsQ.data?.items ?? []).filter((p) => p.partyType === 'customer');
 
@@ -129,10 +132,12 @@ export function CustomerPaymentsPage() {
         title="Customer Receipts & Refunds"
         subtitle="Record incoming receipts, customer refunds, and TDS entries reflected in party ledgers"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            {tab === 'receipts' ? 'Record Receipt' : tab === 'refunds' ? 'Issue Refund' : 'Record TDS Entry'}
-          </Button>
+          hasPermission('payment_receipts:create') && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              {tab === 'receipts' ? 'Record Receipt' : tab === 'refunds' ? 'Issue Refund' : 'Record TDS Entry'}
+            </Button>
+          )
         }
       />
 
@@ -251,7 +256,7 @@ export function CustomerPaymentsPage() {
         </Card>
       )}
 
-      <Modal
+      <SlideOverDrawer
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={tab === 'receipts' ? 'Record Customer Receipt' : tab === 'refunds' ? 'Issue Customer Refund' : 'Record TDS Entry'}
@@ -263,7 +268,7 @@ export function CustomerPaymentsPage() {
             onChange={(e) => setCustomerId(e.target.value)}
             addNewLabel="Add New Customer"
             onAddNew={
-              hasPermission('customers:manage')
+              hasPermission('customers:create')
                 ? (q) => {
                     setCustInitialName(q);
                     setCustQuickOpen(true);
@@ -322,14 +327,14 @@ export function CustomerPaymentsPage() {
           )}
 
           <Input label="Notes" value={notes} onChange={(e) => setNotes(e.target.value)} />
-          <div className="flex justify-end gap-2 pt-2">
+          <DrawerFooter>
             <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
             <Button isLoading={savePaymentMutation.isPending} onClick={() => savePaymentMutation.mutate()}>
               Save Entry
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
 
       <QuickAddCustomerModal
         open={custQuickOpen}

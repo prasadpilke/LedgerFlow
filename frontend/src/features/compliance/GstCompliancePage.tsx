@@ -8,7 +8,7 @@ import { Input } from '../../components/ui/Input';
 import { Textarea } from '../../components/ui/Textarea';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 
 export function GstCompliancePage() {
@@ -103,7 +103,7 @@ export function GstCompliancePage() {
       qc.invalidateQueries({ queryKey: ['gstr-portal'] });
       showToast('success', `Imported ${res.importedCount} GSTR-${tab.toUpperCase()} rows`);
     },
-    onError: (e) => showToast('error', 'Import failed', e instanceof ApiClientError ? e.message : 'Invalid CSV or JSON format'),
+    onError: (e) => showToast('error', 'Import failed', apiErrorMessage(e) ?? 'Invalid CSV or JSON format'),
   });
 
   const renderMatchBadge = (status: string) => {

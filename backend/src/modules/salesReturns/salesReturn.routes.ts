@@ -31,7 +31,7 @@ export function createSalesReturnRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new SalesReturnService(dbProvider);
 
-  router.get('/', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('credit_notes:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({ customerId: z.string().uuid().optional() })
@@ -45,7 +45,7 @@ export function createSalesReturnRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('sales_returns:manage'),
+    requirePermission('credit_notes:create'),
     validateBody(createReturnSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -63,7 +63,7 @@ export function createSalesReturnRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('sales:view'),
+    requirePermission('credit_notes:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getSalesReturnById(
@@ -84,7 +84,7 @@ export function createCreditNoteRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new SalesReturnService(dbProvider);
 
-  router.get('/', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('credit_notes:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({ status: z.string().optional(), customerId: z.string().uuid().optional() })
@@ -98,7 +98,7 @@ export function createCreditNoteRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/apply',
-    requirePermission('sales_returns:manage'),
+    requirePermission('credit_notes:edit'),
     validateBody(applyCreditNoteSchema),
     async (req: Request, res: Response, next) => {
       try {

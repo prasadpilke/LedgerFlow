@@ -31,7 +31,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ExpenseService(dbProvider);
 
-  router.get('/categories', requirePermission('expenses:manage'), async (req: Request, res: Response, next) => {
+  router.get('/categories', requirePermission('expenses:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listCategories(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -42,7 +42,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/categories',
-    requirePermission('expenses:manage'),
+    requirePermission('expenses:create'),
     validateBody(createCategorySchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -58,7 +58,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
     },
   );
 
-  router.get('/summary', requirePermission('expenses:manage'), async (req: Request, res: Response, next) => {
+  router.get('/summary', requirePermission('expenses:view'), async (req: Request, res: Response, next) => {
     try {
       const q = z
         .object({ fromDate: z.string().optional(), toDate: z.string().optional() })
@@ -70,7 +70,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
     }
   });
 
-  router.get('/', requirePermission('expenses:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('expenses:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({
@@ -89,7 +89,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('expenses:manage'),
+    requirePermission('expenses:create'),
     validateBody(createExpenseSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -107,7 +107,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/approve',
-    requirePermission('approvals:manage'),
+    requirePermission('approvals:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.approveExpense(
@@ -124,7 +124,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/pay',
-    requirePermission('expenses:manage'),
+    requirePermission('expenses:edit'),
     validateBody(payExpenseSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -143,7 +143,7 @@ export function createExpenseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/cancel',
-    requirePermission('expenses:manage'),
+    requirePermission('expenses:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.cancelExpense(

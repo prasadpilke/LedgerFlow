@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Download, Landmark, Lock, Plus, Printer, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Badge } from '../../components/ui/Badge';
+import { QuickAddBankAccountDrawer } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
@@ -9,7 +10,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Supplier } from '../../types/api';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 
@@ -221,19 +222,12 @@ export function PartyLedgersPage() {
 // ---------------------------------------------------------------------------
 
 export function BankAccountsPage() {
-  const { activeOrg } = useAuth();
-  const { showToast } = useToast();
+  const { activeOrg, hasPermission } = useAuth();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
 
   const [selectedId, setSelectedId] = useState<string>('');
   const [modalOpen, setModalOpen] = useState(false);
-  const [accountName, setAccountName] = useState('');
-  const [accountType, setAccountType] = useState<'bank' | 'cash' | 'upi'>('bank');
-  const [bankName, setBankName] = useState('');
-  const [accountNumber, setAccountNumber] = useState('');
-  const [ifscCode, setIfscCode] = useState('');
-  const [openingBalance, setOpeningBalance] = useState('0');
 
   const accountsQ = useQuery({
     queryKey: ['bank-accounts', activeOrg?.organizationId],
@@ -274,24 +268,6 @@ export function BankAccountsPage() {
     enabled: Boolean(activeId),
   });
 
-  const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/books/bank-accounts', {
-        accountName,
-        accountType,
-        bankName,
-        accountNumber,
-        ifscCode,
-        openingBalance: Number(openingBalance || 0),
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['bank-accounts'] });
-      showToast('success', 'Bank/Cash account added');
-      setModalOpen(false);
-    },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
-  });
-
   const reconcileMutation = useMutation({
     mutationFn: (tx: { type: 'payment' | 'expense' | 'journal'; id: string; reconciled: boolean }) =>
       apiClient.post('/books/bank-reconciliations', {
@@ -309,10 +285,12 @@ export function BankAccountsPage() {
         title="Bank Accounts"
         subtitle="Manage bank, cash, and UPI accounts with linked transactions and 1-click reconciliation"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            Add Bank / Cash Account
-          </Button>
+          hasPermission('bank_accounts:create') && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              Add Bank / Cash Account
+            </Button>
+          )
         }
       />
 
@@ -375,6 +353,7 @@ export function BankAccountsPage() {
                   <td className="px-4 py-2.5 text-right">
                     <Button
                       size="sm"
+                      disabled={!hasPermission('bank_accounts:edit')}
                       variant={isRec ? 'secondary' : 'primary'}
                       onClick={() =>
                         reconcileMutation.mutate({
@@ -402,32 +381,7 @@ export function BankAccountsPage() {
         </table>
       </Card>
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Add Bank / Cash Account">
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
-            <Input label="Account Name" value={accountName} onChange={(e) => setAccountName(e.target.value)} placeholder="HDFC Current A/c" />
-            <Select label="Account Type" value={accountType} onChange={(e) => setAccountType(e.target.value as 'bank' | 'cash' | 'upi')}>
-              <option value="bank">Bank Account</option>
-              <option value="cash">Cash Account</option>
-              <option value="upi">UPI Wallet</option>
-            </Select>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <Input label="Bank Name" value={bankName} onChange={(e) => setBankName(e.target.value)} />
-            <Input label="Account Number" value={accountNumber} onChange={(e) => setAccountNumber(e.target.value)} />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <Input label="IFSC Code" value={ifscCode} onChange={(e) => setIfscCode(e.target.value.toUpperCase())} />
-            <Input label="Opening Balance" type="number" step="0.01" value={openingBalance} onChange={(e) => setOpeningBalance(e.target.value)} />
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button disabled={!accountName} isLoading={createMutation.isPending} onClick={() => createMutation.mutate()}>
-              Save Account
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      <QuickAddBankAccountDrawer open={modalOpen} onClose={() => setModalOpen(false)} />
     </div>
   );
 }
@@ -437,7 +391,7 @@ export function BankAccountsPage() {
 // ---------------------------------------------------------------------------
 
 export function AccountDirectoryPage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
 
@@ -472,7 +426,7 @@ export function AccountDirectoryPage() {
       setCode('');
       setName('');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (
@@ -481,10 +435,12 @@ export function AccountDirectoryPage() {
         title="Account Directory"
         subtitle="Pre-seeded Indian Chart of Accounts (Assets, Liabilities, Income, Expenses, Equity) + custom sub-accounts"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            Add Sub-Account
-          </Button>
+          hasPermission('books:create') && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              Add Sub-Account
+            </Button>
+          )
         }
       />
 
@@ -552,7 +508,7 @@ export function AccountDirectoryPage() {
 // ---------------------------------------------------------------------------
 
 export function JournalVouchersPage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -610,7 +566,7 @@ export function JournalVouchersPage() {
       showToast('success', 'Journal voucher posted');
       setModalOpen(false);
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (
@@ -619,10 +575,12 @@ export function JournalVouchersPage() {
         title="Journal Vouchers"
         subtitle="Double-entry accounting vouchers enforcing Total Debit === Total Credit"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            New Journal Voucher
-          </Button>
+          hasPermission('books:create') && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              New Journal Voucher
+            </Button>
+          )
         }
       />
 
@@ -788,7 +746,7 @@ export function PeriodLockPage() {
       qc.invalidateQueries({ queryKey: ['org-period-lock'] });
       showToast('success', 'Accounting period lock updated');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (

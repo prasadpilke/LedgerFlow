@@ -44,7 +44,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
   const service = new SalesExtensionsService(dbProvider);
 
   // Auto-Billing
-  router.get('/recurring', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/recurring', requirePermission('recurring_job_work:view'), async (req: Request, res: Response, next) => {
     try {
       const items = await service.listRecurring(req.tenant!.organizationId);
       res.json({ success: true, data: { items } });
@@ -55,7 +55,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
 
   router.post(
     '/recurring',
-    requirePermission('sales:create'),
+    requirePermission('recurring_job_work:create'),
     validateBody(createRecurringSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -71,7 +71,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     },
   );
 
-  router.patch('/recurring/:id', requirePermission('sales:create'), async (req: Request, res: Response, next) => {
+  router.patch('/recurring/:id', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
     try {
       const status = z.enum(['active', 'paused', 'completed']).parse(req.body.status);
       const data = await service.updateRecurringStatus(
@@ -85,7 +85,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     }
   });
 
-  router.post('/recurring/:id/run', requirePermission('sales:create'), async (req: Request, res: Response, next) => {
+  router.post('/recurring/:id/run', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.runRecurringSchedule(
         req.tenant!.organizationId,
@@ -98,7 +98,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     }
   });
 
-  router.post('/recurring/process-due', requirePermission('sales:create'), async (req: Request, res: Response, next) => {
+  router.post('/recurring/process-due', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.processDueSchedules(req.tenant!.organizationId, req.auth!.userId);
       res.json({ success: true, data });
@@ -108,7 +108,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
   });
 
   // Job Work Orders
-  router.get('/job-work', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/job-work', requirePermission('recurring_job_work:view'), async (req: Request, res: Response, next) => {
     try {
       const items = await service.listJobWork(req.tenant!.organizationId);
       res.json({ success: true, data: { items } });
@@ -119,7 +119,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
 
   router.post(
     '/job-work',
-    requirePermission('sales:create'),
+    requirePermission('recurring_job_work:create'),
     validateBody(createJobWorkSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -135,7 +135,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     },
   );
 
-  router.patch('/job-work/:id', requirePermission('sales:create'), async (req: Request, res: Response, next) => {
+  router.patch('/job-work/:id', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
     try {
       const status = z.enum(['open', 'in_process', 'completed', 'cancelled']).parse(req.body.status);
       const data = await service.updateJobWorkStatus(
@@ -150,7 +150,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
   });
 
   // E-Invoice Hub
-  router.get('/e-invoice', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/e-invoice', requirePermission('invoices:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listEInvoices(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -159,7 +159,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     }
   });
 
-  router.get('/e-invoice/:id/json', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/e-invoice/:id/json', requirePermission('invoices:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.getNicEInvoiceJson(req.tenant!.organizationId, String(req.params.id));
       res.json({ success: true, data });
@@ -168,7 +168,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     }
   });
 
-  router.post('/e-invoice/:id/irn', requirePermission('sales:create'), async (req: Request, res: Response, next) => {
+  router.post('/e-invoice/:id/irn', requirePermission('invoices:edit'), async (req: Request, res: Response, next) => {
     try {
       const body = z
         .object({

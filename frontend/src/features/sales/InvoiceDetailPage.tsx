@@ -6,12 +6,14 @@ import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { salesDocPermission } from '../../lib/salesDocAccess';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { SalesInvoice, SalesInvoiceItem } from '../../types/api';
 import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
 
@@ -82,7 +84,7 @@ export function InvoiceDetailPage() {
       showToast('success', 'Invoice finalized and stock updated');
     },
     onError: (err) => {
-      showToast('error', 'Finalize failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Finalize failed', apiErrorMessage(err));
     },
   });
 
@@ -102,7 +104,7 @@ export function InvoiceDetailPage() {
       setPayModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Payment failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Payment failed', apiErrorMessage(err));
     },
   });
 
@@ -114,7 +116,7 @@ export function InvoiceDetailPage() {
       setCancelModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Cancellation failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Cancellation failed', apiErrorMessage(err));
     },
   });
 
@@ -161,7 +163,7 @@ export function InvoiceDetailPage() {
                   businessName={org?.name}
                   currency={currency}
                 />
-                {inv.status === 'draft' && hasPermission('sales:create') && (
+                {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'create'), salesDocPermission(inv.docType, 'edit')) && (
                   <Button onClick={() => finalizeMutation.mutate()} isLoading={finalizeMutation.isPending}>
                     <CheckCircle className="h-4 w-4" />
                     Finalize Invoice
@@ -169,7 +171,7 @@ export function InvoiceDetailPage() {
                 )}
                 {(inv.status === 'finalized' || inv.status === 'partially_paid') &&
                   Number(inv.balanceDue) > 0 &&
-                  hasPermission('payments:manage') && (
+                  hasPermission('payment_receipts:create') && (
                     <Button
                       onClick={() => {
                         setPayAmount(inv.balanceDue);
@@ -180,7 +182,7 @@ export function InvoiceDetailPage() {
                       Record Payment
                     </Button>
                   )}
-                {inv.status !== 'draft' && inv.status !== 'cancelled' && hasPermission('sales_returns:manage') && (
+                {inv.status !== 'draft' && inv.status !== 'cancelled' && hasPermission('credit_notes:create') && (
                   <Link
                     to={`/sales/returns?invoiceId=${inv.id}`}
                     className="inline-flex items-center gap-1.5 h-[38px] px-4 rounded-md border border-line-strong bg-surface text-ink text-sm font-medium hover:bg-surface-subtle"
@@ -188,7 +190,7 @@ export function InvoiceDetailPage() {
                     Sales Return
                   </Link>
                 )}
-                {inv.status !== 'cancelled' && hasPermission('sales:cancel') && (
+                {inv.status !== 'cancelled' && hasPermission(salesDocPermission(inv.docType, 'delete')) && (
                   <Button variant="danger" onClick={() => setCancelModal(true)}>
                     <Ban className="h-4 w-4" />
                     Cancel Invoice
@@ -448,7 +450,7 @@ export function InvoiceDetailPage() {
         </Card>
       )}
 
-      <Modal open={payModal} onClose={() => setPayModal(false)} title="Record Customer Payment">
+      <SlideOverDrawer open={payModal} onClose={() => setPayModal(false)} title="Record Customer Payment">
         <div className="space-y-4">
           <Input
             label="Amount"
@@ -473,16 +475,16 @@ export function InvoiceDetailPage() {
             value={payRef}
             onChange={(e) => setPayRef(e.target.value)}
           />
-          <div className="flex justify-end gap-2">
+          <DrawerFooter>
             <Button variant="secondary" onClick={() => setPayModal(false)}>
               Cancel
             </Button>
             <Button onClick={() => payMutation.mutate()} isLoading={payMutation.isPending}>
               Record Payment
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
 
       <Modal open={cancelModal} onClose={() => setCancelModal(false)} title="Cancel Invoice">
         <div className="space-y-4">

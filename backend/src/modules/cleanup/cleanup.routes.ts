@@ -15,7 +15,7 @@ export function createCleanupRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new CleanupService(dbProvider);
 
-  router.get('/duplicates', requirePermission('settings:manage'), async (req: Request, res: Response, next) => {
+  router.get('/duplicates', requirePermission('settings:edit'), async (req: Request, res: Response, next) => {
     try {
       const raw = typeof req.query.type === 'string' ? req.query.type : 'products';
       const type: CleanupEntityType =
@@ -29,7 +29,7 @@ export function createCleanupRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/merge',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(mergeSchema),
     async (req: Request, res: Response, next) => {
       try {

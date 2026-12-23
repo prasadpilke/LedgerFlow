@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { ForbiddenError } from '../../utils/errors.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import type { PermissionCode } from '../organizations/constants.js';
 import { PaymentService } from './payment.service.js';
 
 const createPaymentSchema = z.object({
@@ -37,24 +39,39 @@ const createTdsSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 
+function canAccessPayments(
+  req: Request,
+  partyType: 'customer' | 'supplier',
+  action: 'view' | 'create',
+): boolean {
+  const code: PermissionCode = `${partyType === 'customer' ? 'payment_receipts' : 'payments_made'}:${action}`;
+  return req.tenant!.isOwner || req.tenant!.permissions.has(code);
+}
+
 export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new PaymentService(dbProvider);
 
   router.get(
     '/',
-    requirePermission('payments:manage'),
+    requirePermission('payment_receipts:view', 'payments_made:view'),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
           .extend({
+            partyType: z.enum(['customer', 'supplier']).optional(),
             direction: z.enum(['incoming', 'outgoing']).optional(),
             paymentMethod: z.string().optional(),
             fromDate: z.string().optional(),
             toDate: z.string().optional(),
           })
           .parse(req.query);
-        const data = await service.listPayments(req.tenant!.organizationId, q);
+        // Customer money needs the receipts permission, supplier money the payments-made one.
+        const allowed = (['customer', 'supplier'] as const).filter((t) =>
+          canAccessPayments(req, t, 'view'),
+        );
+        const partyTypes = q.partyType ? allowed.filter((t) => t === q.partyType) : allowed;
+        const data = await service.listPayments(req.tenant!.organizationId, { ...q, partyTypes });
         res.json({ success: true, data });
       } catch (err) {
         next(err);
@@ -64,10 +81,13 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('payments:manage'),
+    requirePermission('payment_receipts:create', 'payments_made:create'),
     validateBody(createPaymentSchema),
     async (req: Request, res: Response, next) => {
       try {
+        if (!canAccessPayments(req, req.body.partyType, 'create')) {
+          throw new ForbiddenError('Insufficient permissions to record this payment');
+        }
         const headerIdem = req.headers['idempotency-key'];
         const idempotencyKey =
           req.body.idempotencyKey || (typeof headerIdem === 'string' ? headerIdem : undefined);
@@ -88,7 +108,7 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
     },
   );
 
-  router.get('/tds', requirePermission('payments:manage'), async (req: Request, res: Response, next) => {
+  router.get('/tds', requirePermission('payments_made:view', 'payment_receipts:view'), async (req: Request, res: Response, next) => {
     try {
       const direction =
         req.query.direction === 'payable' || req.query.direction === 'receivable'
@@ -103,7 +123,7 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/tds',
-    requirePermission('payments:manage'),
+    requirePermission('payments_made:create', 'payment_receipts:create'),
     validateBody(createTdsSchema),
     async (req: Request, res: Response, next) => {
       try {

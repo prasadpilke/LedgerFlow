@@ -5,11 +5,14 @@ import { users } from './schema.js';
 import type { DatabaseProvider } from '../providers/interfaces.js';
 
 export const SUPER_ADMIN_EMAIL = 'admin21@ledgeflow.in';
-const DEFAULT_SUPER_ADMIN_SECRET = 'ledgerflow@2026%#';
 
 export async function ensureSuperAdminSeeded(dbProvider: DatabaseProvider): Promise<void> {
   const email = (process.env.SUPER_ADMIN_EMAIL || SUPER_ADMIN_EMAIL).trim().toLowerCase();
-  const rawPassword = process.env.SUPER_ADMIN_PASSWORD || DEFAULT_SUPER_ADMIN_SECRET;
+  const rawPassword = process.env.SUPER_ADMIN_PASSWORD;
+  if (!rawPassword) {
+    logger.warn('SUPER_ADMIN_PASSWORD is not set, so the Super Admin account was left as it is');
+    return;
+  }
   const hash = await bcrypt.hash(rawPassword, 10);
 
   await dbProvider.transaction(async (tx) => {

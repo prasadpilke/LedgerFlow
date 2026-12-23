@@ -17,7 +17,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Product, Supplier, Warehouse } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -66,7 +66,8 @@ export function GoodsReceiptsPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const canManage = hasPermission('purchases:manage');
+  const canCreate = hasPermission('goods_receipts:create');
+  const canCreateBill = hasPermission('purchase_bills:create');
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
@@ -96,11 +97,11 @@ export function GoodsReceiptsPage() {
 
   useEffect(() => {
     const qPo = searchParams.get('poId');
-    if (qPo && canManage) {
+    if (qPo && canCreate) {
       setPurchaseOrderId(qPo);
       setCreateOpen(true);
     }
-  }, [searchParams, canManage]);
+  }, [searchParams, canCreate]);
 
   const listQ = useQuery({
     queryKey: ['goods-receipts', page, search],
@@ -199,7 +200,7 @@ export function GoodsReceiptsPage() {
       showToast('success', 'Goods receipt posted & stock updated');
     },
     onError: (err) => {
-      showToast('error', 'GRN failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'GRN failed', apiErrorMessage(err));
     },
   });
 
@@ -213,7 +214,7 @@ export function GoodsReceiptsPage() {
       navigate(`/purchases/${bill.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Bill creation failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Bill creation failed', apiErrorMessage(err));
     },
   });
 
@@ -244,7 +245,7 @@ export function GoodsReceiptsPage() {
         title="Goods Receipts (GRN)"
         subtitle="Receive supplier shipments into warehouses, record damaged quantities & batch/expiry details"
         actions={
-          canManage ? (
+          canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
               <Plus className="w-4 h-4 mr-1.5" />
               Record Goods Receipt
@@ -286,7 +287,7 @@ export function GoodsReceiptsPage() {
               onChange={(e) => setSupplierId(e.target.value)}
               addNewLabel="Add New Supplier"
               onAddNew={
-                hasPermission('suppliers:manage')
+                hasPermission('vendors:create')
                   ? (q) => {
                       setSupInitialName(q);
                       setSupQuickOpen(true);
@@ -307,7 +308,7 @@ export function GoodsReceiptsPage() {
               onChange={(e) => setWarehouseId(e.target.value)}
               addNewLabel="Add New Warehouse"
               onAddNew={
-                hasPermission('warehouses:manage')
+                hasPermission('warehouses:create')
                   ? (q) => {
                       setWhInitialName(q);
                       setWhQuickOpen(true);
@@ -529,7 +530,7 @@ export function GoodsReceiptsPage() {
               </table>
             </div>
 
-            {canManage && !detailQ.data.linkedBill && (
+            {canCreateBill && !detailQ.data.linkedBill && (
               <div className="flex justify-end">
                 <Button
                   size="sm"

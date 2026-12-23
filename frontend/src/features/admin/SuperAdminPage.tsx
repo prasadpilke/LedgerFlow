@@ -18,8 +18,8 @@ import { Card, PageHeader, StatCard } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
-import { formatDate } from '../../utils/format';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
+import { formatDateTime, formatDate } from '../../utils/format';
 import { SuperAdminProfitTab } from './SuperAdminProfitTab';
 
 export type AdminSection = 'overview' | 'profit-share' | 'owners' | 'activity';
@@ -186,7 +186,7 @@ export function SuperAdminPage({ section }: { section: AdminSection }) {
       showToast('success', 'Account status updated');
     },
     onError: (err) => {
-      showToast('error', 'Action failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Action failed', apiErrorMessage(err));
     },
   });
 
@@ -477,7 +477,7 @@ export function SuperAdminPage({ section }: { section: AdminSection }) {
                       <Badge variant={ev.status === 'active' ? 'success' : 'danger'}>{ev.status}</Badge>
                     </td>
                     <td className="px-4 py-2.5 text-xs text-ink-secondary">
-                      {new Date(ev.timestamp).toLocaleString()}
+                      {formatDateTime(ev.timestamp)}
                     </td>
                   </tr>
                 ))}

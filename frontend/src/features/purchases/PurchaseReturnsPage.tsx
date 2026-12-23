@@ -9,10 +9,11 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 
@@ -62,7 +63,8 @@ export function PurchaseReturnsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canReturn = hasPermission('purchase_returns:manage');
+  const canReturn = hasPermission('debit_notes:create');
+  const canApply = hasPermission('debit_notes:edit');
   const currency = activeOrg?.currency || 'INR';
 
   const [tab, setTab] = useState<'returns' | 'debits'>('returns');
@@ -134,7 +136,7 @@ export function PurchaseReturnsPage() {
       showToast('success', 'Purchase return recorded & debit note issued');
     },
     onError: (err) => {
-      showToast('error', 'Return failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Return failed', apiErrorMessage(err));
     },
   });
 
@@ -150,7 +152,7 @@ export function PurchaseReturnsPage() {
       showToast('success', 'Debit note applied to bill');
     },
     onError: (err) => {
-      showToast('error', 'Apply failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Apply failed', apiErrorMessage(err));
     },
   });
 
@@ -186,7 +188,7 @@ export function PurchaseReturnsPage() {
       header: 'Actions',
       align: 'right',
       render: (d) =>
-        canReturn && Number(d.remainingAmount) > 0 ? (
+        canApply && Number(d.remainingAmount) > 0 ? (
           <Button
             size="sm"
             variant="secondary"
@@ -202,6 +204,8 @@ export function PurchaseReturnsPage() {
         ) : null,
     },
   ];
+
+  useCreateParam(() => setCreateOpen(true));
 
   return (
     <div className="space-y-5">

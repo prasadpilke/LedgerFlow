@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
@@ -32,7 +33,7 @@ export function createInventoryRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new InventoryService(dbProvider);
 
-  router.get('/', requirePermission('inventory:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('stock:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({
@@ -53,7 +54,7 @@ export function createInventoryRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/movements',
-    requirePermission('inventory:view'),
+    requirePermission('stock:view'),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
@@ -74,7 +75,7 @@ export function createInventoryRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/adjustments',
-    requirePermission('inventory:adjust'),
+    requirePermission('stock_adjustments:create'),
     validateBody(adjustStockSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -92,7 +93,7 @@ export function createInventoryRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/batches',
-    requirePermission('inventory:view'),
+    requirePermission('stock:view', ...PICKER_PERMISSIONS.products),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
@@ -121,7 +122,7 @@ export function createInventoryRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/batches',
-    requirePermission('inventory:adjust'),
+    requirePermission('stock_adjustments:create'),
     validateBody(createBatchSchema),
     async (req: Request, res: Response, next) => {
       try {

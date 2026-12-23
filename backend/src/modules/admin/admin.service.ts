@@ -16,6 +16,9 @@ import { buildPaginatedResult } from '../../utils/pagination.js';
 
 export type AdminOwnerStatusFilter = 'all' | 'active' | 'suspended' | 'pending_verification';
 
+/** Signing in with mobile OTP proves ownership, so those accounts never wait for email verification. */
+const accountVerified = sql<boolean>`(${users.emailVerified} OR ${users.mobileNumber} IS NOT NULL)`;
+
 function deriveAccountStatus(
   orgActive: boolean,
   ownerActive: boolean,
@@ -54,7 +57,7 @@ export class AdminService {
         totalOrganizations: sql<number>`count(*)::int`,
         activeOrganizations: sql<number>`count(*) FILTER (WHERE ${organizations.isActive} = true AND ${users.isActive} = true)::int`,
         suspendedAccounts: sql<number>`count(*) FILTER (WHERE ${organizations.isActive} = false OR ${users.isActive} = false)::int`,
-        pendingVerificationAccounts: sql<number>`count(*) FILTER (WHERE ${organizations.isActive} = true AND ${users.isActive} = true AND ${users.emailVerified} = false)::int`,
+        pendingVerificationAccounts: sql<number>`count(*) FILTER (WHERE ${organizations.isActive} = true AND ${users.isActive} = true AND ${accountVerified} = false)::int`,
         totalBusinessOwners: sql<number>`count(DISTINCT ${organizations.ownerUserId})::int`,
         signupsToday: sql<number>`count(*) FILTER (WHERE ${organizations.createdAt} >= date_trunc('day', NOW()))::int`,
         signupsLast7Days: sql<number>`count(*) FILTER (WHERE ${organizations.createdAt} >= NOW() - interval '7 days')::int`,
@@ -82,9 +85,9 @@ export class AdminService {
         createdAt: organizations.createdAt,
         ownerId: users.id,
         ownerName: users.fullName,
-        ownerEmail: users.email,
+        ownerEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
         ownerActive: users.isActive,
-        emailVerified: users.emailVerified,
+        emailVerified: accountVerified,
         lastLoginAt: users.lastLoginAt,
       })
       .from(organizations)
@@ -139,6 +142,7 @@ export class AdminService {
         or(
           ilike(users.fullName, pattern),
           ilike(users.email, pattern),
+          ilike(users.mobileNumber, pattern),
           ilike(organizations.name, pattern),
           ilike(organizations.gstin, pattern),
           ilike(organizations.city, pattern),
@@ -150,11 +154,11 @@ export class AdminService {
       conditions.push(or(eq(organizations.isActive, false), eq(users.isActive, false))!);
     } else if (query.status === 'pending_verification') {
       conditions.push(
-        and(eq(organizations.isActive, true), eq(users.isActive, true), eq(users.emailVerified, false))!,
+        and(eq(organizations.isActive, true), eq(users.isActive, true), eq(accountVerified, false))!,
       );
     } else if (query.status === 'active') {
       conditions.push(
-        and(eq(organizations.isActive, true), eq(users.isActive, true), eq(users.emailVerified, true))!,
+        and(eq(organizations.isActive, true), eq(users.isActive, true), eq(accountVerified, true))!,
       );
     }
 
@@ -178,10 +182,10 @@ export class AdminService {
         createdAt: organizations.createdAt,
         ownerId: users.id,
         ownerName: users.fullName,
-        ownerEmail: users.email,
+        ownerEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
         ownerPhone: users.phone,
         ownerActive: users.isActive,
-        emailVerified: users.emailVerified,
+        emailVerified: accountVerified,
         lastLoginAt: users.lastLoginAt,
       })
       .from(organizations)
@@ -242,10 +246,10 @@ export class AdminService {
         createdAt: organizations.createdAt,
         ownerId: users.id,
         ownerName: users.fullName,
-        ownerEmail: users.email,
+        ownerEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
         ownerPhone: users.phone,
         ownerActive: users.isActive,
-        emailVerified: users.emailVerified,
+        emailVerified: accountVerified,
         lastLoginAt: users.lastLoginAt,
       })
       .from(organizations)
@@ -382,7 +386,7 @@ export class AdminService {
       .select({
         eventType: sql<string>`'signup'`,
         actorName: users.fullName,
-        actorEmail: users.email,
+        actorEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
         organizationName: organizations.name,
         timestamp: organizations.createdAt,
         status: sql<string>`CASE WHEN ${organizations.isActive} THEN 'active' ELSE 'suspended' END`,
@@ -397,7 +401,7 @@ export class AdminService {
       .select({
         eventType: sql<string>`'login'`,
         actorName: users.fullName,
-        actorEmail: users.email,
+        actorEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
         organizationName: organizations.name,
         timestamp: users.lastLoginAt,
         status: sql<string>`CASE WHEN ${users.isActive} THEN 'active' ELSE 'suspended' END`,
@@ -452,7 +456,7 @@ export class AdminService {
         organizationName: organizations.name,
         orgActive: organizations.isActive,
         ownerName: users.fullName,
-        ownerEmail: users.email,
+        ownerEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
       })
       .from(organizations)
       .innerJoin(users, eq(users.id, organizations.ownerUserId))

@@ -99,11 +99,11 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     }
   });
 
-  it('validates login form inputs inline before submission', async () => {
+  it('validates email login form inputs inline before submission', async () => {
     const user = userEvent.setup();
-    renderAtRoute('/login');
+    renderAtRoute('/login/email');
 
-    const submitBtn = screen.getByRole('button', { name: /Sign In/i });
+    const submitBtn = await screen.findByRole('button', { name: /Sign In/i });
     await user.click(submitBtn);
 
     expect(await screen.findByText(/Enter your email address or Employee ID/i)).toBeInTheDocument();
@@ -112,12 +112,15 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
 
   it('redirects unauthenticated users from protected /dashboard to /login', async () => {
     renderAtRoute('/dashboard');
-    expect(await screen.findByText(/Sign in to your account/i)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Login or start free/i })).toBeInTheDocument();
   });
 
-  it('redirects /verify-email to /login when development mode disables email verification', async () => {
-    renderAtRoute('/verify-email');
-    expect(await screen.findByText(/Sign in to your account/i)).toBeInTheDocument();
+  it('sends the retired /verify-email and /register pages to the mobile login', async () => {
+    for (const route of ['/verify-email', '/register']) {
+      const { unmount } = renderAtRoute(route);
+      expect(await screen.findByRole('heading', { name: /Login or start free/i })).toBeInTheDocument();
+      unmount();
+    }
   });
 
   it('renders DataTable empty state and rows properly', () => {

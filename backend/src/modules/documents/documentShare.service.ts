@@ -19,6 +19,8 @@ import {
   salesReturns,
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
+import type { PermissionCode } from '../organizations/constants.js';
+import { salesDocPermission } from '../sales/docTypeAccess.js';
 import { AppError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
 
 export const SHARE_DOCUMENT_TYPES = [
@@ -32,13 +34,12 @@ export const SHARE_DOCUMENT_TYPES = [
 
 export type ShareDocumentType = (typeof SHARE_DOCUMENT_TYPES)[number];
 
-const REQUIRED_PERMISSION_BY_DOC: Record<ShareDocumentType, string> = {
-  INVOICE: 'sales:view',
-  QUOTATION: 'quotations:manage',
-  SALES_ORDER: 'sales_orders:manage',
-  CREDIT_NOTE: 'sales_returns:manage',
-  SALES_RETURN: 'sales_returns:manage',
-  PAYMENT_RECEIPT: 'payments:manage',
+const REQUIRED_PERMISSION_BY_DOC: Record<Exclude<ShareDocumentType, 'INVOICE'>, PermissionCode> = {
+  QUOTATION: 'quotations:view',
+  SALES_ORDER: 'sales_orders:view',
+  CREDIT_NOTE: 'credit_notes:view',
+  SALES_RETURN: 'credit_notes:view',
+  PAYMENT_RECEIPT: 'payment_receipts:view',
 };
 
 const SHARE_TTL_DAYS = 30;
@@ -128,15 +129,16 @@ function resolveInvoiceLabel(docType: string, gstApplicable: boolean): string {
 export class DocumentShareService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
+  /** Confirms the document belongs to this business and returns the permission needed to share it. */
   private async verifyDocumentExists(
     tx: AppDb,
     organizationId: string,
     documentType: ShareDocumentType,
     documentId: string,
-  ): Promise<void> {
+  ): Promise<PermissionCode> {
     if (documentType === 'INVOICE') {
       const [row] = await tx
-        .select({ id: salesInvoices.id })
+        .select({ docType: salesInvoices.docType })
         .from(salesInvoices)
         .where(
           and(
@@ -147,7 +149,7 @@ export class DocumentShareService {
         )
         .limit(1);
       if (!row) throw new NotFoundError('Invoice not found');
-      return;
+      return salesDocPermission(row.docType, 'view');
     }
 
     if (documentType === 'QUOTATION') {
@@ -163,7 +165,7 @@ export class DocumentShareService {
         )
         .limit(1);
       if (!row) throw new NotFoundError('Quotation not found');
-      return;
+      return REQUIRED_PERMISSION_BY_DOC.QUOTATION;
     }
 
     if (documentType === 'SALES_ORDER') {
@@ -179,7 +181,7 @@ export class DocumentShareService {
         )
         .limit(1);
       if (!row) throw new NotFoundError('Sales order not found');
-      return;
+      return REQUIRED_PERMISSION_BY_DOC.SALES_ORDER;
     }
 
     if (documentType === 'CREDIT_NOTE') {
@@ -195,7 +197,7 @@ export class DocumentShareService {
         )
         .limit(1);
       if (!row) throw new NotFoundError('Credit note not found');
-      return;
+      return REQUIRED_PERMISSION_BY_DOC.CREDIT_NOTE;
     }
 
     if (documentType === 'SALES_RETURN') {
@@ -210,7 +212,7 @@ export class DocumentShareService {
         )
         .limit(1);
       if (!row) throw new NotFoundError('Sales return not found');
-      return;
+      return REQUIRED_PERMISSION_BY_DOC.SALES_RETURN;
     }
 
     const [payRow] = await tx
@@ -226,29 +228,28 @@ export class DocumentShareService {
       )
       .limit(1);
     if (!payRow) throw new NotFoundError('Customer payment receipt not found');
+    return REQUIRED_PERMISSION_BY_DOC.PAYMENT_RECEIPT;
   }
 
   async createShareLink(
     organizationId: string,
     userId: string,
-    userPermissions: ReadonlySet<string> | readonly string[],
+    userPermissions: ReadonlySet<string>,
     isOwner: boolean,
     input: { documentType: ShareDocumentType; documentId: string },
   ): Promise<{ token: string; shareUrl: string; expiresAt: string }> {
-    const requiredPerm = REQUIRED_PERMISSION_BY_DOC[input.documentType];
-    const hasAccess =
-      isOwner ||
-      (userPermissions instanceof Set
-        ? userPermissions.has(requiredPerm)
-        : Array.isArray(userPermissions) && userPermissions.includes(requiredPerm));
-    if (!hasAccess) {
-      throw new ForbiddenError(`Missing permission "${requiredPerm}" to share ${input.documentType}`);
-    }
-
     const baseUrl = env.FRONTEND_URL.replace(/\/+$/, '');
 
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      await this.verifyDocumentExists(tx, organizationId, input.documentType, input.documentId);
+      const requiredPerm = await this.verifyDocumentExists(
+        tx,
+        organizationId,
+        input.documentType,
+        input.documentId,
+      );
+      if (!isOwner && !userPermissions.has(requiredPerm)) {
+        throw new ForbiddenError(`Missing permission "${requiredPerm}" to share this document`);
+      }
 
       const reuseThreshold = new Date(Date.now() + MIN_REUSE_MS);
       const [existing] = await tx

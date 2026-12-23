@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { ProductService } from './product.service.js';
@@ -20,7 +21,7 @@ export function createCategoryRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ProductService(dbProvider);
 
-  router.get('/', requirePermission('products:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission(...PICKER_PERMISSIONS.products), async (req: Request, res: Response, next) => {
     try {
       const includeArchived = req.query.includeArchived === 'true';
       const data = await service.listCategories(req.tenant!.organizationId, includeArchived);
@@ -50,7 +51,7 @@ export function createCategoryRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     validateBody(updateCategorySchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -68,7 +69,7 @@ export function createCategoryRouter(dbProvider: DatabaseProvider): Router {
 
   router.delete(
     '/:id',
-    requirePermission('products:update'),
+    requirePermission('products:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const archived = await service.archiveCategory(

@@ -135,7 +135,7 @@ export class ApprovalService {
           decisionNotes: reviewNotes || null,
           decidedAt: new Date(),
         })
-        .where(eq(approvalRequests.id, approvalId))
+        .where(and(eq(approvalRequests.organizationId, organizationId), eq(approvalRequests.id, approvalId)))
         .returning();
 
       await tx.insert(notifications).values({
@@ -188,22 +188,19 @@ export class ApprovalService {
         await tx
           .update(stockCounts)
           .set({ status: 'rejected', updatedAt: new Date() })
-          .where(eq(stockCounts.id, reqRow.entityId));
+          .where(and(eq(stockCounts.organizationId, organizationId), eq(stockCounts.id, reqRow.entityId)));
       } else if (reqRow.entityType === 'purchase_order') {
         await tx
           .update(purchaseOrders)
           .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(
-            and(
-              eq(purchaseOrders.id, reqRow.entityId),
+          .where(and(eq(purchaseOrders.organizationId, organizationId), eq(purchaseOrders.id, reqRow.entityId),
               eq(purchaseOrders.status, 'pending_approval'),
-            ),
-          );
+            ));
       } else if (reqRow.entityType === 'expense') {
         await tx
           .update(expenses)
           .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(expenses.id, reqRow.entityId));
+          .where(and(eq(expenses.organizationId, organizationId), eq(expenses.id, reqRow.entityId)));
       }
 
       const [updated] = await tx
@@ -214,7 +211,7 @@ export class ApprovalService {
           decisionNotes: reviewNotes || 'Rejected',
           decidedAt: new Date(),
         })
-        .where(eq(approvalRequests.id, approvalId))
+        .where(and(eq(approvalRequests.organizationId, organizationId), eq(approvalRequests.id, approvalId)))
         .returning();
 
       await tx.insert(notifications).values({

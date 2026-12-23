@@ -5,12 +5,12 @@ import { Link, useParams } from 'react-router-dom';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Purchase } from '../../types/api';
 import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
 
@@ -53,7 +53,7 @@ export function PurchaseDetailPage() {
       showToast('success', 'Goods received', 'Inventory balances updated');
     },
     onError: (err) => {
-      showToast('error', 'Receive failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Receive failed', apiErrorMessage(err));
     },
   });
 
@@ -73,7 +73,7 @@ export function PurchaseDetailPage() {
       setPayModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Payment failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Payment failed', apiErrorMessage(err));
     },
   });
 
@@ -192,7 +192,7 @@ export function PurchaseDetailPage() {
         </Card>
       )}
 
-      <Modal open={payModal} onClose={() => setPayModal(false)} title="Record Supplier Payment">
+      <SlideOverDrawer open={payModal} onClose={() => setPayModal(false)} title="Record Supplier Payment">
         <div className="space-y-4">
           <Input
             label="Amount"
@@ -217,16 +217,16 @@ export function PurchaseDetailPage() {
             value={payRef}
             onChange={(e) => setPayRef(e.target.value)}
           />
-          <div className="flex justify-end gap-2">
+          <DrawerFooter>
             <Button variant="secondary" onClick={() => setPayModal(false)}>
               Cancel
             </Button>
             <Button onClick={() => payMutation.mutate()} isLoading={payMutation.isPending}>
               Save Payment
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
     </div>
   );
 }

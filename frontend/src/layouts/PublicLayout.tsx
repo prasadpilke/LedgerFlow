@@ -114,7 +114,7 @@ export function PublicLayout() {
       <header className="sticky top-0 z-40 bg-[#FBF9F5] dark:bg-[#16212B] border-b border-line">
         <div
           ref={navRef}
-          className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 relative"
+          className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 xl:gap-4 relative"
         >
           <Link to="/" className="shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded-md">
             <LedgerFlowLogo size="md" showText />
@@ -134,7 +134,7 @@ export function PublicLayout() {
               <NavLink
                 to="/features"
                 className={({ isActive }) =>
-                  `pl-3 pr-1 py-2 rounded-l-md text-sm font-medium transition-colors ${
+                  `pl-2 xl:pl-3 pr-1 py-2 rounded-l-md text-sm font-medium transition-colors ${
                     isActive ? 'text-brand font-semibold' : 'text-ink-secondary hover:text-ink'
                   }`
                 }
@@ -168,7 +168,7 @@ export function PublicLayout() {
               <NavLink
                 to="/industries"
                 className={({ isActive }) =>
-                  `pl-3 pr-1 py-2 rounded-l-md text-sm font-medium whitespace-nowrap transition-colors ${
+                  `pl-2 xl:pl-3 pr-1 py-2 rounded-l-md text-sm font-medium whitespace-nowrap transition-colors ${
                     isActive ? 'text-brand font-semibold' : 'text-ink-secondary hover:text-ink'
                   }`
                 }
@@ -193,7 +193,7 @@ export function PublicLayout() {
             <NavLink
               to="/why-ledgerflow"
               className={({ isActive }) =>
-                `px-3 py-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors ${
+                `px-2 xl:px-3 py-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors ${
                   isActive ? 'text-brand font-semibold' : 'text-ink-secondary hover:text-ink'
                 }`
               }
@@ -204,7 +204,7 @@ export function PublicLayout() {
             <NavLink
               to="/pricing"
               className={({ isActive }) =>
-                `px-3 py-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors ${
+                `px-2 xl:px-3 py-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors ${
                   isActive ? 'text-brand font-semibold' : 'text-ink-secondary hover:text-ink'
                 }`
               }
@@ -215,7 +215,7 @@ export function PublicLayout() {
             <NavLink
               to="/partners"
               className={({ isActive }) =>
-                `px-3 py-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors ${
+                `px-2 xl:px-3 py-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors ${
                   isActive ? 'text-brand font-semibold' : 'text-ink-secondary hover:text-ink'
                 }`
               }
@@ -235,19 +235,19 @@ export function PublicLayout() {
               {resolvedTheme === 'dark' ? (
                 <>
                   <Sun className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span>Light</span>
+                  <span className="hidden xl:inline">Light</span>
                 </>
               ) : (
                 <>
                   <Moon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span>Dark</span>
+                  <span className="hidden xl:inline">Dark</span>
                 </>
               )}
             </button>
 
             <Link
               to="/login"
-              className="px-3.5 py-2 rounded-md text-sm font-medium text-ink hover:bg-surface-subtle whitespace-nowrap transition-colors"
+              className="px-2.5 xl:px-3.5 py-2 rounded-md text-sm font-medium text-ink hover:bg-surface-subtle whitespace-nowrap transition-colors"
             >
               Log In
             </Link>

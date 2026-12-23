@@ -16,10 +16,11 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product, Warehouse } from '../../types/api';
 import { formatCurrency, formatDate, hasSellingPrice } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -56,7 +57,8 @@ export function SalesOrdersPage() {
   const { showToast } = useToast();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const canManage = hasPermission('sales_orders:manage');
+  const canCreate = hasPermission('sales_orders:create');
+  const canManage = hasPermission('sales_orders:edit');
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
@@ -153,7 +155,7 @@ export function SalesOrdersPage() {
       showToast('success', 'Sales order created');
     },
     onError: (err) => {
-      showToast('error', 'Failed to create order', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to create order', apiErrorMessage(err));
     },
   });
 
@@ -166,7 +168,7 @@ export function SalesOrdersPage() {
       showToast('success', `Order ${vars.status}`);
     },
     onError: (err) => {
-      showToast('error', 'Status update failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Status update failed', apiErrorMessage(err));
     },
   });
 
@@ -188,11 +190,13 @@ export function SalesOrdersPage() {
       navigate(`/sales/invoices/${inv.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Fulfilment failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Fulfilment failed', apiErrorMessage(err));
     },
   });
 
   const products = productsQ.data?.items ?? [];
+
+  useCreateParam(() => setCreateOpen(true));
 
   const columns: ColumnDef<SalesOrderRow>[] = [
     { key: 'orderNumber', header: 'Order #', render: (o) => <span className="font-mono font-medium">{o.orderNumber}</span> },
@@ -239,7 +243,7 @@ export function SalesOrdersPage() {
         title="Sales Orders"
         subtitle="Manage confirmed customer orders and fulfil them partially or fully into tax invoices"
         actions={
-          canManage ? (
+          canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
               <Plus className="w-4 h-4 mr-1.5" />
               New Sales Order
@@ -298,7 +302,7 @@ export function SalesOrdersPage() {
               onChange={(e) => setCustomerId(e.target.value)}
               addNewLabel="Add New Customer"
               onAddNew={
-                hasPermission('customers:manage')
+                hasPermission('customers:create')
                   ? (q) => {
                       setCustInitialName(q);
                       setCustQuickOpen(true);
@@ -319,7 +323,7 @@ export function SalesOrdersPage() {
               onChange={(e) => setWarehouseId(e.target.value)}
               addNewLabel="Add New Warehouse"
               onAddNew={
-                hasPermission('warehouses:manage')
+                hasPermission('warehouses:create')
                   ? (q) => {
                       setWhInitialName(q);
                       setWhQuickOpen(true);

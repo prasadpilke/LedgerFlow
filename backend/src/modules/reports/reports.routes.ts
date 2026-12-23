@@ -290,7 +290,7 @@ export function createReportsRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/tax-summary',
-    requirePermission('reports:view'),
+    requirePermission('gst_reports:view', 'reports:view'),
     async (req: Request, res: Response, next) => {
       try {
         const q = reportQuerySchema.parse(req.query);

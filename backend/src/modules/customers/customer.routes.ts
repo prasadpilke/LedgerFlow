@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
@@ -36,7 +37,7 @@ export function createCustomerRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/',
-    requirePermission('customers:manage'),
+    requirePermission(...PICKER_PERMISSIONS.customers),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
@@ -52,7 +53,7 @@ export function createCustomerRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('customers:manage'),
+    requirePermission('customers:create'),
     validateBody(customerSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -70,7 +71,7 @@ export function createCustomerRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/ageing',
-    requirePermission('customers:manage'),
+    requirePermission('customers:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getReceivablesAgeing(req.tenant!.organizationId);
@@ -83,7 +84,7 @@ export function createCustomerRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('customers:manage'),
+    requirePermission('customers:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getCustomerDetails(
@@ -99,7 +100,7 @@ export function createCustomerRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('customers:manage'),
+    requirePermission('customers:edit'),
     validateBody(customerSchema.partial()),
     async (req: Request, res: Response, next) => {
       try {
@@ -118,7 +119,7 @@ export function createCustomerRouter(dbProvider: DatabaseProvider): Router {
 
   router.delete(
     '/:id',
-    requirePermission('customers:manage'),
+    requirePermission('customers:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const archived = await service.archiveCustomer(

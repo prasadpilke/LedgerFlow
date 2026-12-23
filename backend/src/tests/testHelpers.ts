@@ -5,6 +5,7 @@ import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/pglite';
+import request from 'supertest';
 import { createApp } from '../app.js';
 import { applyMigrations, applySeeds, type SqlRunner } from '../database/migrate.js';
 import * as schema from '../database/schema.js';
@@ -14,12 +15,10 @@ import type {
   AuthSession,
   AuthUserIdentity,
   DatabaseProvider,
-  SignUpInput,
-  SignUpResult,
 } from '../providers/interfaces.js';
 import { NoopNotificationProvider } from '../providers/notification/noopNotificationProvider.js';
 import { LocalStorageProvider } from '../providers/storage/localStorageProvider.js';
-import { BadRequestError, UnauthorizedError } from '../utils/errors.js';
+import { UnauthorizedError } from '../utils/errors.js';
 
 export class PgliteDatabaseProvider implements DatabaseProvider {
   public readonly client: PGlite;
@@ -83,31 +82,11 @@ export class InMemoryAuthProvider implements AuthProvider {
   private tokens = new Map<string, StoredTestUser>();
   private refreshTokens = new Map<string, StoredTestUser>();
 
-  async signUp(input: SignUpInput): Promise<SignUpResult> {
-    const email = input.email.toLowerCase();
-    if (this.usersByEmail.has(email)) {
-      throw new BadRequestError('User already registered');
-    }
-    const user: StoredTestUser = {
-      id: crypto.randomUUID(),
-      email,
-      password: input.password,
-      fullName: input.fullName,
-      emailVerified: true,
-    };
-    this.usersByEmail.set(email, user);
-    const session = this.issueSession(user);
-    return {
-      identity: {
-        provider: this.providerName,
-        providerUserId: user.id,
-        email: user.email,
-        emailVerified: true,
-        fullName: user.fullName,
-      },
-      session,
-      requiresEmailVerification: false,
-    };
+  /** An account that already exists at the email provider (from before mobile OTP). */
+  addAccount(email: string, password: string): string {
+    const id = crypto.randomUUID();
+    this.usersByEmail.set(email, { id, email, password, fullName: 'Email User', emailVerified: true });
+    return id;
   }
 
   async signIn(
@@ -173,91 +152,6 @@ export class InMemoryAuthProvider implements AuthProvider {
     user.password = newPassword;
   }
 
-  async resendVerificationEmail(): Promise<void> {}
-
-  async inviteUserByEmail(email: string, fullName: string): Promise<AuthUserIdentity> {
-    const normalized = email.toLowerCase();
-    let user = this.usersByEmail.get(normalized);
-    if (!user) {
-      user = {
-        id: crypto.randomUUID(),
-        email: normalized,
-        password: 'TempPassword123!',
-        fullName,
-        emailVerified: true,
-      };
-      this.usersByEmail.set(normalized, user);
-    }
-    return {
-      provider: this.providerName,
-      providerUserId: user.id,
-      email: user.email,
-      emailVerified: true,
-      fullName: user.fullName,
-    };
-  }
-
-  async provisionEmployeeUser(input: {
-    email: string;
-    fullName: string;
-    password?: string;
-    emailConfirm?: boolean;
-  }): Promise<{ identity: AuthUserIdentity; createdNew: boolean }> {
-    const normalized = input.email.toLowerCase();
-    let user = this.usersByEmail.get(normalized);
-    let createdNew = false;
-    if (!user) {
-      user = {
-        id: crypto.randomUUID(),
-        email: normalized,
-        password: input.password || 'TempPassword123!',
-        fullName: input.fullName,
-        emailVerified: input.emailConfirm ?? true,
-      };
-      this.usersByEmail.set(normalized, user);
-      createdNew = true;
-    }
-    return {
-      createdNew,
-      identity: {
-        provider: this.providerName,
-        providerUserId: user.id,
-        email: user.email,
-        emailVerified: user.emailVerified,
-        fullName: user.fullName,
-      },
-    };
-  }
-
-  async resetEmployeePassword(input: {
-    providerUserId?: string | null;
-    email: string;
-    fullName?: string;
-    newPassword: string;
-  }): Promise<AuthUserIdentity> {
-    const normalized = input.email.toLowerCase();
-    let user = this.usersByEmail.get(normalized);
-    if (!user) {
-      user = {
-        id: input.providerUserId || crypto.randomUUID(),
-        email: normalized,
-        password: input.newPassword,
-        fullName: input.fullName || normalized.split('@')[0],
-        emailVerified: true,
-      };
-      this.usersByEmail.set(normalized, user);
-    } else {
-      user.password = input.newPassword;
-    }
-    return {
-      provider: this.providerName,
-      providerUserId: user.id,
-      email: user.email,
-      emailVerified: true,
-      fullName: user.fullName,
-    };
-  }
-
   async deleteUserByProviderId(providerUserId: string): Promise<void> {
     for (const [email, user] of this.usersByEmail.entries()) {
       if (user.id === providerUserId) {
@@ -273,6 +167,28 @@ export class InMemoryAuthProvider implements AuthProvider {
     this.refreshTokens.set(refreshToken, user);
     return { accessToken, refreshToken };
   }
+}
+
+export type TestAgent = ReturnType<typeof request.agent>;
+
+/** Signs in (or signs up) a mobile number through the real OTP endpoints. */
+export async function loginWithOtp(agent: TestAgent, mobileNumber: string) {
+  const requested = await agent.post('/api/v1/auth/request-otp').send({ mobileNumber });
+  return agent
+    .post('/api/v1/auth/verify-otp')
+    .send({ mobileNumber, otp: requested.body.data?.devOtp });
+}
+
+/** Signs in a new owner and creates their business; returns the business id. */
+export async function onboardOwner(
+  agent: TestAgent,
+  mobileNumber: string,
+  business: Record<string, unknown>,
+): Promise<string> {
+  await loginWithOtp(agent, mobileNumber);
+  const res = await agent.post('/api/v1/auth/onboarding/complete').send(business);
+  if (res.status !== 201) throw new Error(`Onboarding failed: ${JSON.stringify(res.body)}`);
+  return res.body.data.organization.id;
 }
 
 export async function createTestContext() {
@@ -300,3 +216,5 @@ export async function createTestContext() {
     },
   };
 }
+
+export type TestContext = Awaited<ReturnType<typeof createTestContext>>;

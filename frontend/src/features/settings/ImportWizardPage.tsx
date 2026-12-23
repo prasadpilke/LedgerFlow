@@ -8,7 +8,7 @@ import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 
 type EntityType = 'products' | 'customers' | 'suppliers' | 'opening_stock';
 
@@ -62,7 +62,7 @@ export function ImportWizardPage() {
       );
     },
     onError: (err) => {
-      showToast('error', 'Preview failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Preview failed', apiErrorMessage(err));
     },
   });
 
@@ -86,7 +86,7 @@ export function ImportWizardPage() {
       showToast('success', `Imported ${data.importedCount} rows successfully`);
     },
     onError: (err) => {
-      showToast('error', 'Import failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Import failed', apiErrorMessage(err));
     },
   });
 

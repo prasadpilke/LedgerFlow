@@ -4,6 +4,12 @@ import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import {
+  assertSalesDocAccess,
+  canAccessSalesDoc,
+  SALES_DOC_TYPES,
+  salesDocPermissions,
+} from './docTypeAccess.js';
 import { SalesService } from './sales.service.js';
 
 const salesLineSchema = z.object({
@@ -45,17 +51,7 @@ const createInvoiceSchema = z.object({
   internalRemarks: z.string().trim().max(1000).optional(),
   quotationId: z.string().uuid().nullable().optional(),
   salesOrderId: z.string().uuid().nullable().optional(),
-  docType: z
-    .enum([
-      'tax_invoice',
-      'pos_bill',
-      'proforma',
-      'dispatch_challan',
-      'export_tax',
-      'export_proforma',
-      'sales_adjustment',
-    ])
-    .optional(),
+  docType: z.enum(SALES_DOC_TYPES).optional(),
   currencyCode: z.string().trim().min(3).max(10).optional(),
   exchangeRate: z.coerce.number().positive().optional(),
   lutBondNumber: z.string().trim().max(100).optional(),
@@ -86,7 +82,7 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/invoices',
-    requirePermission('sales:view'),
+    requirePermission(...salesDocPermissions('view')),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
@@ -98,7 +94,11 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
             toDate: z.string().optional(),
           })
           .parse(req.query);
-        const data = await service.listInvoices(req.tenant!.organizationId, q);
+        const docTypes = SALES_DOC_TYPES.filter(
+          (t) =>
+            canAccessSalesDoc(req, t, 'view') && (!q.docType || q.docType === 'all' || q.docType === t),
+        );
+        const data = await service.listInvoices(req.tenant!.organizationId, { ...q, docTypes });
         res.json({ success: true, data });
       } catch (err) {
         next(err);
@@ -108,10 +108,11 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/invoices',
-    requirePermission('sales:create'),
+    requirePermission(...salesDocPermissions('create')),
     validateBody(createInvoiceSchema),
     async (req: Request, res: Response, next) => {
       try {
+        assertSalesDocAccess(req, req.body.docType ?? 'tax_invoice', 'create');
         const headerIdem = req.headers['idempotency-key'];
         const idempotencyKey =
           req.body.idempotencyKey || (typeof headerIdem === 'string' ? headerIdem : undefined);
@@ -129,13 +130,14 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/invoices/:id',
-    requirePermission('sales:view'),
+    requirePermission(...salesDocPermissions('view')),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getInvoiceById(
           req.tenant!.organizationId,
           String(req.params.id),
         );
+        assertSalesDocAccess(req, data.invoice.docType, 'view');
         res.json({ success: true, data });
       } catch (err) {
         next(err);
@@ -145,10 +147,16 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/invoices/:id/finalize',
-    requirePermission('sales:create'),
+    requirePermission(...salesDocPermissions('create'), ...salesDocPermissions('edit')),
     validateBody(finalizeInvoiceSchema),
     async (req: Request, res: Response, next) => {
       try {
+        assertSalesDocAccess(
+          req,
+          await service.getDocType(req.tenant!.organizationId, String(req.params.id)),
+          'create',
+          'edit',
+        );
         const data = await service.finalizeInvoice(
           req.tenant!.organizationId,
           req.auth!.userId,
@@ -164,9 +172,14 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/invoices/:id/convert',
-    requirePermission('sales:create'),
+    requirePermission('invoices:create'),
     async (req: Request, res: Response, next) => {
       try {
+        assertSalesDocAccess(
+          req,
+          await service.getDocType(req.tenant!.organizationId, String(req.params.id)),
+          'view',
+        );
         const data = await service.convertToInvoice(
           req.tenant!.organizationId,
           req.auth!.userId,
@@ -182,10 +195,15 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/invoices/:id/cancel',
-    requirePermission('sales:cancel'),
+    requirePermission(...salesDocPermissions('delete')),
     validateBody(cancelInvoiceSchema),
     async (req: Request, res: Response, next) => {
       try {
+        assertSalesDocAccess(
+          req,
+          await service.getDocType(req.tenant!.organizationId, String(req.params.id)),
+          'delete',
+        );
         const data = await service.cancelInvoice(
           req.tenant!.organizationId,
           req.auth!.userId,

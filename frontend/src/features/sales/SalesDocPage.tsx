@@ -23,10 +23,12 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { useCreateParam } from '../../hooks/useCreateParam';
+import { salesDocPermission } from '../../lib/salesDocAccess';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product, SalesInvoice, Warehouse } from '../../types/api';
 import {
   formatCurrency,
@@ -187,9 +189,9 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
   const customersList = mergeCreated(customersQ.data?.items, extraCustomers);
   const warehousesList = mergeCreated(warehousesQ.data, extraWarehouses);
 
-  const canAddCustomer = hasPermission('customers:manage');
+  const canAddCustomer = hasPermission('customers:create');
   const canAddProduct = hasPermission('products:create');
-  const canAddWarehouse = hasPermission('warehouses:manage');
+  const canAddWarehouse = hasPermission('warehouses:create');
   const filteredPosProducts = useMemo(() => {
     const q = posSearch.trim().toLowerCase();
     if (!q) return productsList.slice(0, 12);
@@ -232,6 +234,8 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       return sum + base + gst;
     }, 0);
   }, [lines, mode, exportType]);
+
+  useCreateParam(() => setCreateOpen(true));
 
   const createMutation = useMutation({
     mutationFn: () => {
@@ -286,7 +290,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       }
     },
     onError: (err) => {
-      showToast('error', 'Failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed', apiErrorMessage(err));
     },
   });
 
@@ -298,7 +302,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       navigate(`/sales/invoices/${res.invoice.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Conversion failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Conversion failed', apiErrorMessage(err));
     },
   });
 
@@ -310,7 +314,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       showToast('success', 'Moved to Trash & Recovery');
     },
     onError: (err) => {
-      showToast('error', 'Delete failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Delete failed', apiErrorMessage(err));
     },
   });
 
@@ -377,7 +381,8 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
           />
           {(mode === 'proforma' || mode === 'dispatch_challan' || mode === 'export') &&
             d.status !== 'converted' &&
-            d.docType !== 'export_tax' && (
+            d.docType !== 'export_tax' &&
+            hasPermission('invoices:create') && (
               <Button
                 size="sm"
                 onClick={() => convertMutation.mutate(d.id)}
@@ -387,14 +392,16 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                 Convert to Invoice
               </Button>
             )}
-          <button
-            type="button"
-            onClick={() => deleteMutation.mutate(d.id)}
-            title="Move to Trash"
-            className="p-1.5 rounded text-ink-secondary hover:text-red-600 hover:bg-surface-subtle"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          {hasPermission(salesDocPermission(d.docType, 'delete')) && (
+            <button
+              type="button"
+              onClick={() => deleteMutation.mutate(d.id)}
+              title="Move to Trash"
+              className="p-1.5 rounded text-ink-secondary hover:text-red-600 hover:bg-surface-subtle"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       ),
     },
@@ -406,7 +413,8 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
         title={cfg.title}
         subtitle={cfg.subtitle}
         actions={
-          mode !== 'pos_bill' && (
+          mode !== 'pos_bill' &&
+          hasPermission(salesDocPermission(cfg.docTypeQuery, 'create')) && (
             <Button onClick={() => setCreateOpen(true)}>
               <FilePlus2 className="h-4 w-4" />
               {cfg.createLabel}
@@ -415,7 +423,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
         }
       />
 
-      {mode === 'pos_bill' && (
+      {mode === 'pos_bill' && hasPermission('pos:create') && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Left Quick Product Picker */}
           <Card className="lg:col-span-7 p-4 space-y-4">

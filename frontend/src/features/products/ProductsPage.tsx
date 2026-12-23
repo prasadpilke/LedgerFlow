@@ -8,10 +8,11 @@ import { PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Category, PaginatedData, Product } from '../../types/api';
 import { formatCurrency, formatNumber, formatSellingPrice } from '../../utils/format';
 
@@ -60,6 +61,8 @@ export function ProductsPage() {
     setModalOpen(true);
   };
 
+  useCreateParam(openCreate);
+
   const openEdit = (p: Product) => {
     setEditing(p);
     setModalOpen(true);
@@ -73,7 +76,7 @@ export function ProductsPage() {
       setArchiving(null);
     },
     onError: (err) => {
-      showToast('error', 'Archive failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Archive failed', apiErrorMessage(err));
     },
   });
 
@@ -88,8 +91,7 @@ export function ProductsPage() {
 
   const canViewCosts =
     Boolean(activeOrg?.isOwner) ||
-    hasPermission('purchases:manage') ||
-    hasPermission('reports:view');
+    hasPermission('purchase_bills:view', 'purchase_orders:view', 'reports:view');
 
   const columns: ColumnDef<Product>[] = [
     {
@@ -179,27 +181,25 @@ export function ProductsPage() {
           >
             <Eye className="h-4 w-4" />
           </Link>
-          {hasPermission('products:update') && (
-            <>
-              <button
-                type="button"
-                onClick={() => openEdit(p)}
-                className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg hover:text-ink"
-                title="Edit product"
-              >
-                <Edit2 className="h-4 w-4" />
-              </button>
-              {p.status === 'active' && (
-                <button
-                  type="button"
-                  onClick={() => setArchiving(p)}
-                  className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
-                  title="Archive product"
-                >
-                  <Archive className="h-4 w-4" />
-                </button>
-              )}
-            </>
+          {hasPermission('products:edit') && (
+            <button
+              type="button"
+              onClick={() => openEdit(p)}
+              className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg hover:text-ink"
+              title="Edit product"
+            >
+              <Edit2 className="h-4 w-4" />
+            </button>
+          )}
+          {p.status === 'active' && hasPermission('products:delete') && (
+            <button
+              type="button"
+              onClick={() => setArchiving(p)}
+              className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
+              title="Archive product"
+            >
+              <Archive className="h-4 w-4" />
+            </button>
           )}
         </div>
       ),

@@ -22,10 +22,9 @@ import {
   ChartCard,
   ENTERPRISE_CHART_PALETTE,
   EnterpriseChartTooltip,
-  formatInrTooltip,
 } from '../../components/charts/ChartCard';
 import { apiClient } from '../../services/apiClient';
-import { formatCurrency } from '../../utils/format';
+import { formatWholeRupees, formatCurrency } from '../../utils/format';
 
 interface ProfitSharePayload {
   range: '30d' | '90d' | 'fy' | 'all';
@@ -210,7 +209,7 @@ export function SuperAdminProfitTab() {
               <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.gridStroke} horizontal={false} />
               <XAxis
                 type="number"
-                tickFormatter={(v) => formatInrTooltip(v)}
+                tickFormatter={(v) => formatWholeRupees(v)}
                 tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
               />
               <YAxis

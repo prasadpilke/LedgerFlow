@@ -130,12 +130,12 @@ export class PurchaseReturnService {
         })
         .from(purchaseReturnItems)
         .innerJoin(purchaseItems, eq(purchaseItems.id, purchaseReturnItems.purchaseItemId))
-        .where(eq(purchaseReturnItems.purchaseReturnId, returnId));
+        .where(and(eq(purchaseReturnItems.organizationId, organizationId), eq(purchaseReturnItems.purchaseReturnId, returnId)));
 
       const [debitNote] = await tx
         .select()
         .from(debitNotes)
-        .where(eq(debitNotes.purchaseReturnId, returnId))
+        .where(and(eq(debitNotes.organizationId, organizationId), eq(debitNotes.purchaseReturnId, returnId)))
         .limit(1);
 
       return { purchaseReturn: ret, items, debitNote: debitNote ?? null };
@@ -171,7 +171,7 @@ export class PurchaseReturnService {
       const purItems = await tx
         .select()
         .from(purchaseItems)
-        .where(eq(purchaseItems.purchaseId, pur.id));
+        .where(and(eq(purchaseItems.organizationId, organizationId), eq(purchaseItems.purchaseId, pur.id)));
       const purItemMap = new Map(purItems.map((i) => [i.id, i]));
 
       const prevReturned = await tx
@@ -181,12 +181,9 @@ export class PurchaseReturnService {
         })
         .from(purchaseReturnItems)
         .innerJoin(purchaseReturns, eq(purchaseReturns.id, purchaseReturnItems.purchaseReturnId))
-        .where(
-          and(
-            eq(purchaseReturns.purchaseId, pur.id),
+        .where(and(eq(purchaseReturnItems.organizationId, organizationId), eq(purchaseReturns.purchaseId, pur.id),
             eq(purchaseReturns.status, 'completed'),
-          ),
-        )
+          ))
         .groupBy(purchaseReturnItems.purchaseItemId);
       const returnedMap = new Map(prevReturned.map((r) => [r.purchaseItemId, dec(r.returnedQty)]));
 
@@ -428,7 +425,7 @@ export class PurchaseReturnService {
           remainingAmount: round2(newRemaining),
           status: newRemaining.lte(0) ? 'applied' : 'partially_applied',
         })
-        .where(eq(debitNotes.id, dn.id))
+        .where(and(eq(debitNotes.organizationId, organizationId), eq(debitNotes.id, dn.id)))
         .returning();
 
       const [updatedPur] = await tx
@@ -439,7 +436,7 @@ export class PurchaseReturnService {
           status: newDue.lte(0) ? 'paid' : 'partially_paid',
           updatedAt: new Date(),
         })
-        .where(eq(purchases.id, pur.id))
+        .where(and(eq(purchases.organizationId, organizationId), eq(purchases.id, pur.id)))
         .returning();
 
       await writeAuditLog(tx, {

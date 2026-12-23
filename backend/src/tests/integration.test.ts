@@ -1,6 +1,6 @@
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createTestContext } from './testHelpers.js';
+import { createTestContext, loginWithOtp } from './testHelpers.js';
 
 describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
   let ctx: Awaited<ReturnType<typeof createTestContext>>;
@@ -27,19 +27,14 @@ describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
   });
 
   it('2. Registers users, rejects invalid login, restores session, and completes multi-tenant onboarding', async () => {
-    const regA = await agentA.post('/api/v1/auth/register').send({
-      email: 'ownerA@abcstore.in',
-      password: 'Password123!',
-      fullName: 'Arjun Sharma',
-      phone: '9876543210',
-    });
-    expect(regA.status).toBe(201);
+    const regA = await loginWithOtp(agentA, '9876543210');
+    expect(regA.status).toBe(200);
+    expect(regA.body.data.requiresOnboarding).toBe(true);
 
-    const badLogin = await request(ctx.app).post('/api/v1/auth/login').send({
-      email: 'ownerA@abcstore.in',
-      password: 'WrongPassword!',
-    });
-    expect(badLogin.status).toBe(401);
+    const badLogin = await request(ctx.app)
+      .post('/api/v1/auth/verify-otp')
+      .send({ mobileNumber: '9876543210', otp: '000000' });
+    expect(badLogin.status).toBe(400);
 
     const meBefore = await agentA.get('/api/v1/auth/me');
     expect(meBefore.status).toBe(200);
@@ -47,7 +42,6 @@ describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
 
     const onboardA = await agentA.post('/api/v1/auth/onboarding/complete').send({
       ownerFullName: 'Arjun Sharma',
-      ownerPhone: '9876543210',
       businessName: 'ABC General Store',
       businessType: 'retail',
       addressLine1: '12 MG Road',
@@ -66,11 +60,7 @@ describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
     orgAId = onboardA.body.data.organization.id;
 
     // Register and onboard Business B
-    await agentB.post('/api/v1/auth/register').send({
-      email: 'ownerB@xyzelectronics.in',
-      password: 'Password123!',
-      fullName: 'Priya Nair',
-    });
+    await loginWithOtp(agentB, '9876543211');
     const onboardB = await agentB.post('/api/v1/auth/onboarding/complete').send({
       ownerFullName: 'Priya Nair',
       businessName: 'XYZ Electronics',
@@ -191,7 +181,7 @@ describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
     ).id;
 
     const addStaffRes = await agentA.post('/api/v1/organizations/staff').send({
-      email: 'cashier@abcstore.in',
+      mobileNumber: '9876543212',
       fullName: 'Cashier User',
       roleId: cashierRoleId,
     });
@@ -199,10 +189,7 @@ describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
     const cashierMembershipId = addStaffRes.body.data.id;
 
     const cashierAgent = request.agent(ctx.app);
-    const loginCashier = await cashierAgent.post('/api/v1/auth/login').send({
-      email: 'cashier@abcstore.in',
-      password: 'TempPassword123!',
-    });
+    const loginCashier = await loginWithOtp(cashierAgent, '9876543212');
     expect(loginCashier.status).toBe(200);
 
     // Cashier can view products & create invoices, CANNOT create products or update settings

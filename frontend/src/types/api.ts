@@ -25,11 +25,26 @@ export interface PaginatedData<T> {
 
 export interface UserProfile {
   id: string;
-  email: string;
+  mobileNumber: string | null;
+  email: string | null;
   fullName: string;
   emailVerified: boolean;
-  mustChangePassword?: boolean;
+  avatarInitials?: string | null;
+  avatarUrl?: string | null;
   role?: 'USER' | 'SUPER_ADMIN';
+}
+
+/** GET and PATCH /auth/profile. The designation belongs to the active business. */
+export interface EditableProfile {
+  id: string;
+  fullName: string;
+  mobileNumber: string | null;
+  email: string | null;
+  /** False for older accounts that still sign in with this email. */
+  emailEditable: boolean;
+  designation: string | null;
+  avatarInitials: string | null;
+  avatarUrl: string | null;
 }
 
 export interface OrganizationMembershipSummary {
@@ -46,6 +61,7 @@ export interface OrganizationMembershipSummary {
   gstRegistered: boolean;
   isOwner: boolean;
   isActive: boolean;
+  designation?: string | null;
 }
 
 export interface AuthMeData {

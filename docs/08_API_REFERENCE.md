@@ -11,18 +11,22 @@ All endpoints return `{ "success": true, "data": ... }` or `{ "success": false, 
 
 ## Auth & Onboarding
 - `GET /auth/config` — Public auth mode flags (`emailVerificationRequired`, `authProvider`)
-- `POST /auth/register` | `POST /auth/login` (accepts normalized email OR `EMP-XXXX` Employee ID + optional `organizationName`) | `POST /auth/refresh` | `POST /auth/logout`
-- `POST /auth/forgot-password` | `POST /auth/reset-password` | `POST /auth/resend-verification`
+- `POST /auth/request-otp` | `POST /auth/verify-otp` — Mobile number login for owners and staff; a new number continues to business setup
+- `POST /auth/login` — Email + password, kept for Super Admin and older accounts | `POST /auth/link-mobile` — Attach a mobile number to an older email account
+- `POST /auth/refresh` | `POST /auth/logout`
+- `POST /auth/forgot-password` | `POST /auth/reset-password` — Email accounts only
 - `GET /auth/me` — Restore current user, memberships, active org, and permissions
-- `POST /auth/change-initial-password` — Complete mandatory first-login/temp password change (`mustChangePassword`)
+- `GET /auth/profile` | `PATCH /auth/profile` — Own profile: `fullName`, `email`, `designation` (kept per business), `avatarInitials` (up to 3), `avatarUrl` (JPEG/PNG data URL). The mobile number is read-only, and so is the email of accounts that sign in with it
 - `POST /auth/onboarding/complete` | `POST /auth/switch-organization`
 
 ## Organizations, Staff, Preferences & Data Import
 - `GET /organizations/current` | `PUT /organizations/current` | `POST /organizations/current/logo`
 - `PUT /organizations/settings` — Operational (`allowNegativeStock`, `blockExpiredSales`, `discountApprovalThreshold`, `valuationMethod`), GST tax, `employeeIdPrefix`, and invoice layout (`footerText`, `signatureLabel`, `showSignature`) settings (`settings:manage`)
 - `GET /organizations/preferences` | `PUT /organizations/preferences` — Per-user theme (`light`/`dark`/`system`) and display preferences
-- `GET /organizations/staff` | `POST /organizations/staff` (`passwordMode`: `auto` | `manual` | `invite`) | `PUT /organizations/staff/:membershipId` (`staff:manage`)
-- `POST /organizations/staff/:membershipId/reset-password` — Owner-only employee credential reset with temporary password (`staff:manage` + Owner role)
+- `GET /organizations/businesses` | `POST /organizations/businesses` — Businesses of the signed-in user
+- `GET /organizations/staff` | `POST /organizations/staff` (`fullName`, `mobileNumber`, `roleId`, `permissions`) | `PUT` / `DELETE /organizations/staff/:membershipId`
+- Permission codes are `<feature>:<view|create|edit|delete>`; staff follow their role unless custom permissions are saved
+- `GET /terms-templates` | `POST` | `PUT /:id` | `DELETE /:id` — Reusable invoice terms
 - `GET /organizations/roles` | `PUT /organizations/roles/:roleId/permissions` (`staff:manage`)
 - `POST /imports/preview` | `POST /imports/commit` — CSV validation preview & transactional bulk import (`products`, `customers`, `suppliers`, `opening_stock`) (`settings:manage`)
 

@@ -40,7 +40,7 @@ export function createGoodsReceiptRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new GoodsReceiptService(dbProvider);
 
-  router.get('/', requirePermission('purchases:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('goods_receipts:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema.parse(req.query);
       const data = await service.listGoodsReceipts(req.tenant!.organizationId, q);
@@ -52,7 +52,7 @@ export function createGoodsReceiptRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('purchases:manage'),
+    requirePermission('goods_receipts:create'),
     validateBody(createGrnSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -70,7 +70,7 @@ export function createGoodsReceiptRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('purchases:manage'),
+    requirePermission('goods_receipts:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getGoodsReceiptById(
@@ -86,7 +86,7 @@ export function createGoodsReceiptRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/create-bill',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:create'),
     validateBody(createBillFromGrnSchema),
     async (req: Request, res: Response, next) => {
       try {

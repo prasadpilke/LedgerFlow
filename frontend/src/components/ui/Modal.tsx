@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { Button } from './Button';
@@ -33,6 +33,39 @@ export function lockBodyScroll(): () => void {
   };
 }
 
+/**
+ * Shared behaviour for anything layered over the page: scroll lock, Escape closes only the
+ * top-most layer, and later layers stack above earlier ones. Returns the layer's z-index.
+ */
+export function useOverlayLayer(open: boolean, onClose: () => void): number {
+  const [stackIndex, setStackIndex] = useState(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const token = Symbol('overlay');
+    modalStack.push(token);
+    setStackIndex(modalStack.length - 1);
+    const unlock = lockBodyScroll();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && modalStack[modalStack.length - 1] === token) {
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      const idx = modalStack.lastIndexOf(token);
+      if (idx >= 0) modalStack.splice(idx, 1);
+      window.removeEventListener('keydown', onKeyDown);
+      unlock();
+    };
+  }, [open]);
+
+  return 100 + stackIndex * 10;
+}
+
 export function Modal({
   open,
   onClose,
@@ -46,44 +79,23 @@ export function Modal({
   children: React.ReactNode;
   maxWidth?: string;
 }) {
-  const [stackIndex, setStackIndex] = React.useState(0);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const modalToken = Symbol('modal');
-    modalStack.push(modalToken);
-    setStackIndex(modalStack.length - 1);
-    const unlock = lockBodyScroll();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && modalStack[modalStack.length - 1] === modalToken) {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      const idx = modalStack.lastIndexOf(modalToken);
-      if (idx >= 0) modalStack.splice(idx, 1);
-      window.removeEventListener('keydown', onKeyDown);
-      unlock();
-    };
-  }, [open, onClose]);
+  const zIndex = useOverlayLayer(open, onClose);
 
   if (!open || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
-      style={stackIndex > 0 ? { zIndex: 100 + stackIndex * 10 } : undefined}
+      style={zIndex > 100 ? { zIndex } : undefined}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4 sm:p-6 overflow-y-auto"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4 sm:p-6 overflow-y-auto lf-fade-in"
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`w-full ${maxWidth} bg-surface border border-line rounded-xl shadow-modal my-auto max-h-[calc(100vh-2rem)] sm:max-h-[calc(100vh-3rem)] flex flex-col overflow-hidden`}
+        className={`w-full ${maxWidth} bg-surface border border-line rounded-xl shadow-modal my-auto max-h-[calc(100vh-2rem)] sm:max-h-[calc(100vh-3rem)] flex flex-col overflow-hidden lf-pop-in`}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-line bg-surface shrink-0">
           <h2 className="text-base sm:text-lg font-semibold text-ink truncate pr-3">{title}</h2>

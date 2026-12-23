@@ -14,7 +14,7 @@ export function createApprovalRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ApprovalService(dbProvider);
 
-  router.get('/', requirePermission('approvals:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('approvals:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({
@@ -31,7 +31,7 @@ export function createApprovalRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/approve',
-    requirePermission('approvals:manage'),
+    requirePermission('approvals:edit'),
     validateBody(reviewSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -50,7 +50,7 @@ export function createApprovalRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/reject',
-    requirePermission('approvals:manage'),
+    requirePermission('approvals:edit'),
     validateBody(reviewSchema),
     async (req: Request, res: Response, next) => {
       try {

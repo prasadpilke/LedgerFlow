@@ -72,6 +72,27 @@
   }
 }
 
+/* Overlay motion (modals, slide-over drawers, popovers) */
+@keyframes lf-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes lf-pop-in { from { opacity: 0; transform: scale(0.97) translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes lf-flyout-in { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: none; } }
+.lf-fade-in { animation: lf-fade-in 160ms ease-out; }
+.lf-pop-in { animation: lf-pop-in 160ms ease-out; }
+.lf-flyout-in { animation: lf-flyout-in 120ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .lf-fade-in,
+  .lf-pop-in,
+  .lf-flyout-in { animation: none; }
+}
+
+/* Slide-over drawer: one scrolling body whose footer stays pinned to the bottom edge,
+   while the buttons remain inside the <form> they submit. */
+.slide-over-body { display: flex; flex-direction: column; }
+.slide-over-body > * { padding-bottom: 1.25rem; }
+.slide-over-body > :only-child { flex: 1 0 auto; display: flex; flex-direction: column; }
+.slide-over-body > :only-child > :nth-last-child(2) { margin-bottom: 1.25rem; }
+.slide-over-body .slide-over-footer { margin-top: auto !important; margin-bottom: -1.25rem !important; }
+
 @media print {
   .no-print {
     display: none !important;

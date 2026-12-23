@@ -17,6 +17,7 @@ import { buildPaginatedResult } from '../../utils/pagination.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { accessibleProductFilter } from '../products/productAccess.js';
 import { PaymentService, type PaymentMethod } from '../payments/payment.service.js';
 
 export interface PurchaseLineInput {
@@ -163,7 +164,7 @@ export class PurchaseService {
       })
       .from(products)
       .innerJoin(units, eq(units.id, products.unitId))
-      .where(inArray(products.id, productIds));
+      .where(and(inArray(products.id, productIds), accessibleProductFilter(organizationId)));
 
     const prodMap = new Map(prodRows.map((p) => [p.id, p]));
 
@@ -381,7 +382,7 @@ export class PurchaseService {
       const [latest] = await tx
         .select()
         .from(purchases)
-        .where(eq(purchases.id, created.id))
+        .where(and(eq(purchases.organizationId, organizationId), eq(purchases.id, created.id)))
         .limit(1);
       return { purchase: latest, items };
     }
@@ -497,7 +498,7 @@ export class PurchaseService {
       const items = await tx
         .select()
         .from(purchaseItems)
-        .where(eq(purchaseItems.purchaseId, purchaseId));
+        .where(and(eq(purchaseItems.organizationId, organizationId), eq(purchaseItems.purchaseId, purchaseId)));
 
       return { purchase: updated, items };
     });
@@ -567,7 +568,7 @@ export class PurchaseService {
         receivedBy: userId,
         updatedAt: new Date(),
       })
-      .where(eq(purchases.id, pur.id));
+      .where(and(eq(purchases.organizationId, organizationId), eq(purchases.id, pur.id)));
 
     await writeAuditLog(tx, {
       organizationId,
@@ -594,7 +595,7 @@ export class PurchaseService {
     const [updatedPurchase] = await tx
       .select()
       .from(purchases)
-      .where(eq(purchases.id, pur.id))
+      .where(and(eq(purchases.organizationId, organizationId), eq(purchases.id, pur.id)))
       .limit(1);
 
     return { purchase: updatedPurchase, items };

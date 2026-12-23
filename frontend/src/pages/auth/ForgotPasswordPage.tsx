@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { AuthLayout } from '../../layouts/AuthLayout';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 
 const schema = z.object({
   email: z.string().trim().email('Enter a valid email address'),
@@ -27,7 +27,7 @@ export function ForgotPasswordPage() {
       setSent(true);
     } catch (err) {
       setError('root', {
-        message: err instanceof ApiClientError ? err.message : 'Unable to send reset link',
+        message: apiErrorMessage(err) ?? 'Unable to send reset link',
       });
     }
   };

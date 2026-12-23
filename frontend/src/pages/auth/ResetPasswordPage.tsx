@@ -6,7 +6,7 @@ import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { AuthLayout } from '../../layouts/AuthLayout';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 
 const schema = z
   .object({
@@ -42,7 +42,7 @@ export function ResetPasswordPage() {
       navigate('/login');
     } catch (err) {
       setError('root', {
-        message: err instanceof ApiClientError ? err.message : 'Unable to reset password',
+        message: apiErrorMessage(err) ?? 'Unable to reset password',
       });
     }
   };

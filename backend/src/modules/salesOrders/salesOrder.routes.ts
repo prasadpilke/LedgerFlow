@@ -51,7 +51,7 @@ export function createSalesOrderRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new SalesOrderService(dbProvider);
 
-  router.get('/', requirePermission('sales_orders:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('sales_orders:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema.extend({ status: z.string().optional() }).parse(req.query);
       const data = await service.listSalesOrders(req.tenant!.organizationId, q);
@@ -63,7 +63,7 @@ export function createSalesOrderRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('sales_orders:manage'),
+    requirePermission('sales_orders:create'),
     validateBody(createOrderSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -81,7 +81,7 @@ export function createSalesOrderRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('sales_orders:manage'),
+    requirePermission('sales_orders:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getSalesOrderById(
@@ -97,7 +97,7 @@ export function createSalesOrderRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/status',
-    requirePermission('sales_orders:manage'),
+    requirePermission('sales_orders:edit'),
     validateBody(statusSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -116,7 +116,7 @@ export function createSalesOrderRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/convert-to-invoice',
-    requirePermission('sales:create'),
+    requirePermission('invoices:create'),
     validateBody(convertInvoiceSchema),
     async (req: Request, res: Response, next) => {
       try {

@@ -123,7 +123,7 @@ export class SalesOrderService {
       const items = await tx
         .select()
         .from(salesOrderItems)
-        .where(eq(salesOrderItems.salesOrderId, orderId));
+        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)));
 
       return { order, items };
     });
@@ -270,7 +270,7 @@ export class SalesOrderService {
       const [updated] = await tx
         .update(salesOrders)
         .set({ status, updatedAt: new Date() })
-        .where(eq(salesOrders.id, orderId))
+        .where(and(eq(salesOrders.organizationId, organizationId), eq(salesOrders.id, orderId)))
         .returning();
 
       await writeAuditLog(tx, {
@@ -315,7 +315,7 @@ export class SalesOrderService {
       const orderItems = await tx
         .select()
         .from(salesOrderItems)
-        .where(eq(salesOrderItems.salesOrderId, orderId));
+        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)));
 
       const itemMap = new Map(orderItems.map((i) => [i.id, i]));
       const fulfillLines =
@@ -349,7 +349,7 @@ export class SalesOrderService {
         await tx
           .update(salesOrderItems)
           .set({ fulfilledQuantity: round4(nextFulfilled) })
-          .where(eq(salesOrderItems.id, ordItem.id));
+          .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.id, ordItem.id)));
 
         invoiceItemsInput.push({
           productId: ordItem.productId,
@@ -364,7 +364,7 @@ export class SalesOrderService {
       const refreshedItems = await tx
         .select()
         .from(salesOrderItems)
-        .where(eq(salesOrderItems.salesOrderId, orderId));
+        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)));
 
       const allFulfilled = refreshedItems.every((i) =>
         dec(i.fulfilledQuantity).gte(dec(i.quantity)),
@@ -376,7 +376,7 @@ export class SalesOrderService {
           status: allFulfilled ? 'fulfilled' : 'partially_fulfilled',
           updatedAt: new Date(),
         })
-        .where(eq(salesOrders.id, orderId));
+        .where(and(eq(salesOrders.organizationId, organizationId), eq(salesOrders.id, orderId)));
 
       const invoiceResult = await this.salesService.createInvoiceInTx(tx, organizationId, userId, {
         customerId: order.customerId,

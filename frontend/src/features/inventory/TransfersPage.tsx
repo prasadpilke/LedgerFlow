@@ -13,7 +13,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Product, Warehouse } from '../../types/api';
 import { formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -51,7 +51,9 @@ export function TransfersPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canManage = hasPermission('transfers:manage');
+  const canCreate = hasPermission('warehouse_transfers:create');
+  const canProcess = hasPermission('warehouse_transfers:edit');
+  const canCancel = hasPermission('warehouse_transfers:delete');
 
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState('');
@@ -118,7 +120,7 @@ export function TransfersPage() {
       showToast('success', 'Stock transfer created');
     },
     onError: (err) => {
-      showToast('error', 'Transfer failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Transfer failed', apiErrorMessage(err));
     },
   });
 
@@ -131,7 +133,7 @@ export function TransfersPage() {
       showToast('success', `Transfer ${vars.action}ed`);
     },
     onError: (err) => {
-      showToast('error', 'Action failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Action failed', apiErrorMessage(err));
     },
   });
 
@@ -164,7 +166,7 @@ export function TransfersPage() {
             <Eye className="w-3.5 h-3.5 mr-1" />
             View
           </Button>
-          {canManage && t.status === 'draft' && (
+          {canProcess && t.status === 'draft' && (
             <Button
               size="sm"
               variant="secondary"
@@ -175,7 +177,7 @@ export function TransfersPage() {
               Dispatch
             </Button>
           )}
-          {canManage && t.status === 'in_transit' && (
+          {canProcess && t.status === 'in_transit' && (
             <Button
               size="sm"
               variant="primary"
@@ -186,7 +188,7 @@ export function TransfersPage() {
               Receive
             </Button>
           )}
-          {canManage && ['draft', 'in_transit'].includes(t.status) && (
+          {canCancel && ['draft', 'in_transit'].includes(t.status) && (
             <Button
               size="sm"
               variant="ghost"
@@ -210,7 +212,7 @@ export function TransfersPage() {
         title="Inter-Warehouse Stock Transfers"
         subtitle="Move inventory between warehouses with full in-transit tracking and ledger audit"
         actions={
-          canManage ? (
+          canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
               <Plus className="w-4 h-4 mr-1.5" />
               New Transfer
@@ -263,7 +265,7 @@ export function TransfersPage() {
               onChange={(e) => setFromWarehouseId(e.target.value)}
               addNewLabel="Add New Warehouse"
               onAddNew={
-                hasPermission('warehouses:manage')
+                hasPermission('warehouses:create')
                   ? (q) => {
                       setWhTarget('from');
                       setWhInitialName(q);
@@ -286,7 +288,7 @@ export function TransfersPage() {
               onChange={(e) => setToWarehouseId(e.target.value)}
               addNewLabel="Add New Warehouse"
               onAddNew={
-                hasPermission('warehouses:manage')
+                hasPermission('warehouses:create')
                   ? (q) => {
                       setWhTarget('to');
                       setWhInitialName(q);

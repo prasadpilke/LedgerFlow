@@ -11,7 +11,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, ProductBatch, Product, Warehouse } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -20,7 +20,7 @@ export function BatchesPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canAdjust = hasPermission('inventory:adjust');
+  const canAdjust = hasPermission('stock_adjustments:create');
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
@@ -97,7 +97,7 @@ export function BatchesPage() {
       showToast('success', 'Batch recorded');
     },
     onError: (err) => {
-      showToast('error', 'Failed to add batch', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to add batch', apiErrorMessage(err));
     },
   });
 
@@ -253,7 +253,7 @@ export function BatchesPage() {
               onChange={(e) => setForm((p) => ({ ...p, warehouseId: e.target.value }))}
               addNewLabel="Add New Warehouse"
               onAddNew={
-                hasPermission('warehouses:manage')
+                hasPermission('warehouses:create')
                   ? (q) => {
                       setWhInitialName(q);
                       setWhQuickOpen(true);

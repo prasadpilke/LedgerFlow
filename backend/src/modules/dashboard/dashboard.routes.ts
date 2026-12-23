@@ -27,12 +27,12 @@ function buildDashboardScope(req: Request): DashboardScope {
   const p = tenant.permissions;
   return {
     canViewFinancials: isOwner || p.has('reports:view'),
-    canViewSales: isOwner || p.has('sales:view') || p.has('reports:view'),
-    canViewPurchases: isOwner || p.has('purchases:manage') || p.has('reports:view'),
-    canViewExpenses: isOwner || p.has('expenses:manage') || p.has('reports:view'),
-    canViewApprovals: isOwner || p.has('approvals:manage'),
-    canViewCustomers: isOwner || p.has('customers:manage') || p.has('sales:view'),
-    canViewSuppliers: isOwner || p.has('suppliers:manage') || p.has('purchases:manage'),
+    canViewSales: isOwner || p.has('invoices:view') || p.has('reports:view'),
+    canViewPurchases: isOwner || p.has('purchase_bills:view') || p.has('reports:view'),
+    canViewExpenses: isOwner || p.has('expenses:view') || p.has('reports:view'),
+    canViewApprovals: isOwner || p.has('approvals:view'),
+    canViewCustomers: isOwner || p.has('customers:view'),
+    canViewSuppliers: isOwner || p.has('vendors:view'),
   };
 }
 

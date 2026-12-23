@@ -10,7 +10,7 @@ import { normalizeCorsOrigins } from './utils/cookies.js';
 import { createAuthenticateMiddleware } from './middleware/authenticate.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { apiRateLimiter } from './middleware/rateLimiters.js';
-import { createResolveOrganizationMiddleware } from './middleware/resolveOrganization.js';
+import { createRequireBusinessContextMiddleware } from './middleware/requireBusinessContext.js';
 import { requireSuperAdmin } from './middleware/requireSuperAdmin.js';
 import { createAdminRouter } from './modules/admin/admin.routes.js';
 import { createApprovalRouter } from './modules/approvals/approval.routes.js';
@@ -52,6 +52,7 @@ import {
 import { createStockCountRouter } from './modules/stockCounts/stockCount.routes.js';
 import { createSupplierRouter } from './modules/suppliers/supplier.routes.js';
 import { createTransferRouter } from './modules/transfers/transfer.routes.js';
+import { createTermsTemplateRouter } from './modules/termsTemplates/termsTemplate.routes.js';
 import { createTrashRouter } from './modules/trash/trash.routes.js';
 import { createWarehouseRouter } from './modules/warehouses/warehouse.routes.js';
 import type {
@@ -135,7 +136,7 @@ export function createApp(deps: AppDependencies): Express {
       env.STORAGE_PROVIDER === 'local' ||
       (!isPlaceholderValue(env.SUPABASE_URL) && !isPlaceholderValue(env.SUPABASE_SERVICE_ROLE_KEY));
 
-    const ready = dbOk && authConfigured;
+    const ready = dbOk;
     res.status(ready ? 200 : 503).json({
       success: ready,
       data: {
@@ -159,7 +160,7 @@ export function createApp(deps: AppDependencies): Express {
   app.get('/api/v1/health/ready', handleHealth);
 
   const authenticate = createAuthenticateMiddleware(deps.authProvider, deps.dbProvider);
-  const resolveOrganization = createResolveOrganizationMiddleware(deps.dbProvider);
+  const requireBusinessContext = createRequireBusinessContextMiddleware(deps.dbProvider);
 
   const v1 = express.Router();
 
@@ -172,8 +173,8 @@ export function createApp(deps: AppDependencies): Express {
   // Platform Super Admin Bird's-Eye View routes (strictly excluded from tenant ERP workspace)
   v1.use('/admin', authenticate, requireSuperAdmin, createAdminRouter(deps.dbProvider));
 
-  // Real-time SSE hub (strictly tenant-isolated via resolveOrganization)
-  v1.use('/realtime', authenticate, resolveOrganization, createRealtimeRouter());
+  // Real-time SSE hub (strictly tenant-isolated via requireBusinessContext)
+  v1.use('/realtime', authenticate, requireBusinessContext, createRealtimeRouter());
 
   // Publish tenant-scoped realtime sync events whenever a mutation succeeds
   v1.use((req, res, next) => {
@@ -219,7 +220,9 @@ export function createApp(deps: AppDependencies): Express {
       if (path.startsWith('/payments')) return { entity: 'payments', action };
       if (path.startsWith('/expenses')) return { entity: 'expenses', action };
       if (path.startsWith('/organizations/businesses')) return { entity: 'businesses', action };
-      if (path.startsWith('/organizations')) return { entity: 'settings', action };
+      if (path.startsWith('/organizations') || path.startsWith('/terms-templates')) {
+        return { entity: 'settings', action };
+      }
       if (path.startsWith('/approvals')) return { entity: 'expenses', action };
       if (path.startsWith('/imports/commit')) {
         const t = String(body?.entityType ?? '');
@@ -253,44 +256,50 @@ export function createApp(deps: AppDependencies): Express {
 
   // Tenant-scoped routes (require authenticated user + active organization membership)
   v1.use(
+    '/terms-templates',
+    authenticate,
+    requireBusinessContext,
+    createTermsTemplateRouter(deps.dbProvider),
+  );
+  v1.use(
     '/organizations',
     authenticate,
-    resolveOrganization,
-    createOrganizationRouter(deps.dbProvider, deps.authProvider, deps.storageProvider),
+    requireBusinessContext,
+    createOrganizationRouter(deps.dbProvider, deps.storageProvider),
   );
-  v1.use('/products', authenticate, resolveOrganization, createProductRouter(deps.dbProvider, deps.storageProvider));
-  v1.use('/categories', authenticate, resolveOrganization, createCategoryRouter(deps.dbProvider));
-  v1.use('/units', authenticate, resolveOrganization, createUnitRouter(deps.dbProvider));
-  v1.use('/inventory', authenticate, resolveOrganization, createInventoryRouter(deps.dbProvider));
-  v1.use('/warehouses', authenticate, resolveOrganization, createWarehouseRouter(deps.dbProvider));
-  v1.use('/transfers', authenticate, resolveOrganization, createTransferRouter(deps.dbProvider));
-  v1.use('/stock-counts', authenticate, resolveOrganization, createStockCountRouter(deps.dbProvider));
-  v1.use('/customers', authenticate, resolveOrganization, createCustomerRouter(deps.dbProvider));
-  v1.use('/price-lists', authenticate, resolveOrganization, createPriceListRouter(deps.dbProvider));
-  v1.use('/suppliers', authenticate, resolveOrganization, createSupplierRouter(deps.dbProvider));
-  v1.use('/purchase-orders', authenticate, resolveOrganization, createPurchaseOrderRouter(deps.dbProvider));
-  v1.use('/goods-receipts', authenticate, resolveOrganization, createGoodsReceiptRouter(deps.dbProvider));
-  v1.use('/purchases', authenticate, resolveOrganization, createPurchaseRouter(deps.dbProvider));
-  v1.use('/purchase-returns', authenticate, resolveOrganization, createPurchaseReturnRouter(deps.dbProvider));
-  v1.use('/debit-notes', authenticate, resolveOrganization, createDebitNoteRouter(deps.dbProvider));
-  v1.use('/quotations', authenticate, resolveOrganization, createQuotationRouter(deps.dbProvider));
-  v1.use('/sales-orders', authenticate, resolveOrganization, createSalesOrderRouter(deps.dbProvider));
-  v1.use('/sales', authenticate, resolveOrganization, createSalesRouter(deps.dbProvider));
-  v1.use('/sales-ext', authenticate, resolveOrganization, createSalesExtensionsRouter(deps.dbProvider));
-  v1.use('/sales-returns', authenticate, resolveOrganization, createSalesReturnRouter(deps.dbProvider));
-  v1.use('/credit-notes', authenticate, resolveOrganization, createCreditNoteRouter(deps.dbProvider));
-  v1.use('/documents', authenticate, resolveOrganization, createDocumentShareRouter(deps.dbProvider));
-  v1.use('/payments', authenticate, resolveOrganization, createPaymentRouter(deps.dbProvider));
-  v1.use('/expenses', authenticate, resolveOrganization, createExpenseRouter(deps.dbProvider));
-  v1.use('/books', authenticate, resolveOrganization, createBooksRouter(deps.dbProvider));
-  v1.use('/compliance', authenticate, resolveOrganization, createComplianceRouter(deps.dbProvider));
-  v1.use('/trash', authenticate, resolveOrganization, createTrashRouter(deps.dbProvider));
-  v1.use('/cleanup', authenticate, resolveOrganization, createCleanupRouter(deps.dbProvider));
-  v1.use('/approvals', authenticate, resolveOrganization, createApprovalRouter(deps.dbProvider));
-  v1.use('/notifications', authenticate, resolveOrganization, createNotificationRouter(deps.dbProvider));
-  v1.use('/imports', authenticate, resolveOrganization, createImportRouter(deps.dbProvider));
-  v1.use('/dashboard', authenticate, resolveOrganization, createDashboardRouter(deps.dbProvider));
-  v1.use('/reports', authenticate, resolveOrganization, createReportsRouter(deps.dbProvider));
+  v1.use('/products', authenticate, requireBusinessContext, createProductRouter(deps.dbProvider, deps.storageProvider));
+  v1.use('/categories', authenticate, requireBusinessContext, createCategoryRouter(deps.dbProvider));
+  v1.use('/units', authenticate, requireBusinessContext, createUnitRouter(deps.dbProvider));
+  v1.use('/inventory', authenticate, requireBusinessContext, createInventoryRouter(deps.dbProvider));
+  v1.use('/warehouses', authenticate, requireBusinessContext, createWarehouseRouter(deps.dbProvider));
+  v1.use('/transfers', authenticate, requireBusinessContext, createTransferRouter(deps.dbProvider));
+  v1.use('/stock-counts', authenticate, requireBusinessContext, createStockCountRouter(deps.dbProvider));
+  v1.use('/customers', authenticate, requireBusinessContext, createCustomerRouter(deps.dbProvider));
+  v1.use('/price-lists', authenticate, requireBusinessContext, createPriceListRouter(deps.dbProvider));
+  v1.use('/suppliers', authenticate, requireBusinessContext, createSupplierRouter(deps.dbProvider));
+  v1.use('/purchase-orders', authenticate, requireBusinessContext, createPurchaseOrderRouter(deps.dbProvider));
+  v1.use('/goods-receipts', authenticate, requireBusinessContext, createGoodsReceiptRouter(deps.dbProvider));
+  v1.use('/purchases', authenticate, requireBusinessContext, createPurchaseRouter(deps.dbProvider));
+  v1.use('/purchase-returns', authenticate, requireBusinessContext, createPurchaseReturnRouter(deps.dbProvider));
+  v1.use('/debit-notes', authenticate, requireBusinessContext, createDebitNoteRouter(deps.dbProvider));
+  v1.use('/quotations', authenticate, requireBusinessContext, createQuotationRouter(deps.dbProvider));
+  v1.use('/sales-orders', authenticate, requireBusinessContext, createSalesOrderRouter(deps.dbProvider));
+  v1.use('/sales', authenticate, requireBusinessContext, createSalesRouter(deps.dbProvider));
+  v1.use('/sales-ext', authenticate, requireBusinessContext, createSalesExtensionsRouter(deps.dbProvider));
+  v1.use('/sales-returns', authenticate, requireBusinessContext, createSalesReturnRouter(deps.dbProvider));
+  v1.use('/credit-notes', authenticate, requireBusinessContext, createCreditNoteRouter(deps.dbProvider));
+  v1.use('/documents', authenticate, requireBusinessContext, createDocumentShareRouter(deps.dbProvider));
+  v1.use('/payments', authenticate, requireBusinessContext, createPaymentRouter(deps.dbProvider));
+  v1.use('/expenses', authenticate, requireBusinessContext, createExpenseRouter(deps.dbProvider));
+  v1.use('/books', authenticate, requireBusinessContext, createBooksRouter(deps.dbProvider));
+  v1.use('/compliance', authenticate, requireBusinessContext, createComplianceRouter(deps.dbProvider));
+  v1.use('/trash', authenticate, requireBusinessContext, createTrashRouter(deps.dbProvider));
+  v1.use('/cleanup', authenticate, requireBusinessContext, createCleanupRouter(deps.dbProvider));
+  v1.use('/approvals', authenticate, requireBusinessContext, createApprovalRouter(deps.dbProvider));
+  v1.use('/notifications', authenticate, requireBusinessContext, createNotificationRouter(deps.dbProvider));
+  v1.use('/imports', authenticate, requireBusinessContext, createImportRouter(deps.dbProvider));
+  v1.use('/dashboard', authenticate, requireBusinessContext, createDashboardRouter(deps.dbProvider));
+  v1.use('/reports', authenticate, requireBusinessContext, createReportsRouter(deps.dbProvider));
 
   app.use('/api/v1', v1);
 

@@ -54,7 +54,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
   const service = new ComplianceService(dbProvider);
 
   // E-Way Dispatch
-  router.get('/eway-bills', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/eway-bills', requirePermission('invoices:view', 'delivery_challans:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listEwayBills(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -65,7 +65,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/eway-bills',
-    requirePermission('sales:create'),
+    requirePermission('invoices:edit', 'delivery_challans:edit'),
     validateBody(createEwaySchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -82,7 +82,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
   );
 
   // GST Overview & GSTR-2A/2B ITC Match
-  router.get('/gst-overview', requirePermission('reports:view'), async (req: Request, res: Response, next) => {
+  router.get('/gst-overview', requirePermission('gst_reports:view'), async (req: Request, res: Response, next) => {
     try {
       const month = typeof req.query.month === 'string' ? req.query.month : undefined;
       const data = await service.getGstOverview(req.tenant!.organizationId, month);
@@ -92,7 +92,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
     }
   });
 
-  router.get('/gstr-portal', requirePermission('reports:view'), async (req: Request, res: Response, next) => {
+  router.get('/gstr-portal', requirePermission('gst_reports:view'), async (req: Request, res: Response, next) => {
     try {
       const returnType = req.query.returnType === '2B' ? '2B' : '2A';
       const period = typeof req.query.period === 'string' ? req.query.period : undefined;
@@ -105,7 +105,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/gstr-portal/import',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:create'),
     validateBody(importGstrSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -122,7 +122,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
   );
 
   // Payment Follow-up Rules
-  router.get('/followups', requirePermission('payments:manage'), async (req: Request, res: Response, next) => {
+  router.get('/followups', requirePermission('payment_receipts:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listFollowups(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -133,7 +133,7 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/followups',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(followupSchema),
     async (req: Request, res: Response, next) => {
       try {

@@ -7,7 +7,7 @@ import { Card, PageHeader } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatDate } from '../../utils/format';
 
@@ -52,7 +52,7 @@ export function NotificationsPage() {
       showToast('success', 'Operational alerts scanned & refreshed');
     },
     onError: (err) => {
-      showToast('error', 'Refresh failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Refresh failed', apiErrorMessage(err));
     },
   });
 

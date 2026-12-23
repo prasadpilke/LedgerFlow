@@ -8,6 +8,7 @@ import { PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
@@ -16,7 +17,7 @@ import type { Customer, PaginatedData } from '../../types/api';
 import { formatCurrency } from '../../utils/format';
 
 export function CustomersPage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -41,6 +42,8 @@ export function CustomersPage() {
     setEditing(null);
     setModalOpen(true);
   };
+
+  useCreateParam(openCreate);
 
   const openEdit = (c: Customer) => {
     setEditing(c);
@@ -101,10 +104,12 @@ export function CustomersPage() {
           <Link to={`/contacts/customers/${c.id}`} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
             <Eye className="h-4 w-4" />
           </Link>
-          <button type="button" onClick={() => openEdit(c)} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
-            <Edit2 className="h-4 w-4" />
-          </button>
-          {c.status === 'active' && (
+          {hasPermission('customers:edit') && (
+            <button type="button" onClick={() => openEdit(c)} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
+              <Edit2 className="h-4 w-4" />
+            </button>
+          )}
+          {c.status === 'active' && hasPermission('customers:delete') && (
             <button
               type="button"
               onClick={() => setArchiving(c)}
@@ -124,10 +129,12 @@ export function CustomersPage() {
         title="Customers"
         subtitle="Manage customer profiles, GSTIN details, and receivables"
         actions={
-          <Button onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            Add Customer
-          </Button>
+          hasPermission('customers:create') && (
+            <Button onClick={openCreate}>
+              <Plus className="h-4 w-4" />
+              Add Customer
+            </Button>
+          )
         }
       />
 

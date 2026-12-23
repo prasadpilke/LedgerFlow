@@ -6,19 +6,21 @@ import { Button } from '../../components/ui/Button';
 import { PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, PaymentRecord, Supplier } from '../../types/api';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
 
 export function PaymentsPage() {
   const { activeOrg, hasPermission } = useAuth();
+  const canReceive = hasPermission('payment_receipts:create');
+  const canPay = hasPermission('payments_made:create');
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -34,7 +36,7 @@ export function PaymentsPage() {
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
   const [extraSuppliers, setExtraSuppliers] = useState<Supplier[]>([]);
 
-  const [partyType, setPartyType] = useState<'customer' | 'supplier'>('customer');
+  const [partyType, setPartyType] = useState<'customer' | 'supplier'>(canReceive ? 'customer' : 'supplier');
   const [partyId, setPartyId] = useState('');
   const [amount, setAmount] = useState('');
   const [paymentDate, setPaymentDate] = useState(todayIso());
@@ -86,7 +88,7 @@ export function PaymentsPage() {
       setNotes('');
     },
     onError: (err) => {
-      showToast('error', 'Failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed', apiErrorMessage(err));
     },
   });
 
@@ -140,10 +142,12 @@ export function PaymentsPage() {
         title="Payments"
         subtitle="Track incoming customer receipts and outgoing supplier payments"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            Record Payment
-          </Button>
+          (canReceive || canPay) && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              Record Payment
+            </Button>
+          )
         }
       />
 
@@ -180,7 +184,7 @@ export function PaymentsPage() {
         }
       />
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Record Payment">
+      <SlideOverDrawer open={modalOpen} onClose={() => setModalOpen(false)} title="Record Payment">
         <div className="space-y-4">
           <Select
             label="Party Type"
@@ -190,8 +194,8 @@ export function PaymentsPage() {
               setPartyId('');
             }}
           >
-            <option value="customer">Customer Receipt (Incoming)</option>
-            <option value="supplier">Supplier Payment (Outgoing)</option>
+            {canReceive && <option value="customer">Customer Receipt (Incoming)</option>}
+            {canPay && <option value="supplier">Supplier Payment (Outgoing)</option>}
           </Select>
 
           <Select
@@ -202,13 +206,13 @@ export function PaymentsPage() {
             addNewLabel={partyType === 'customer' ? 'Add New Customer' : 'Add New Supplier'}
             onAddNew={
               partyType === 'customer'
-                ? hasPermission('customers:manage')
+                ? hasPermission('customers:create')
                   ? (q) => {
                       setCustInitialName(q);
                       setCustQuickOpen(true);
                     }
                   : undefined
-                : hasPermission('suppliers:manage')
+                : hasPermission('vendors:create')
                   ? (q) => {
                       setSupInitialName(q);
                       setSupQuickOpen(true);
@@ -258,16 +262,16 @@ export function PaymentsPage() {
           <Input label="Reference #" value={referenceNumber} onChange={(e) => setReferenceNumber(e.target.value)} />
           <Input label="Notes" value={notes} onChange={(e) => setNotes(e.target.value)} />
 
-          <div className="flex justify-end gap-2">
+          <DrawerFooter>
             <Button variant="secondary" onClick={() => setModalOpen(false)}>
               Cancel
             </Button>
             <Button onClick={() => createMutation.mutate()} isLoading={createMutation.isPending}>
               Save Payment
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
 
       <QuickAddCustomerModal
         open={custQuickOpen}

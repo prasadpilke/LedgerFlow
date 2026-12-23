@@ -25,6 +25,7 @@ import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { accessibleProductFilter } from '../products/productAccess.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { PaymentService, type PaymentMethod } from '../payments/payment.service.js';
 
@@ -127,7 +128,7 @@ export class SalesService {
       limit: number;
       search?: string;
       status?: string;
-      docType?: string;
+      docTypes: readonly SalesDocType[];
       customerId?: string;
       fromDate?: string;
       toDate?: string;
@@ -137,10 +138,8 @@ export class SalesService {
       const conditions = [
         eq(salesInvoices.organizationId, organizationId),
         isNull(salesInvoices.deletedAt),
+        inArray(salesInvoices.docType, [...query.docTypes]),
       ];
-      if (query.docType && query.docType !== 'all') {
-        conditions.push(eq(salesInvoices.docType, query.docType));
-      }
       if (query.status && query.status !== 'all') {
         conditions.push(eq(salesInvoices.status, query.status));
       }
@@ -177,6 +176,19 @@ export class SalesService {
         .offset((query.page - 1) * query.limit);
 
       return buildPaginatedResult(rows, count, query.page, query.limit);
+    });
+  }
+
+  /** Document type of a sales document, used to pick the permission that guards it. */
+  async getDocType(organizationId: string, invoiceId: string): Promise<string> {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [row] = await tx
+        .select({ docType: salesInvoices.docType })
+        .from(salesInvoices)
+        .where(and(eq(salesInvoices.id, invoiceId), eq(salesInvoices.organizationId, organizationId)))
+        .limit(1);
+      if (!row) throw new NotFoundError('Sales invoice not found');
+      return row.docType;
     });
   }
 
@@ -285,7 +297,7 @@ export class SalesService {
       })
       .from(products)
       .innerJoin(units, eq(units.id, products.unitId))
-      .where(inArray(products.id, productIds));
+      .where(and(inArray(products.id, productIds), accessibleProductFilter(organizationId)));
 
     const prodMap = new Map(prodRows.map((p) => [p.id, p]));
 
@@ -728,7 +740,7 @@ export class SalesService {
       const items = await tx
         .select()
         .from(salesInvoiceItems)
-        .where(eq(salesInvoiceItems.invoiceId, created.id));
+        .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, created.id)));
       result = { invoice: created, items };
     }
 
@@ -836,7 +848,7 @@ export class SalesService {
         finalizedBy: userId,
         updatedAt: new Date(),
       })
-      .where(eq(salesInvoices.id, inv.id));
+      .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)));
 
     await writeAuditLog(tx, {
       organizationId,
@@ -869,7 +881,7 @@ export class SalesService {
     const [updatedInvoice] = await tx
       .select()
       .from(salesInvoices)
-      .where(eq(salesInvoices.id, inv.id))
+      .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)))
       .limit(1);
 
     return { invoice: updatedInvoice, items };
@@ -969,7 +981,7 @@ export class SalesService {
           convertedInvoiceId: finalResult.invoice.id,
           updatedAt: new Date(),
         })
-        .where(eq(salesInvoices.id, source.id));
+        .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, source.id)));
 
       return finalResult;
     });
@@ -1063,7 +1075,7 @@ export class SalesService {
           cancelledBy: userId,
           updatedAt: new Date(),
         })
-        .where(eq(salesInvoices.id, inv.id))
+        .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)))
         .returning();
 
       await writeAuditLog(tx, {

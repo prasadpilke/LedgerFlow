@@ -21,9 +21,12 @@ import {
 
 export const users = pgTable('users', {
   id: uuid('id').defaultRandom().primaryKey(),
-  email: varchar('email', { length: 255 }).notNull().unique(),
+  mobileNumber: varchar('mobile_number', { length: 16 }).unique(),
+  email: varchar('email', { length: 255 }).unique(),
   fullName: varchar('full_name', { length: 200 }).notNull(),
   phone: varchar('phone', { length: 30 }),
+  avatarInitials: varchar('avatar_initials', { length: 3 }),
+  avatarUrl: text('avatar_url'),
   emailVerified: boolean('email_verified').notNull().default(false),
   isActive: boolean('is_active').notNull().default(true),
   platformRole: varchar('platform_role', { length: 30 }).notNull().default('USER'),
@@ -33,6 +36,16 @@ export const users = pgTable('users', {
   passwordUpdatedAt: timestamp('password_updated_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const authOtps = pgTable('auth_otps', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  mobileNumber: varchar('mobile_number', { length: 16 }).notNull(),
+  otpHash: varchar('otp_hash', { length: 128 }).notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
 export const authIdentities = pgTable(
@@ -133,6 +146,9 @@ export const roles = pgTable(
 export const rolePermissions = pgTable(
   'role_permissions',
   {
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
     roleId: uuid('role_id')
       .notNull()
       .references(() => roles.id, { onDelete: 'cascade' }),
@@ -146,6 +162,9 @@ export const rolePermissions = pgTable(
 export const membershipRoles = pgTable(
   'membership_roles',
   {
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
     membershipId: uuid('membership_id')
       .notNull()
       .references(() => organizationMemberships.id, { onDelete: 'cascade' }),
@@ -154,6 +173,27 @@ export const membershipRoles = pgTable(
       .references(() => roles.id, { onDelete: 'cascade' }),
   },
   (t) => [primaryKey({ columns: [t.membershipId, t.roleId] })],
+);
+
+export const staffPermissions = pgTable(
+  'staff_permissions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    feature: varchar('feature', { length: 60 }).notNull(),
+    canView: boolean('can_view').notNull().default(false),
+    canCreate: boolean('can_create').notNull().default(false),
+    canEdit: boolean('can_edit').notNull().default(false),
+    canDelete: boolean('can_delete').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique().on(t.organizationId, t.userId, t.feature)],
 );
 
 // ============================================================================
@@ -1623,3 +1663,19 @@ export const documentShareTokens = pgTable('document_share_tokens', {
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const termsTemplates = pgTable(
+  'terms_templates',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 120 }).notNull(),
+    body: text('body').notNull(),
+    isDefault: boolean('is_default').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique().on(t.organizationId, t.title)],
+);

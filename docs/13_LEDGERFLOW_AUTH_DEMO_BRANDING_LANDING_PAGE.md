@@ -1,5 +1,7 @@
 # 13 — LedgerFlow Auth Recovery, Demo Data System, Branding & Public Website
 
+> **Superseded:** login is now mobile number + OTP for owners and staff. The password, temporary-password and `DEMO_SEED_PASSWORD` steps below are history only. Demo owner: 9800001001.
+
 ## 1. Ravi Kumar Authentication Root Cause & Fix
 - **Root Cause**: Database and Supabase Auth inspection for `ravi1123@gmail.com` confirmed that while `users` (`ac17cbfe-1d07-40e8-8e34-1178ec3d2658`), `organization_memberships` (`Hardware shop`, `stock_manager`, `EMP-0002`), `auth_identities` (`229662d7-9598-4f50-993e-b3f4403e8ef7`), and the Supabase Auth account existed, `password_updated_at` was `null` and no password had ever been provisioned on Supabase Auth when his account was originally created via invite-only flow. Consequently, password sign-in returned `Invalid login credentials`.
 - **Fix Applied**: Retained his existing Supabase Auth user (`229662d7-9598-4f50-993e-b3f4403e8ef7`) and `Hardware shop` membership (`e127093a-1427-44ff-b809-63d5e9a29c37`) with zero duplicate records, provisioned a fresh cryptographic temporary password via Supabase Auth Admin API with `email_confirm: true` and `must_change_password = true`, and verified live Supabase sign-in (`signInWithPassword`) cleanly.
@@ -70,7 +72,7 @@
 
 ## 11. Landing Page Components
 - [PublicLayout.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/layouts/PublicLayout.tsx) — Shared header (Features dropdown, Industries dropdown, Why LedgerFlow, Pricing, Partner With Us, Light/Dark toggle, Log In, Start Free Trial + mobile drawer), scroll-to-top + `#anchor` smooth scrolling, and shared deep-navy footer.
-- [ProductPreview.tsx](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/components/public/ProductPreview.tsx) — Clean UI overview card matching implemented capabilities without fake data or gradients.
+- [landing/](file:///d:/INVENTORY%20MANAGEMENT%20APPLICATION/frontend/src/components/public/landing) — Landing page sections (hero copy and showcase, metrics strip, audiences, feature tabs, how it works, workflow, module explorer, security rows, FAQ). All text and data are in `content.ts`; interactive previews use sample data only. Animations are in `styles/landing.css` and `landing/motion.tsx`.
 
 ---
 
@@ -83,7 +85,7 @@
 
 ## 13. Files Changed
 - **Backend & DB**: `database/migrations/0006_demo_and_public_inquiries.sql`, `backend/src/config/env.ts`, `backend/src/app.ts`, `backend/src/database/schema.ts`, `backend/src/database/demoManager.ts`, `demoSeed.ts`, `demoClean.ts`, `backend/src/providers/auth/supabaseAuthProvider.ts`, `backend/src/modules/auth/auth.routes.ts`, `backend/src/modules/organizations/organization.service.ts`, `organization.routes.ts`, `backend/src/modules/products/product.routes.ts`, `backend/src/modules/dashboard/dashboard.routes.ts`, `dashboard.service.ts`, `backend/src/modules/public/public.routes.ts`, `backend/src/tests/employeeAuth.test.ts`, `phase2.test.ts`, `demoAndPublic.test.ts`, `package.json`, `backend/package.json`.
-- **Frontend**: `frontend/public/logo.svg`, `frontend/index.html`, `frontend/src/components/ui/Logo.tsx`, `Select.tsx`, `frontend/src/components/public/ProductPreview.tsx`, `frontend/src/providers/ThemeProvider.tsx`, `frontend/src/layouts/AuthLayout.tsx`, `AppLayout.tsx`, `PublicLayout.tsx`, `frontend/src/app/AppRouter.tsx`, `ProtectedRoute.tsx`, `frontend/src/pages/auth/LoginPage.tsx`, `RegisterPage.tsx`, `frontend/src/pages/public/*`, `frontend/src/features/dashboard/DashboardPage.tsx`, `products/ProductsPage.tsx`, `products/ProductDetailPage.tsx`, `settings/SettingsPage.tsx`, `TeamStaffPage.tsx`, `customers/CustomersPage.tsx`, `suppliers/SuppliersPage.tsx`, `inventory/StockHistoryPage.tsx`, `payments/PaymentsPage.tsx`, `purchases/PurchaseEntryPage.tsx`, `PurchasesListPage.tsx`, `sales/CreateInvoicePage.tsx`, `InvoicesListPage.tsx`, `SalesReturnsPage.tsx`, `frontend/src/tests/app.test.tsx`.
+- **Frontend**: `frontend/public/logo.svg`, `frontend/index.html`, `frontend/src/components/ui/Logo.tsx`, `Select.tsx`, `frontend/src/components/public/landing/*`, `frontend/src/providers/ThemeProvider.tsx`, `frontend/src/layouts/AuthLayout.tsx`, `AppLayout.tsx`, `PublicLayout.tsx`, `frontend/src/app/AppRouter.tsx`, `ProtectedRoute.tsx`, `frontend/src/pages/auth/LoginPage.tsx`, `RegisterPage.tsx`, `frontend/src/pages/public/*`, `frontend/src/features/dashboard/DashboardPage.tsx`, `products/ProductsPage.tsx`, `products/ProductDetailPage.tsx`, `settings/SettingsPage.tsx`, `TeamStaffPage.tsx`, `customers/CustomersPage.tsx`, `suppliers/SuppliersPage.tsx`, `inventory/StockHistoryPage.tsx`, `payments/PaymentsPage.tsx`, `purchases/PurchaseEntryPage.tsx`, `PurchasesListPage.tsx`, `sales/CreateInvoicePage.tsx`, `InvoicesListPage.tsx`, `SalesReturnsPage.tsx`, `frontend/src/tests/app.test.tsx`.
 
 ---
 

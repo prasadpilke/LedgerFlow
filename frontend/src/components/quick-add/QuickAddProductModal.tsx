@@ -5,7 +5,7 @@ import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type {
   Category,
   PaginatedData,
@@ -17,7 +17,7 @@ import type {
 import { invalidateEntityQueries, mergeCreated } from '../../utils/queryInvalidation';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
-import { Modal } from '../ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../ui/SlideOverDrawer';
 import { Select } from '../ui/Select';
 import { Textarea } from '../ui/Textarea';
 import { QuickAddCategoryModal } from './QuickAddCategoryModal';
@@ -113,13 +113,13 @@ export function QuickAddProductModal({
   const suppliersQ = useQuery({
     queryKey: ['suppliers-select', activeOrg?.organizationId],
     queryFn: () => apiClient.get<PaginatedData<Supplier>>('/suppliers?limit=100&status=active'),
-    enabled: open && hasPermission('suppliers:manage'),
+    enabled: open && hasPermission('vendors:view', 'products:create'),
   });
 
   const warehousesQ = useQuery({
     queryKey: ['warehouses-select', activeOrg?.organizationId],
     queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
-    enabled: open && hasPermission('inventory:view'),
+    enabled: open && hasPermission('warehouses:view', 'products:create'),
   });
 
   const form = useForm<ProductFormValues>({
@@ -223,13 +223,13 @@ export function QuickAddProductModal({
       onClose();
     },
     onError: (err) => {
-      showToast('error', 'Failed to save product', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to save product', apiErrorMessage(err));
     },
   });
 
   const canCreateTaxonomy = hasPermission('products:create');
-  const canCreateSupplier = hasPermission('suppliers:manage');
-  const canCreateWarehouse = hasPermission('warehouses:manage');
+  const canCreateSupplier = hasPermission('vendors:create');
+  const canCreateWarehouse = hasPermission('warehouses:create');
 
   const categories = mergeCreated(categoriesQ.data, extraCats);
   const units = mergeCreated(unitsQ.data, extraUnits);
@@ -238,7 +238,7 @@ export function QuickAddProductModal({
 
   return (
     <>
-      <Modal
+      <SlideOverDrawer
         open={open}
         onClose={onClose}
         title={editing ? 'Edit Product' : 'Add New Product'}
@@ -410,16 +410,16 @@ export function QuickAddProductModal({
 
           <Textarea label="Description" {...form.register('description')} />
 
-          <div className="flex justify-end gap-2 pt-3 border-t border-line">
+          <DrawerFooter>
             <Button type="button" variant="secondary" onClick={onClose}>
               Cancel
             </Button>
             <Button type="submit" isLoading={saveMutation.isPending}>
               {editing ? 'Save Changes' : 'Create Product'}
             </Button>
-          </div>
+          </DrawerFooter>
         </form>
-      </Modal>
+      </SlideOverDrawer>
 
       <QuickAddCategoryModal
         open={catQuickOpen}

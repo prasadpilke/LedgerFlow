@@ -9,7 +9,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { ApprovalRequest, PaginatedData } from '../../types/api';
 import { formatDate } from '../../utils/format';
 
@@ -52,7 +52,7 @@ export function ApprovalsPage() {
       showToast('success', 'Decision recorded');
     },
     onError: (err) => {
-      showToast('error', 'Decision failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Decision failed', apiErrorMessage(err));
     },
   });
 

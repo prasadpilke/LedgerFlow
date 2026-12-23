@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { eq, inArray, sql } from 'drizzle-orm';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
@@ -26,7 +25,7 @@ export const DEMO_ORG_SLUG = 'hardware-shop-demo';
 export const DEMO_ORG_NAME = 'Hardware Shop Demo';
 
 export interface DemoAccountSpec {
-  email: string;
+  mobileNumber: string;
   fullName: string;
   roleCode: 'business_owner' | 'cashier' | 'stock_manager' | 'accountant';
   designation: string;
@@ -35,28 +34,28 @@ export interface DemoAccountSpec {
 
 export const DEMO_ACCOUNTS: readonly DemoAccountSpec[] = [
   {
-    email: 'demo-owner@ledgerflow.local',
+    mobileNumber: '+919800001001',
     fullName: 'Vikram Mehta (Demo Owner)',
     roleCode: 'business_owner',
     designation: 'Business Owner',
     department: 'Management',
   },
   {
-    email: 'demo-cashier@ledgerflow.local',
+    mobileNumber: '+919800001002',
     fullName: 'Ananya Verma (Demo Billing)',
     roleCode: 'cashier',
     designation: 'Billing Executive',
     department: 'Sales Counter',
   },
   {
-    email: 'demo-stock@ledgerflow.local',
+    mobileNumber: '+919800001003',
     fullName: 'Rohan Nair (Demo Stock)',
     roleCode: 'stock_manager',
     designation: 'Warehouse Supervisor',
     department: 'Inventory',
   },
   {
-    email: 'demo-accountant@ledgerflow.local',
+    mobileNumber: '+919800001004',
     fullName: 'Neha Kulkarni (Demo Accounts)',
     roleCode: 'accountant',
     designation: 'Senior Accountant',
@@ -73,99 +72,30 @@ function assertDemoAllowed(options?: { allowInTest?: boolean }): void {
   }
 }
 
-async function ensureAuthAndDbUser(
-  dbProvider: DatabaseProvider,
-  authProvider: AuthProvider,
-  spec: { email: string; fullName: string; password: string },
-): Promise<{ userId: string; providerUserId: string }> {
-  const email = spec.email.trim().toLowerCase();
-
-  let providerUserId = '';
-  let providerName = authProvider.providerName;
-
-  if (authProvider.provisionEmployeeUser) {
-    const res = await authProvider.provisionEmployeeUser({
-      email,
-      fullName: spec.fullName,
-      password: spec.password,
-      emailConfirm: true,
-    });
-    providerUserId = res.identity.providerUserId;
-    providerName = res.identity.provider;
-  } else {
-    const res = await authProvider.signUp({
-      email,
-      password: spec.password,
-      fullName: spec.fullName,
-    });
-    providerUserId = res.identity.providerUserId;
-    providerName = res.identity.provider;
-  }
-
-  const userId = await dbProvider.transaction(async (tx) => {
-    const [existing] = await tx.select().from(users).where(eq(users.email, email)).limit(1);
-    let uid: string;
-    if (existing) {
-      uid = existing.id;
-      await tx
-        .update(users)
-        .set({
-          fullName: spec.fullName,
-          isActive: true,
-          emailVerified: true,
-          mustChangePassword: false,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, uid));
-    } else {
-      const [created] = await tx
-        .insert(users)
-        .values({
-          email,
-          fullName: spec.fullName,
-          emailVerified: true,
-          isActive: true,
-          mustChangePassword: false,
-        })
-        .returning();
-      uid = created.id;
-    }
-
-    await tx
-      .insert(authIdentities)
-      .values({
-        userId: uid,
-        provider: providerName,
-        providerUserId,
-      })
-      .onConflictDoUpdate({
-        target: [authIdentities.userId, authIdentities.provider],
-        set: { providerUserId },
-      });
-
-    return uid;
-  });
-
-  return { userId, providerUserId };
+async function ensureDemoOwner(dbProvider: DatabaseProvider, spec: DemoAccountSpec): Promise<string> {
+  await dbProvider.db
+    .insert(users)
+    .values({ mobileNumber: spec.mobileNumber, phone: spec.mobileNumber, fullName: spec.fullName })
+    .onConflictDoNothing({ target: users.mobileNumber });
+  const [owner] = await dbProvider.db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.mobileNumber, spec.mobileNumber))
+    .limit(1);
+  return owner.id;
 }
 
 export async function seedDemoData(
   dbProvider: DatabaseProvider,
-  authProvider: AuthProvider,
-  options?: { allowInTest?: boolean; passwordOverride?: string },
+  options?: { allowInTest?: boolean },
 ): Promise<{
   alreadySeeded: boolean;
   organizationId: string;
   organizationName: string;
-  accounts: Array<{ email: string; roleCode: string }>;
+  accounts: Array<{ mobileNumber: string; roleCode: string }>;
   counts: { products: number; invoices: number; purchases: number; customers: number; suppliers: number };
 }> {
   assertDemoAllowed(options);
-
-  const demoPassword =
-    options?.passwordOverride ||
-    env.DEMO_SEED_PASSWORD?.trim() ||
-    `Demo!${crypto.randomBytes(6).toString('hex')}9`;
 
   const [existingDemoOrg] = await dbProvider.db
     .select()
@@ -183,13 +113,13 @@ export async function seedDemoData(
         alreadySeeded: true,
         organizationId: existingDemoOrg.id,
         organizationName: existingDemoOrg.name,
-        accounts: DEMO_ACCOUNTS.map((a) => ({ email: a.email, roleCode: a.roleCode })),
+        accounts: DEMO_ACCOUNTS.map((a) => ({ mobileNumber: a.mobileNumber, roleCode: a.roleCode })),
         counts: { products: existingProdCount, invoices: 0, purchases: 0, customers: 0, suppliers: 0 },
       };
     }
   }
 
-  const orgService = new OrganizationService(dbProvider, authProvider);
+  const orgService = new OrganizationService(dbProvider);
   const warehouseService = new WarehouseService(dbProvider);
   const productService = new ProductService(dbProvider);
   const customerService = new CustomerService(dbProvider);
@@ -207,17 +137,12 @@ export async function seedDemoData(
   const transferService = new TransferService(dbProvider);
 
   const ownerSpec = DEMO_ACCOUNTS[0];
-  const ownerAuth = await ensureAuthAndDbUser(dbProvider, authProvider, {
-    email: ownerSpec.email,
-    fullName: ownerSpec.fullName,
-    password: demoPassword,
-  });
+  const ownerAuth = { userId: await ensureDemoOwner(dbProvider, ownerSpec) };
 
   const org = existingDemoOrg
     ? existingDemoOrg
     : await orgService.createOrganizationFromOnboarding(ownerAuth.userId, {
         ownerFullName: ownerSpec.fullName,
-        ownerPhone: '9800001001',
         businessName: DEMO_ORG_NAME,
         businessType: 'retail',
         addressLine1: '42 Industrial Estate, Peenya',
@@ -225,7 +150,6 @@ export async function seedDemoData(
         state: 'Karnataka',
         pinCode: '560058',
         country: 'India',
-        gstRegistered: true,
         gstin: '29DEMO0000A1Z5',
         currency: 'INR',
         timezone: 'Asia/Kolkata',
@@ -248,20 +172,17 @@ export async function seedDemoData(
     const targetRole = roleByCode.get(acc.roleCode);
     if (!targetRole) continue;
     try {
-      const createdStaff = await orgService.inviteOrAddStaff(org.id, ownerAuth.userId, {
-        email: acc.email,
-        fullName: acc.fullName,
-        roleId: targetRole.id,
-        department: acc.department,
-        designation: acc.designation,
-        passwordMode: 'manual',
-        initialPassword: demoPassword,
-      });
-      // Mark demo staff passwords ready to sign in without forced rotation friction
-      await dbProvider.db
-        .update(users)
-        .set({ mustChangePassword: false, updatedAt: new Date() })
-        .where(eq(users.email, createdStaff.email.toLowerCase()));
+      await orgService.addStaff(
+        org.id,
+        { userId: ownerAuth.userId, isOwner: true, permissions: new Set() },
+        {
+          mobileNumber: acc.mobileNumber,
+          fullName: acc.fullName,
+          roleId: targetRole.id,
+          department: acc.department,
+          designation: acc.designation,
+        },
+      );
     } catch {
       // Idempotent guard if demo staff already linked
     }
@@ -514,7 +435,7 @@ export async function seedDemoData(
     alreadySeeded: false,
     organizationId: org.id,
     organizationName: org.name,
-    accounts: DEMO_ACCOUNTS.map((a) => ({ email: a.email, roleCode: a.roleCode })),
+    accounts: DEMO_ACCOUNTS.map((a) => ({ mobileNumber: a.mobileNumber, roleCode: a.roleCode })),
     counts: {
       products: createdProducts.length,
       invoices: 3,

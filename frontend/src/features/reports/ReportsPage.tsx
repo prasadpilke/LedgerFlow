@@ -16,7 +16,7 @@ import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginationMeta } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { VisualAnalyticsTab } from './components/VisualAnalyticsTab';
@@ -202,7 +202,7 @@ export function ReportsPage({ initialTab = 'visual' }: { initialTab?: ReportTab 
       }
       showToast('success', 'CSV exported');
     } catch (err) {
-      showToast('error', 'Export failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Export failed', apiErrorMessage(err));
     } finally {
       setExporting(false);
     }

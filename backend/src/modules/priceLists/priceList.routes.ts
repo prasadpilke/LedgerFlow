@@ -27,7 +27,7 @@ export function createPriceListRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new PriceListService(dbProvider);
 
-  router.get('/', requirePermission('sales:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('price_lists:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listPriceLists(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -38,7 +38,7 @@ export function createPriceListRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('customers:manage'),
+    requirePermission('price_lists:create'),
     validateBody(createPriceListSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -56,7 +56,7 @@ export function createPriceListRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('sales:view'),
+    requirePermission('price_lists:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getPriceListById(
@@ -72,7 +72,7 @@ export function createPriceListRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('customers:manage'),
+    requirePermission('price_lists:edit'),
     validateBody(updatePriceListSchema),
     async (req: Request, res: Response, next) => {
       try {

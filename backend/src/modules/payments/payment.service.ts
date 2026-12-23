@@ -1,4 +1,4 @@
-import { and, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   customers,
   organizations,
@@ -46,6 +46,7 @@ export class PaymentService {
       page: number;
       limit: number;
       search?: string;
+      partyTypes: ReadonlyArray<'customer' | 'supplier'>;
       direction?: 'incoming' | 'outgoing';
       paymentMethod?: string;
       fromDate?: string;
@@ -53,7 +54,11 @@ export class PaymentService {
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(payments.organizationId, organizationId), isNull(payments.deletedAt)];
+      const conditions = [
+        eq(payments.organizationId, organizationId),
+        isNull(payments.deletedAt),
+        inArray(payments.partyType, [...query.partyTypes]),
+      ];
       if (query.direction) conditions.push(eq(payments.direction, query.direction));
       if (query.paymentMethod) conditions.push(eq(payments.paymentMethod, query.paymentMethod));
       if (query.fromDate) conditions.push(sql`${payments.paymentDate} >= ${query.fromDate}`);
@@ -215,7 +220,7 @@ export class PaymentService {
             status: newStatus,
             updatedAt: new Date(),
           })
-          .where(eq(salesInvoices.id, inv.id));
+          .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)));
 
         await writeAuditLog(tx, {
           organizationId,
@@ -355,7 +360,7 @@ export class PaymentService {
           status: newStatus,
           updatedAt: new Date(),
         })
-        .where(eq(purchases.id, pur.id));
+        .where(and(eq(purchases.organizationId, organizationId), eq(purchases.id, pur.id)));
 
       await writeAuditLog(tx, {
         organizationId,
@@ -428,7 +433,7 @@ export class PaymentService {
         .from(tdsEntries)
         .leftJoin(customers, eq(customers.id, tdsEntries.customerId))
         .leftJoin(suppliers, eq(suppliers.id, tdsEntries.supplierId))
-        .where(and(...cond))
+        .where(and(eq(tdsEntries.organizationId, organizationId), ...cond))
         .orderBy(desc(tdsEntries.entryDate), desc(tdsEntries.createdAt));
     });
   }

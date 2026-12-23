@@ -5,12 +5,13 @@ import { QuickAddSupplierModal } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, PaymentRecord, Purchase, Supplier } from '../../types/api';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -39,7 +40,7 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
     queryKey: ['supplier-payments-list', tab, activeOrg?.organizationId],
     queryFn: () =>
       apiClient.get<PaginatedData<PaymentRecord>>(
-        `/payments?limit=50&direction=${tab === 'payouts' ? 'outgoing' : 'incoming'}`,
+        `/payments?limit=50&partyType=supplier&direction=${tab === 'payouts' ? 'outgoing' : 'incoming'}`,
       ),
   });
 
@@ -54,6 +55,8 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
     queryFn: () => apiClient.get<PaginatedData<Purchase>>('/purchases?limit=50'),
     enabled: modalOpen && tab === 'payouts',
   });
+
+  useCreateParam(() => setModalOpen(true));
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -76,10 +79,10 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
       setAmount('');
       setRefNo('');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
-  const rows = (paymentsQ.data?.items ?? []).filter((p) => p.partyType === 'supplier');
+  const rows = paymentsQ.data?.items ?? [];
   const unpaidBills = (billsQ.data?.items ?? []).filter(
     (b) => Number(b.balanceDue) > 0 && b.status !== 'draft' && b.status !== 'cancelled',
   );
@@ -90,10 +93,12 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
         title={tab === 'payouts' ? 'Supplier Payouts' : 'Supplier Refunds'}
         subtitle="Settle supplier purchase bills or record refunds received from returned stock"
         actions={
-          <Button onClick={() => setModalOpen(true)}>
-            <Plus className="h-4 w-4" />
-            {tab === 'payouts' ? 'Record Supplier Payout' : 'Record Supplier Refund'}
-          </Button>
+          hasPermission('payments_made:create') && (
+            <Button onClick={() => setModalOpen(true)}>
+              <Plus className="h-4 w-4" />
+              {tab === 'payouts' ? 'Record Supplier Payout' : 'Record Supplier Refund'}
+            </Button>
+          )
         }
       />
 
@@ -154,7 +159,7 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
         </table>
       </Card>
 
-      <Modal
+      <SlideOverDrawer
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={tab === 'payouts' ? 'Record Supplier Payout' : 'Record Supplier Refund'}
@@ -188,7 +193,7 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
             onChange={(e) => setSupplierId(e.target.value)}
             addNewLabel="Add New Supplier"
             onAddNew={
-              hasPermission('suppliers:manage')
+              hasPermission('vendors:create')
                 ? (q) => {
                     setSupInitialName(q);
                     setSupQuickOpen(true);
@@ -220,14 +225,14 @@ export function SupplierPayoutsPage({ initialMode = 'payouts' }: { initialMode?:
             <Input label="Cheque / Ref #" value={refNo} onChange={(e) => setRefNo(e.target.value)} />
           </div>
           <Input label="Notes" value={notes} onChange={(e) => setNotes(e.target.value)} />
-          <div className="flex justify-end gap-2 pt-2">
+          <DrawerFooter>
             <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
             <Button isLoading={createMutation.isPending} onClick={() => createMutation.mutate()}>
               Save Entry
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
 
       <QuickAddSupplierModal
         open={supQuickOpen}

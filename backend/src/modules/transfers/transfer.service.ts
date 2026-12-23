@@ -16,6 +16,7 @@ import { dec, getFinancialYear, round4, todayIsoDate } from '../../utils/money.j
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { accessibleProductFilter, assertProductsAccessible } from '../products/productAccess.js';
 
 export interface CreateTransferInput {
   fromWarehouseId: string;
@@ -180,7 +181,7 @@ export class TransferService {
         .from(stockTransferItems)
         .innerJoin(products, eq(products.id, stockTransferItems.productId))
         .leftJoin(productVariants, eq(productVariants.id, stockTransferItems.variantId))
-        .where(eq(stockTransferItems.transferId, transferId));
+        .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
 
       const [creator] = await tx
         .select({ fullName: users.fullName })
@@ -233,7 +234,14 @@ export class TransferService {
       const prodRows = await tx
         .select()
         .from(products)
-        .where(and(inArray(products.id, productIds), isNull(products.deletedAt)));
+        .where(
+          and(
+            inArray(products.id, productIds),
+            accessibleProductFilter(organizationId),
+            isNull(products.deletedAt),
+          ),
+        );
+      await assertProductsAccessible(tx, organizationId, input.items);
       const prodMap = new Map(prodRows.map((p) => [p.id, p]));
       for (const item of input.items) {
         if (!prodMap.has(item.productId)) {
@@ -312,7 +320,7 @@ export class TransferService {
     const items = await tx
       .select()
       .from(stockTransferItems)
-      .where(eq(stockTransferItems.transferId, transferId));
+      .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
 
     for (const item of items) {
       await this.inventoryService.recordMovementInTx(tx, {
@@ -346,7 +354,7 @@ export class TransferService {
         dispatchedBy: userId,
         updatedAt: new Date(),
       })
-      .where(eq(stockTransfers.id, transferId))
+      .where(and(eq(stockTransfers.organizationId, organizationId), eq(stockTransfers.id, transferId)))
       .returning();
 
     await writeAuditLog(tx, {
@@ -385,7 +393,7 @@ export class TransferService {
       const items = await tx
         .select()
         .from(stockTransferItems)
-        .where(eq(stockTransferItems.transferId, transferId));
+        .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
 
       for (const item of items) {
         const [srcBal] = await tx
@@ -434,7 +442,7 @@ export class TransferService {
         await tx
           .update(stockTransferItems)
           .set({ receivedQuantity: item.quantity })
-          .where(eq(stockTransferItems.id, item.id));
+          .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.id, item.id)));
       }
 
       const [updated] = await tx
@@ -445,7 +453,7 @@ export class TransferService {
           receivedBy: userId,
           updatedAt: new Date(),
         })
-        .where(eq(stockTransfers.id, transferId))
+        .where(and(eq(stockTransfers.organizationId, organizationId), eq(stockTransfers.id, transferId)))
         .returning();
 
       await writeAuditLog(tx, {
@@ -480,7 +488,7 @@ export class TransferService {
         const items = await tx
           .select()
           .from(stockTransferItems)
-          .where(eq(stockTransferItems.transferId, transferId));
+          .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
 
         for (const item of items) {
           await this.adjustInTransit(tx, {
@@ -510,7 +518,7 @@ export class TransferService {
       const [updated] = await tx
         .update(stockTransfers)
         .set({ status: 'cancelled', updatedAt: new Date() })
-        .where(eq(stockTransfers.id, transferId))
+        .where(and(eq(stockTransfers.organizationId, organizationId), eq(stockTransfers.id, transferId)))
         .returning();
 
       await writeAuditLog(tx, {

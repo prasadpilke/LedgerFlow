@@ -96,7 +96,7 @@ export class StockCountService {
       .from(stockCountItems)
       .innerJoin(products, eq(products.id, stockCountItems.productId))
       .leftJoin(productVariants, eq(productVariants.id, stockCountItems.variantId))
-      .where(eq(stockCountItems.stockCountId, countId));
+      .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.stockCountId, countId)));
 
     return { ...session, items };
   }
@@ -223,7 +223,7 @@ export class StockCountService {
       const existingItems = await tx
         .select()
         .from(stockCountItems)
-        .where(eq(stockCountItems.stockCountId, countId));
+        .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.stockCountId, countId)));
       const itemMap = new Map(existingItems.map((i) => [i.id, i]));
 
       for (const entry of entries) {
@@ -238,13 +238,13 @@ export class StockCountService {
             varianceQuantity: round4(variance),
             remarks: entry.remarks !== undefined ? entry.remarks : existing.remarks,
           })
-          .where(eq(stockCountItems.id, existing.id));
+          .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.id, existing.id)));
       }
 
       await tx
         .update(stockCounts)
         .set({ updatedAt: new Date() })
-        .where(eq(stockCounts.id, countId));
+        .where(and(eq(stockCounts.organizationId, organizationId), eq(stockCounts.id, countId)));
 
       await writeAuditLog(tx, {
         organizationId,
@@ -273,7 +273,7 @@ export class StockCountService {
       const items = await tx
         .select()
         .from(stockCountItems)
-        .where(eq(stockCountItems.stockCountId, countId));
+        .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.stockCountId, countId)));
 
       const totalVarianceAbs = items.reduce(
         (acc, i) => acc.plus(dec(i.varianceQuantity ?? 0).abs()),
@@ -283,7 +283,7 @@ export class StockCountService {
       await tx
         .update(stockCounts)
         .set({ status: 'submitted', submittedAt: new Date(), updatedAt: new Date() })
-        .where(eq(stockCounts.id, countId));
+        .where(and(eq(stockCounts.organizationId, organizationId), eq(stockCounts.id, countId)));
 
       await tx.insert(approvalRequests).values({
         organizationId,
@@ -323,7 +323,7 @@ export class StockCountService {
     const items = await tx
       .select()
       .from(stockCountItems)
-      .where(eq(stockCountItems.stockCountId, countId));
+      .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.stockCountId, countId)));
 
     for (const item of items) {
       const variance = dec(item.varianceQuantity ?? 0);
@@ -353,7 +353,7 @@ export class StockCountService {
         appliedAt: new Date(),
         updatedAt: new Date(),
       })
-      .where(eq(stockCounts.id, countId))
+      .where(and(eq(stockCounts.organizationId, organizationId), eq(stockCounts.id, countId)))
       .returning();
 
     await tx
@@ -404,7 +404,7 @@ export class StockCountService {
       const [updated] = await tx
         .update(stockCounts)
         .set({ status: 'rejected', updatedAt: new Date() })
-        .where(eq(stockCounts.id, countId))
+        .where(and(eq(stockCounts.organizationId, organizationId), eq(stockCounts.id, countId)))
         .returning();
 
       await tx

@@ -81,7 +81,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo(
     () => ({ theme, resolvedTheme: theme, setTheme }),
-    [theme],
+    [theme, isAuthenticated, activeOrganizationId],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

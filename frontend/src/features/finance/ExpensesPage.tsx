@@ -7,11 +7,13 @@ import { Card, PageHeader, StatCard } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Expense, ExpenseCategory, PaginatedData } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 
@@ -31,8 +33,8 @@ export function ExpensesPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canManage = hasPermission('expenses:manage');
-  const canApprove = hasPermission('approvals:manage');
+  const canCreate = hasPermission('expenses:create');
+  const canApprove = hasPermission('approvals:edit');
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
@@ -86,7 +88,7 @@ export function ExpensesPage() {
       showToast('success', 'Expense category added');
     },
     onError: (err) => {
-      showToast('error', 'Failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed', apiErrorMessage(err));
     },
   });
 
@@ -105,7 +107,7 @@ export function ExpensesPage() {
       showToast('success', 'Expense recorded');
     },
     onError: (err) => {
-      showToast('error', 'Failed to save expense', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to save expense', apiErrorMessage(err));
     },
   });
 
@@ -117,7 +119,7 @@ export function ExpensesPage() {
       showToast('success', `Expense ${vars.action}d`);
     },
     onError: (err) => {
-      showToast('error', 'Action failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Action failed', apiErrorMessage(err));
     },
   });
 
@@ -149,12 +151,12 @@ export function ExpensesPage() {
               Approve
             </Button>
           )}
-          {canManage && ['draft', 'approved'].includes(e.status) && (
+          {hasPermission('expenses:edit') && ['draft', 'approved'].includes(e.status) && (
             <Button size="sm" variant="primary" onClick={() => actionMutation.mutate({ id: e.id, action: 'pay' })}>
               Mark Paid
             </Button>
           )}
-          {canManage && ['draft', 'pending_approval', 'approved'].includes(e.status) && (
+          {hasPermission('expenses:delete') && ['draft', 'pending_approval', 'approved'].includes(e.status) && (
             <Button size="sm" variant="ghost" onClick={() => actionMutation.mutate({ id: e.id, action: 'cancel' })}>
               <XCircle className="w-3.5 h-3.5 text-status-danger" />
             </Button>
@@ -166,13 +168,15 @@ export function ExpensesPage() {
 
   const categories = categoriesQ.data ?? [];
 
+  useCreateParam(() => setCreateOpen(true));
+
   return (
     <div className="space-y-5">
       <PageHeader
         title="Operating Expenses"
         subtitle="Track overheads, rent, utilities, transport, and salaries for operating profit visibility"
         actions={
-          canManage ? (
+          canCreate ? (
             <div className="flex gap-2">
               <Button variant="secondary" onClick={() => setCategoryOpen(true)}>
                 + Category
@@ -265,7 +269,7 @@ export function ExpensesPage() {
         />
       </Card>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Record Operating Expense">
+      <SlideOverDrawer open={createOpen} onClose={() => setCreateOpen(false)} title="Record Operating Expense">
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -358,16 +362,16 @@ export function ExpensesPage() {
             />
             Submit to Approval Queue before payment
           </label>
-          <div className="flex justify-end gap-2 pt-2">
+          <DrawerFooter>
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={createExpenseMutation.isPending}>
               Save Expense
             </Button>
-          </div>
+          </DrawerFooter>
         </form>
-      </Modal>
+      </SlideOverDrawer>
 
       <Modal open={categoryOpen} onClose={() => setCategoryOpen(false)} title="New Expense Category">
         <form

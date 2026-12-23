@@ -9,7 +9,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { useAuth } from '../../providers/AuthProvider';
 import { useTheme, type ThemeMode } from '../../providers/ThemeProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 
 export type SettingsTab = 'profile' | 'tax' | 'invoice' | 'preferences';
 
@@ -58,7 +58,8 @@ interface OrgDetailResponse {
 }
 
 export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTab }) {
-  const { activeOrg, refreshSession } = useAuth();
+  const { activeOrg, refreshSession, hasPermission } = useAuth();
+  const canEdit = hasPermission('settings:edit');
   const { theme, setTheme } = useTheme();
   const { showToast } = useToast();
   const qc = useQueryClient();
@@ -91,7 +92,7 @@ export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTa
       showToast('success', 'Business settings saved');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Save failed', apiErrorMessage(err));
     },
   });
 
@@ -102,7 +103,7 @@ export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTa
       showToast('success', 'Settings updated');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Save failed', apiErrorMessage(err));
     },
   });
 
@@ -180,7 +181,7 @@ export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTa
                 </Select>
               </div>
               <div className="flex justify-end">
-                <Button onClick={() => saveProfileMutation.mutate()} isLoading={saveProfileMutation.isPending}>
+                <Button disabled={!canEdit} onClick={() => saveProfileMutation.mutate()} isLoading={saveProfileMutation.isPending}>
                   Save Business Profile
                 </Button>
               </div>
@@ -324,7 +325,7 @@ export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTa
                 </label>
               </div>
               <div className="flex justify-end">
-                <Button onClick={() => saveSettingsMutation.mutate()} isLoading={saveSettingsMutation.isPending}>
+                <Button disabled={!canEdit} onClick={() => saveSettingsMutation.mutate()} isLoading={saveSettingsMutation.isPending}>
                   Save Invoice Settings
                 </Button>
               </div>
@@ -411,7 +412,7 @@ export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTa
                     Open Data Import Wizard
                   </Link>
                 </div>
-                <Button onClick={() => saveSettingsMutation.mutate()} isLoading={saveSettingsMutation.isPending}>
+                <Button disabled={!canEdit} onClick={() => saveSettingsMutation.mutate()} isLoading={saveSettingsMutation.isPending}>
                   Save Preferences
                 </Button>
               </div>

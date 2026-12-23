@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Category } from '../../types/api';
 import { invalidateEntityQueries } from '../../utils/queryInvalidation';
 import { Button } from '../ui/Button';
@@ -57,7 +57,7 @@ export function QuickAddCategoryModal({
       onClose();
     },
     onError: (err) => {
-      showToast('error', 'Failed to save category', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to save category', apiErrorMessage(err));
     },
   });
 

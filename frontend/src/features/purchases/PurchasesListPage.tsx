@@ -62,7 +62,7 @@ export function PurchasesListPage() {
         title="Purchases"
         subtitle="Track supplier bills, goods receipts, and vendor payments"
         actions={
-          hasPermission('purchases:manage') && (
+          hasPermission('purchase_bills:create') && (
             <Link to="/purchases/new">
               <Button>
                 <Plus className="h-4 w-4" />

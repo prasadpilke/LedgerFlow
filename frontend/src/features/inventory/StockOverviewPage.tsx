@@ -6,12 +6,13 @@ import { Button } from '../../components/ui/Button';
 import { PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency, formatNumber } from '../../utils/format';
 
@@ -38,6 +39,7 @@ export function StockOverviewPage() {
   const [search, setSearch] = useState('');
   const [lowStockOnly, setLowStockOnly] = useState(false);
 
+  const [adjustOpen, setAdjustOpen] = useState(false);
   const [adjustItem, setAdjustItem] = useState<InventoryRow | null>(null);
   const [adjType, setAdjType] = useState<'positive' | 'negative'>('positive');
   const [adjQty, setAdjQty] = useState('1');
@@ -56,6 +58,16 @@ export function StockOverviewPage() {
     },
   });
 
+  const adjustableQ = useQuery({
+    queryKey: ['inventory-adjustable', activeOrg?.organizationId],
+    queryFn: () => apiClient.get<PaginatedData<InventoryRow>>('/inventory?limit=100'),
+    enabled: adjustOpen,
+  });
+  const adjustable = [...(adjustableQ.data?.items ?? [])];
+  if (adjustItem && !adjustable.some((r) => r.productId === adjustItem.productId)) {
+    adjustable.unshift(adjustItem);
+  }
+
   const adjustMutation = useMutation({
     mutationFn: () =>
       apiClient.post('/inventory/adjustments', {
@@ -67,13 +79,20 @@ export function StockOverviewPage() {
     onSuccess: () => {
       syncEntity(qc, 'inventories', { businessId: activeOrg?.organizationId });
       showToast('success', 'Stock updated');
-      setAdjustItem(null);
+      setAdjustOpen(false);
       setAdjRemarks('');
     },
     onError: (err) => {
-      showToast('error', 'Adjustment failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Adjustment failed', apiErrorMessage(err));
     },
   });
+
+  const openAdjust = (row: InventoryRow | null) => {
+    setAdjustItem(row);
+    setAdjustOpen(true);
+  };
+
+  useCreateParam(() => openAdjust(null));
 
   const columns: ColumnDef<InventoryRow>[] = [
     {
@@ -123,8 +142,8 @@ export function StockOverviewPage() {
       header: 'Actions',
       align: 'right',
       render: (r) =>
-        hasPermission('inventory:adjust') ? (
-          <Button size="sm" variant="secondary" onClick={() => setAdjustItem(r)}>
+        hasPermission('stock_adjustments:create') ? (
+          <Button size="sm" variant="secondary" onClick={() => openAdjust(r)}>
             <SlidersHorizontal className="h-3.5 w-3.5" />
             Adjust
           </Button>
@@ -137,6 +156,14 @@ export function StockOverviewPage() {
       <PageHeader
         title="Stock Overview"
         subtitle="Real-time inventory balances and reorder alerts"
+        actions={
+          hasPermission('stock_adjustments:create') && (
+            <Button onClick={() => openAdjust(null)}>
+              <SlidersHorizontal className="h-4 w-4" />
+              Stock Adjustment
+            </Button>
+          )
+        }
       />
 
       <DataTable
@@ -167,12 +194,31 @@ export function StockOverviewPage() {
         }
       />
 
-      <Modal
-        open={Boolean(adjustItem)}
-        onClose={() => setAdjustItem(null)}
-        title={`Adjust Stock: ${adjustItem?.name ?? ''}`}
+      <SlideOverDrawer
+        open={adjustOpen}
+        onClose={() => setAdjustOpen(false)}
+        title="Stock Adjustment"
       >
         <div className="space-y-4">
+          <Select
+            label="Product"
+            required
+            searchable
+            value={adjustItem?.productId ?? ''}
+            onChange={(e) => setAdjustItem(adjustable.find((r) => r.productId === e.target.value) ?? null)}
+            description={
+              adjustItem
+                ? `In stock: ${formatNumber(adjustItem.currentStock)} ${adjustItem.unitShortName}`
+                : undefined
+            }
+          >
+            <option value="">Select product...</option>
+            {adjustable.map((r) => (
+              <option key={r.productId} value={r.productId}>
+                {r.name} ({r.sku})
+              </option>
+            ))}
+          </Select>
           <Select
             label="Adjustment Type"
             value={adjType}
@@ -196,16 +242,19 @@ export function StockOverviewPage() {
             onChange={(e) => setAdjRemarks(e.target.value)}
             placeholder="Reason for adjustment"
           />
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setAdjustItem(null)}>
+          <DrawerFooter>
+            <Button variant="secondary" onClick={() => setAdjustOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={() => adjustMutation.mutate()} isLoading={adjustMutation.isPending}>
+            <Button
+              onClick={() => adjustMutation.mutate()}
+              disabled={!adjustItem || !(Number(adjQty) > 0)}
+              isLoading={adjustMutation.isPending}>
               Confirm Adjustment
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
     </div>
   );
 }

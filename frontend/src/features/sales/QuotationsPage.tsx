@@ -12,10 +12,11 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product } from '../../types/api';
 import { formatCurrency, formatDate, formatSellingPrice, hasSellingPrice } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -57,7 +58,10 @@ export function QuotationsPage() {
   const { showToast } = useToast();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const canManage = hasPermission('quotations:manage');
+  const canCreate = hasPermission('quotations:create');
+  const canEdit = hasPermission('quotations:edit');
+  const canConvertToInvoice = hasPermission('invoices:create');
+  const canConvertToOrder = hasPermission('sales_orders:create');
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
@@ -132,7 +136,7 @@ export function QuotationsPage() {
       showToast('success', 'Quotation created');
     },
     onError: (err) => {
-      showToast('error', 'Failed to create quotation', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to create quotation', apiErrorMessage(err));
     },
   });
 
@@ -145,7 +149,7 @@ export function QuotationsPage() {
       showToast('success', 'Quotation status updated');
     },
     onError: (err) => {
-      showToast('error', 'Status update failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Status update failed', apiErrorMessage(err));
     },
   });
 
@@ -169,7 +173,7 @@ export function QuotationsPage() {
       navigate(`/sales/invoices/${inv.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Conversion failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Conversion failed', apiErrorMessage(err));
     },
   });
 
@@ -182,11 +186,13 @@ export function QuotationsPage() {
       navigate('/sales/orders');
     },
     onError: (err) => {
-      showToast('error', 'Conversion failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Conversion failed', apiErrorMessage(err));
     },
   });
 
   const products = productsQ.data?.items ?? [];
+
+  useCreateParam(() => setCreateOpen(true));
 
   const columns: ColumnDef<QuotationRow>[] = [
     {
@@ -228,7 +234,7 @@ export function QuotationsPage() {
             totalAmount={q.grandTotal}
             currency={currency}
           />
-          {canManage && q.status === 'draft' && (
+          {canEdit && q.status === 'draft' && (
             <Button
               size="sm"
               variant="secondary"
@@ -238,7 +244,7 @@ export function QuotationsPage() {
               Send
             </Button>
           )}
-          {canManage && ['draft', 'sent', 'accepted'].includes(q.status) && (
+          {canConvertToInvoice && ['draft', 'sent', 'accepted'].includes(q.status) && (
             <Button
               size="sm"
               variant="primary"
@@ -249,7 +255,7 @@ export function QuotationsPage() {
               To Invoice
             </Button>
           )}
-          {canManage && (
+          {canCreate && (
             <Button size="sm" variant="ghost" title="Duplicate" onClick={() => duplicateMutation.mutate(q.id)}>
               <Copy className="w-3.5 h-3.5" />
             </Button>
@@ -265,7 +271,7 @@ export function QuotationsPage() {
         title="Quotations & Estimates"
         subtitle="Create customer price quotes and convert them cleanly into sales orders or invoices"
         actions={
-          canManage ? (
+          canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
               <Plus className="w-4 h-4 mr-1.5" />
               New Quotation
@@ -325,7 +331,7 @@ export function QuotationsPage() {
               onChange={(e) => setCustomerId(e.target.value)}
               addNewLabel="Add New Customer"
               onAddNew={
-                hasPermission('customers:manage')
+                hasPermission('customers:create')
                   ? (q) => {
                       setCustInitialName(q);
                       setCustQuickOpen(true);
@@ -503,7 +509,7 @@ export function QuotationsPage() {
               </table>
             </div>
 
-            {canManage && ['draft', 'sent', 'accepted'].includes(detailQ.data.quotation.status) && (
+            {['draft', 'sent', 'accepted'].includes(detailQ.data.quotation.status) && (
               <div className="flex flex-wrap justify-end gap-2">
                 <WhatsAppShareButton
                   documentType="QUOTATION"
@@ -514,7 +520,7 @@ export function QuotationsPage() {
                   totalAmount={detailQ.data.quotation.grandTotal}
                   currency={currency}
                 />
-                {detailQ.data.quotation.status !== 'accepted' && (
+                {canEdit && detailQ.data.quotation.status !== 'accepted' && (
                   <Button
                     size="sm"
                     variant="secondary"
@@ -523,7 +529,7 @@ export function QuotationsPage() {
                     Mark Accepted
                   </Button>
                 )}
-                <Button
+                {canConvertToOrder && <Button
                   size="sm"
                   variant="secondary"
                   onClick={() => convertToOrderMutation.mutate(detailQ.data!.quotation.id)}
@@ -531,15 +537,15 @@ export function QuotationsPage() {
                 >
                   <FileCheck className="w-3.5 h-3.5 mr-1" />
                   Convert to Sales Order
-                </Button>
-                <Button
+                </Button>}
+                {canConvertToInvoice && <Button
                   size="sm"
                   onClick={() => convertToInvoiceMutation.mutate(detailQ.data!.quotation.id)}
                   isLoading={convertToInvoiceMutation.isPending}
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5 mr-1" />
                   Convert to Invoice
-                </Button>
+                </Button>}
               </div>
             )}
           </div>

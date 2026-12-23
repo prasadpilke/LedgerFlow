@@ -11,7 +11,8 @@ export function ProtectedRoute({
   requireSuperAdmin = false,
 }: {
   children: React.ReactNode;
-  permission?: string;
+  /** One code, or several where holding any one of them is enough. */
+  permission?: string | string[];
   allowWithoutOrg?: boolean;
   requireSuperAdmin?: boolean;
 }) {
@@ -46,15 +47,11 @@ export function ProtectedRoute({
     return <Navigate to="/admin" replace />;
   }
 
-  if (data?.user?.mustChangePassword && location.pathname !== '/change-password') {
-    return <Navigate to="/change-password" replace />;
-  }
-
   if (!allowWithoutOrg && data?.requiresOnboarding) {
     return <Navigate to="/onboarding" replace />;
   }
 
-  if (permission && !hasPermission(permission)) {
+  if (permission && !hasPermission(...(Array.isArray(permission) ? permission : [permission]))) {
     return <Navigate to="/403" replace />;
   }
 

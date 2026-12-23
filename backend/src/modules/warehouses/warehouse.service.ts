@@ -170,7 +170,19 @@ export class WarehouseService {
         .where(eq(warehouses.id, warehouseId))
         .limit(1);
 
-      if (!existing) throw new NotFoundError('Warehouse not found');
+      const [link] = await tx
+        .select({ id: businessInventories.id })
+        .from(businessInventories)
+        .where(
+          and(
+            eq(businessInventories.businessId, organizationId),
+            eq(businessInventories.inventoryId, warehouseId),
+          ),
+        )
+        .limit(1);
+      if (!existing || (existing.organizationId !== organizationId && !link)) {
+        throw new NotFoundError('Warehouse not found');
+      }
 
       if (input.isDefault) {
         await tx
@@ -240,7 +252,7 @@ export class WarehouseService {
       const [updated] = await tx
         .update(warehouses)
         .set(patch)
-        .where(eq(warehouses.id, warehouseId))
+        .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)))
         .returning();
 
       await writeAuditLog(tx, {

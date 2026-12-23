@@ -1,22 +1,20 @@
 import type { NextFunction, Request, Response } from 'express';
 import { and, asc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import {
-  membershipRoles,
-  organizationMemberships,
-  organizations,
-  permissions,
-  rolePermissions,
-  roles,
-} from '../database/schema.js';
-import { ALL_PERMISSIONS, type PermissionCode } from '../modules/organizations/constants.js';
+import { organizationMemberships, organizations } from '../database/schema.js';
+import { loadEffectiveAccess } from '../modules/organizations/effectivePermissions.js';
 import type { DatabaseProvider } from '../providers/interfaces.js';
-import { AppError, ForbiddenError, UnauthorizedError } from '../utils/errors.js';
+import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 import { ORG_ID_COOKIE } from './authenticate.js';
 
 const uuidSchema = z.string().uuid();
 
-export function createResolveOrganizationMiddleware(dbProvider: DatabaseProvider) {
+/**
+ * Strict business guard for every business-scoped route. The requested business id
+ * (X-Business-Id header, SSE query or cookie) is only a hint: the active membership is
+ * re-checked in the database on every request and req.tenant is the only id routes may use.
+ */
+export function createRequireBusinessContextMiddleware(dbProvider: DatabaseProvider) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
       if (!req.auth) {
@@ -25,14 +23,6 @@ export function createResolveOrganizationMiddleware(dbProvider: DatabaseProvider
 
       if (req.auth.platformRole === 'SUPER_ADMIN') {
         throw new ForbiddenError('Platform Super Admin accounts cannot access tenant ERP workspaces');
-      }
-
-      if (req.auth.mustChangePassword && !req.originalUrl.startsWith('/api/v1/auth')) {
-        throw new AppError(
-          403,
-          'PASSWORD_CHANGE_REQUIRED',
-          'Please change your temporary password before accessing the application.',
-        );
       }
 
       const headerOrgId = req.headers['x-business-id'] || req.headers['x-organization-id'];
@@ -90,40 +80,22 @@ export function createResolveOrganizationMiddleware(dbProvider: DatabaseProvider
         throw new ForbiddenError('Your organization membership is inactive');
       }
 
-      const roleRows = await db
-        .select({
-          roleCode: roles.code,
-          permissionCode: permissions.code,
-        })
-        .from(membershipRoles)
-        .innerJoin(roles, eq(roles.id, membershipRoles.roleId))
-        .leftJoin(rolePermissions, eq(rolePermissions.roleId, roles.id))
-        .leftJoin(permissions, eq(permissions.id, rolePermissions.permissionId))
-        .where(eq(membershipRoles.membershipId, membership.membershipId));
-
-      const roleSet = new Set<string>();
-      const permissionSet = new Set<PermissionCode>();
-
-      if (membership.isOwner) {
-        roleSet.add('business_owner');
-        for (const p of ALL_PERMISSIONS) {
-          permissionSet.add(p);
-        }
-      }
-
-      for (const row of roleRows) {
-        roleSet.add(row.roleCode);
-        if (row.permissionCode) {
-          permissionSet.add(row.permissionCode as PermissionCode);
-        }
-      }
+      const access = (
+        await loadEffectiveAccess(db, membership.organizationId, [
+          {
+            membershipId: membership.membershipId,
+            userId: req.auth.userId,
+            isOwner: membership.isOwner,
+          },
+        ])
+      ).get(membership.membershipId)!;
 
       req.tenant = {
         organizationId: membership.organizationId,
         membershipId: membership.membershipId,
         isOwner: membership.isOwner,
-        roles: Array.from(roleSet),
-        permissions: permissionSet,
+        roles: access.roles,
+        permissions: access.permissions,
       };
 
       next();

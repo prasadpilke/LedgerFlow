@@ -91,7 +91,7 @@ export class QuotationService {
       const items = await tx
         .select()
         .from(quotationItems)
-        .where(eq(quotationItems.quotationId, quotationId));
+        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)));
 
       return { quotation, items };
     });
@@ -242,7 +242,7 @@ export class QuotationService {
       const [updated] = await tx
         .update(quotations)
         .set({ status, updatedAt: new Date() })
-        .where(eq(quotations.id, quotationId))
+        .where(and(eq(quotations.organizationId, organizationId), eq(quotations.id, quotationId)))
         .returning();
 
       await writeAuditLog(tx, {
@@ -307,7 +307,7 @@ export class QuotationService {
       const qItems = await tx
         .select()
         .from(quotationItems)
-        .where(eq(quotationItems.quotationId, quotationId));
+        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)));
 
       const invResult = await this.salesService.createInvoiceInTx(tx, organizationId, userId, {
         customerId: qtn.customerId,
@@ -336,7 +336,7 @@ export class QuotationService {
           convertedInvoiceId: invResult.invoice.id,
           updatedAt: new Date(),
         })
-        .where(eq(quotations.id, qtn.id));
+        .where(and(eq(quotations.organizationId, organizationId), eq(quotations.id, qtn.id)));
 
       await writeAuditLog(tx, {
         organizationId,
@@ -372,7 +372,7 @@ export class QuotationService {
       const [existingOrder] = await tx
         .select({ id: salesOrders.id })
         .from(salesOrders)
-        .where(eq(salesOrders.quotationId, quotationId))
+        .where(and(eq(salesOrders.organizationId, organizationId), eq(salesOrders.quotationId, quotationId)))
         .limit(1);
       if (existingOrder) {
         throw new ConflictError('Quotation has already been converted to a sales order');
@@ -395,7 +395,7 @@ export class QuotationService {
       const qItems = await tx
         .select()
         .from(quotationItems)
-        .where(eq(quotationItems.quotationId, quotationId));
+        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)));
 
       const warehouseId = await this.inventoryService.getDefaultWarehouseId(tx, organizationId);
 
@@ -444,7 +444,7 @@ export class QuotationService {
           status: 'converted',
           updatedAt: new Date(),
         })
-        .where(eq(quotations.id, quotationId));
+        .where(and(eq(quotations.organizationId, organizationId), eq(quotations.id, quotationId)));
 
       await writeAuditLog(tx, {
         organizationId,

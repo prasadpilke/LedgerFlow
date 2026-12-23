@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
@@ -35,7 +36,7 @@ export function createSupplierRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/',
-    requirePermission('suppliers:manage'),
+    requirePermission(...PICKER_PERMISSIONS.vendors),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
@@ -51,7 +52,7 @@ export function createSupplierRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('suppliers:manage'),
+    requirePermission('vendors:create'),
     validateBody(supplierSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -69,7 +70,7 @@ export function createSupplierRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/ageing',
-    requirePermission('suppliers:manage'),
+    requirePermission('vendors:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getPayablesAgeing(req.tenant!.organizationId);
@@ -82,7 +83,7 @@ export function createSupplierRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('suppliers:manage'),
+    requirePermission('vendors:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getSupplierDetails(
@@ -98,7 +99,7 @@ export function createSupplierRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('suppliers:manage'),
+    requirePermission('vendors:edit'),
     validateBody(supplierSchema.partial()),
     async (req: Request, res: Response, next) => {
       try {
@@ -117,7 +118,7 @@ export function createSupplierRouter(dbProvider: DatabaseProvider): Router {
 
   router.delete(
     '/:id',
-    requirePermission('suppliers:manage'),
+    requirePermission('vendors:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const archived = await service.archiveSupplier(

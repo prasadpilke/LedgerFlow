@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
 import {
   approvalRequests,
   expenseCategories,
@@ -118,7 +118,7 @@ export class ExpenseService {
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(expenses.organizationId, organizationId)];
+      const conditions = [eq(expenses.organizationId, organizationId), isNull(expenses.deletedAt)];
       if (query.status && query.status !== 'all') {
         conditions.push(eq(expenses.status, query.status));
       }
@@ -179,6 +179,7 @@ export class ExpenseService {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const conditions = [
         eq(expenses.organizationId, organizationId),
+        isNull(expenses.deletedAt),
         sql`${expenses.status} != 'cancelled'`,
       ];
       if (query.fromDate) conditions.push(sql`${expenses.expenseDate} >= ${query.fromDate}`);
@@ -301,7 +302,7 @@ export class ExpenseService {
       const [updated] = await tx
         .update(expenses)
         .set({ status: 'approved', approvedBy: userId, approvedAt: new Date(), updatedAt: new Date() })
-        .where(eq(expenses.id, expenseId))
+        .where(and(eq(expenses.organizationId, organizationId), eq(expenses.id, expenseId)))
         .returning();
 
       await tx
@@ -354,7 +355,7 @@ export class ExpenseService {
           approvedAt: exp.approvedAt ?? new Date(),
           updatedAt: new Date(),
         })
-        .where(eq(expenses.id, expenseId))
+        .where(and(eq(expenses.organizationId, organizationId), eq(expenses.id, expenseId)))
         .returning();
 
       await writeAuditLog(tx, {
@@ -382,7 +383,7 @@ export class ExpenseService {
       const [updated] = await tx
         .update(expenses)
         .set({ status: 'cancelled', updatedAt: new Date() })
-        .where(eq(expenses.id, expenseId))
+        .where(and(eq(expenses.organizationId, organizationId), eq(expenses.id, expenseId)))
         .returning();
 
       await writeAuditLog(tx, {

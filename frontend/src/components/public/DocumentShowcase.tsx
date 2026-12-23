@@ -14,6 +14,8 @@ import {
 import { useState, type ElementType } from 'react';
 import { Link } from 'react-router-dom';
 import { LedgerFlowLogo } from '../ui/Logo';
+import { Reveal } from './landing/motion';
+import { SectionHeading, Tabs } from './landing/ui';
 
 interface DocumentSpec {
   id: string;
@@ -373,55 +375,38 @@ export function DocumentShowcase() {
       className="py-16 lg:py-24 bg-surface-bg border-b border-line scroll-mt-20"
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="max-w-3xl mb-10">
-          <p className="border-l-2 border-brand pl-3 text-xs font-mono uppercase tracking-[0.14em] text-ink-secondary mb-2.5">
-            01 / Interactive Document Showcase
-          </p>
-          <h2 className="text-2xl sm:text-3xl lg:text-4xl font-semibold text-ink tracking-tight">
-            Every Business Document. One Connected Workflow.
-          </h2>
-          <p className="mt-3 text-sm sm:text-base text-ink-secondary leading-relaxed">
-            Create, manage and convert business documents while keeping your inventory and transactions
-            connected.
-          </p>
-        </div>
+        <SectionHeading
+          eyebrow="Interactive Document Showcase"
+          title="Every Business Document. One Connected Workflow."
+        >
+          Create, manage and convert business documents while keeping your inventory and transactions connected.
+        </SectionHeading>
 
         {/* 3-Column Interactive Showcase */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <Reveal className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT: Document Selector */}
           <div className="lg:col-span-3">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted mb-2.5 px-1">
               Supported Documents ({DOCUMENTS.length})
             </p>
-            <div
-              role="tablist"
-              aria-label="LedgerFlow Document Types"
-              className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-1 gap-1.5"
-            >
-              {DOCUMENTS.map((doc) => {
-                const Icon = doc.icon;
-                const isSelected = doc.id === activeDoc.id;
-                return (
-                  <button
-                    key={doc.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    onClick={() => setSelectedId(doc.id)}
-                    className={`w-full text-left px-3 py-2.5 rounded-md border text-xs sm:text-sm font-medium flex items-center gap-2.5 transition-colors ${
-                      isSelected
-                        ? 'bg-surface border-brand text-brand'
-                        : 'bg-transparent border-transparent text-ink-secondary hover:bg-surface hover:border-line hover:text-ink'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                    <span className="truncate">{doc.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            <Tabs
+              idPrefix="document"
+              label="LedgerFlow Document Types"
+              variant="rail"
+              items={DOCUMENTS}
+              value={activeDoc.id}
+              onChange={setSelectedId}
+              className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-1"
+            />
           </div>
 
+          <div
+            key={activeDoc.id}
+            role="tabpanel"
+            id={`document-panel-${activeDoc.id}`}
+            aria-labelledby={`document-tab-${activeDoc.id}`}
+            className="lf-swap lg:col-span-9 grid grid-cols-1 lg:grid-cols-9 gap-6 items-stretch"
+          >
           {/* CENTER: Active Document Details & Benefits */}
           <div className="lg:col-span-4 bg-surface border border-line rounded-md p-6 min-h-[420px] flex flex-col justify-between transition-colors duration-150">
             <div className="space-y-4">
@@ -459,7 +444,7 @@ export function DocumentShowcase() {
                 className="inline-flex items-center gap-1.5 text-sm font-medium text-brand hover:underline"
               >
                 Create {activeDoc.label} in LedgerFlow
-                <ArrowRight className="h-4 w-4" />
+                <ArrowRight className="lf-arrow h-4 w-4" strokeWidth={1.75} />
               </Link>
             </div>
           </div>
@@ -481,7 +466,7 @@ export function DocumentShowcase() {
                   </div>
                 </div>
                 <div className="text-right shrink-0">
-                  <span className="inline-block px-2 py-0.5 rounded bg-[#EAF1F6] text-[#183B56] text-[10px] font-semibold tracking-wide">
+                  <span className="block text-[#183B56] text-[10px] font-semibold tracking-wide">
                     {activeDoc.docBadge}
                   </span>
                   <p className="text-xs font-semibold text-[#17212B] mt-1">{activeDoc.docNumber}</p>
@@ -490,7 +475,7 @@ export function DocumentShowcase() {
               </div>
 
               {/* Party Block */}
-              <div className="flex flex-wrap justify-between gap-3 text-xs bg-[#F5F7FA] border border-[#DCE3E9] rounded-lg p-3">
+              <div className="flex flex-wrap justify-between gap-3 text-xs bg-[#F5F7FA] border border-[#DCE3E9] rounded-md p-3">
                 <div className="min-w-0">
                   <p className="text-[10px] uppercase tracking-wider text-[#657180] font-semibold">
                     {activeDoc.partyLabel}
@@ -509,7 +494,7 @@ export function DocumentShowcase() {
               </div>
 
               {/* Line Items Table */}
-              <div className="overflow-x-auto border border-[#DCE3E9] rounded-lg">
+              <div className="overflow-x-auto border border-[#DCE3E9] rounded-md">
                 <table className="w-full text-[11px] text-left border-collapse">
                   <thead className="bg-[#F5F7FA] text-[#657180] border-b border-[#DCE3E9]">
                     <tr>
@@ -560,7 +545,8 @@ export function DocumentShowcase() {
               </div>
             </div>
           </div>
-        </div>
+          </div>
+        </Reveal>
       </div>
     </section>
   );

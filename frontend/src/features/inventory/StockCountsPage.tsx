@@ -11,7 +11,7 @@ import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Warehouse } from '../../types/api';
 import { formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -46,8 +46,9 @@ export function StockCountsPage() {
   const { hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canAdjust = hasPermission('inventory:adjust');
-  const canApprove = hasPermission('approvals:manage');
+  const canCreate = hasPermission('stock_adjustments:create');
+  const canAdjust = hasPermission('stock_adjustments:edit');
+  const canApprove = hasPermission('approvals:edit');
 
   const [page, setPage] = useState(1);
   const [createOpen, setCreateOpen] = useState(false);
@@ -103,7 +104,7 @@ export function StockCountsPage() {
       showToast('success', 'Stock count session started');
     },
     onError: (err) => {
-      showToast('error', 'Failed to create session', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to create session', apiErrorMessage(err));
     },
   });
 
@@ -121,7 +122,7 @@ export function StockCountsPage() {
       showToast('success', 'Physical counts saved');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Save failed', apiErrorMessage(err));
     },
   });
 
@@ -134,7 +135,7 @@ export function StockCountsPage() {
       showToast('success', 'Stock count submitted for approval');
     },
     onError: (err) => {
-      showToast('error', 'Submit failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Submit failed', apiErrorMessage(err));
     },
   });
 
@@ -148,7 +149,7 @@ export function StockCountsPage() {
       showToast('success', 'Count variance approved & inventory updated');
     },
     onError: (err) => {
-      showToast('error', 'Approval failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Approval failed', apiErrorMessage(err));
     },
   });
 
@@ -160,7 +161,7 @@ export function StockCountsPage() {
       showToast('info', 'Stock count rejected');
     },
     onError: (err) => {
-      showToast('error', 'Reject failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Reject failed', apiErrorMessage(err));
     },
   });
 
@@ -203,7 +204,7 @@ export function StockCountsPage() {
         title="Physical Stock Counts & Audits"
         subtitle="Create warehouse cycle-count sheets, record physical quantities, and post approved variances"
         actions={
-          canAdjust ? (
+          canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
               <Plus className="w-4 h-4 mr-1.5" />
               New Stock Count
@@ -239,7 +240,7 @@ export function StockCountsPage() {
             onChange={(e) => setNewWarehouseId(e.target.value)}
             addNewLabel="Add New Warehouse"
             onAddNew={
-              hasPermission('warehouses:manage')
+              hasPermission('warehouses:create')
                 ? (q) => {
                     setWhInitialName(q);
                     setWhQuickOpen(true);

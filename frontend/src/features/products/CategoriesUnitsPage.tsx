@@ -8,7 +8,7 @@ import { Modal } from '../../components/ui/Modal';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Category, Unit } from '../../types/api';
 
 export function CategoriesUnitsPage() {
@@ -46,7 +46,7 @@ export function CategoriesUnitsPage() {
       setCatModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed', apiErrorMessage(err));
     },
   });
 
@@ -68,7 +68,7 @@ export function CategoriesUnitsPage() {
       setUnitShort('');
     },
     onError: (err) => {
-      showToast('error', 'Failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed', apiErrorMessage(err));
     },
   });
 
@@ -106,7 +106,7 @@ export function CategoriesUnitsPage() {
                     <p className="text-sm font-medium text-ink">{c.name}</p>
                     {c.description && <p className="text-xs text-ink-secondary">{c.description}</p>}
                   </div>
-                  {hasPermission('products:update') && (
+                  {hasPermission('products:edit') && (
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
@@ -120,13 +120,15 @@ export function CategoriesUnitsPage() {
                       >
                         <Edit2 className="h-4 w-4" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => archiveCat.mutate(c.id)}
-                        className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
-                      >
-                        <Archive className="h-4 w-4" />
-                      </button>
+                      {hasPermission('products:delete') && (
+                        <button
+                          type="button"
+                          onClick={() => archiveCat.mutate(c.id)}
+                          className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
+                        >
+                          <Archive className="h-4 w-4" />
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

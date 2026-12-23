@@ -45,7 +45,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new QuotationService(dbProvider);
 
-  router.get('/', requirePermission('quotations:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('quotations:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema.extend({ status: z.string().optional() }).parse(req.query);
       const data = await service.listQuotations(req.tenant!.organizationId, q);
@@ -57,7 +57,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('quotations:manage'),
+    requirePermission('quotations:create'),
     validateBody(createQuotationSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -75,7 +75,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('quotations:manage'),
+    requirePermission('quotations:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getQuotationById(
@@ -91,7 +91,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/status',
-    requirePermission('quotations:manage'),
+    requirePermission('quotations:edit'),
     validateBody(statusSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -110,7 +110,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/duplicate',
-    requirePermission('quotations:manage'),
+    requirePermission('quotations:create'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.duplicateQuotation(
@@ -127,7 +127,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/convert-to-invoice',
-    requirePermission('sales:create'),
+    requirePermission('invoices:create'),
     validateBody(convertInvoiceSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -146,7 +146,7 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/convert-to-order',
-    requirePermission('sales_orders:manage'),
+    requirePermission('sales_orders:create'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.convertToSalesOrder(

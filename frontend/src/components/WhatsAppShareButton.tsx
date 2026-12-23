@@ -2,7 +2,7 @@ import { Check, Copy, ExternalLink, MessageCircle } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../providers/AuthProvider';
 import { useToast } from '../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../services/apiClient';
+import { apiClient, apiErrorMessage } from '../services/apiClient';
 import {
   buildWhatsAppDesktopAppUrl,
   buildWhatsAppDocumentMessage,
@@ -137,7 +137,7 @@ export function WhatsAppShareButton({
       showToast(
         'error',
         'Unable to create share link',
-        err instanceof ApiClientError ? err.message : undefined,
+        apiErrorMessage(err),
       );
     } finally {
       setLoading(false);

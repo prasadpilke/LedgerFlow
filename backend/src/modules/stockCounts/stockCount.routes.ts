@@ -33,7 +33,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new StockCountService(dbProvider);
 
-  router.get('/', requirePermission('inventory:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('stock_adjustments:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema.extend({ status: z.string().optional() }).parse(req.query);
       const data = await service.listCounts(req.tenant!.organizationId, q);
@@ -45,7 +45,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('inventory:adjust'),
+    requirePermission('stock_adjustments:create'),
     validateBody(createSessionSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -63,7 +63,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('inventory:view'),
+    requirePermission('stock_adjustments:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getCountById(
@@ -79,7 +79,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id/items',
-    requirePermission('inventory:adjust'),
+    requirePermission('stock_adjustments:edit'),
     validateBody(updateItemsSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -98,7 +98,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/submit',
-    requirePermission('inventory:adjust'),
+    requirePermission('stock_adjustments:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.submitCount(
@@ -115,7 +115,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/approve',
-    requirePermission('approvals:manage'),
+    requirePermission('approvals:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.approveAndApplyCount(
@@ -132,7 +132,7 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/reject',
-    requirePermission('approvals:manage'),
+    requirePermission('approvals:edit'),
     validateBody(rejectSchema),
     async (req: Request, res: Response, next) => {
       try {

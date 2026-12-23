@@ -22,7 +22,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product, SalesInvoice, Supplier } from '../../types/api';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -62,6 +62,7 @@ interface EInvoiceRow extends SalesInvoice {
 
 export function SalesExtensionsPage({ section }: { section: SalesExtensionSection }) {
   const { activeOrg, hasPermission } = useAuth();
+  const canEdit = hasPermission('recurring_job_work:edit');
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -149,7 +150,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
       showToast('success', 'Recurring schedule created');
       setModalOpen(false);
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   const runSchedMutation = useMutation({
@@ -158,7 +159,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
       qc.invalidateQueries({ queryKey: ['sales-recurring'] });
       showToast('success', 'Invoice generated from recurring schedule');
     },
-    onError: (e) => showToast('error', 'Run failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Run failed', apiErrorMessage(e)),
   });
 
   const toggleSchedMutation = useMutation({
@@ -184,7 +185,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
       showToast('success', 'Job work order recorded');
       setModalOpen(false);
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   const updateJwMutation = useMutation({
@@ -202,7 +203,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
       qc.invalidateQueries({ queryKey: ['sales-einvoice'] });
       showToast('success', 'IRN, Ack No. & Signed QR saved');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   const downloadNicJson = async (inv: EInvoiceRow) => {
@@ -224,10 +225,12 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
             title="Auto-Billing"
             subtitle="Recurring Weekly / Monthly / Quarterly invoice schedules with instant Run Now trigger"
             actions={
-              <Button onClick={() => setModalOpen(true)}>
-                <Plus className="h-4 w-4" />
-                New Schedule
-              </Button>
+              hasPermission('recurring_job_work:create') && (
+                <Button onClick={() => setModalOpen(true)}>
+                  <Plus className="h-4 w-4" />
+                  New Schedule
+                </Button>
+              )
             }
           />
           <Card className="overflow-x-auto">
@@ -253,6 +256,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                     <td className="px-4 py-3">{s.runCount}</td>
                     <td className="px-4 py-3"><StatusBadge status={s.status} /></td>
                     <td className="px-4 py-3 text-right space-x-1.5">
+                      {canEdit && (<>
                       <Button
                         size="sm"
                         onClick={() => runSchedMutation.mutate(s.id)}
@@ -274,6 +278,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                         {s.status === 'active' ? <PauseCircle className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
                         {s.status === 'active' ? 'Pause' : 'Resume'}
                       </Button>
+                      </>)}
                     </td>
                   </tr>
                 ))}
@@ -297,7 +302,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                 onChange={(e) => setSchedCustId(e.target.value)}
                 addNewLabel="Add New Customer"
                 onAddNew={
-                  hasPermission('customers:manage')
+                  hasPermission('customers:create')
                     ? (q) => {
                         setCustInitialName(q);
                         setCustQuickOpen(true);
@@ -364,10 +369,12 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
             title="Job Work Orders"
             subtitle="Track material sent out or received for processing with challan references & return dates"
             actions={
-              <Button onClick={() => setModalOpen(true)}>
-                <Plus className="h-4 w-4" />
-                New Job Work Order
-              </Button>
+              hasPermission('recurring_job_work:create') && (
+                <Button onClick={() => setModalOpen(true)}>
+                  <Plus className="h-4 w-4" />
+                  New Job Work Order
+                </Button>
+              )
             }
           />
           <Card className="overflow-x-auto">
@@ -439,13 +446,13 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                 addNewLabel={jwPartyType === 'supplier' ? 'Add New Supplier' : 'Add New Customer'}
                 onAddNew={
                   jwPartyType === 'supplier'
-                    ? hasPermission('suppliers:manage')
+                    ? hasPermission('vendors:create')
                       ? (q) => {
                           setSupInitialName(q);
                           setSupQuickOpen(true);
                         }
                       : undefined
-                    : hasPermission('customers:manage')
+                    : hasPermission('customers:create')
                       ? (q) => {
                           setCustInitialName(q);
                           setCustQuickOpen(true);

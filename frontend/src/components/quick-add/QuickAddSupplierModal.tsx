@@ -5,12 +5,12 @@ import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Supplier } from '../../types/api';
 import { invalidateEntityQueries } from '../../utils/queryInvalidation';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
-import { Modal } from '../ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../ui/SlideOverDrawer';
 import { Textarea } from '../ui/Textarea';
 
 export const supplierFormSchema = z.object({
@@ -101,12 +101,12 @@ export function QuickAddSupplierModal({
       onClose();
     },
     onError: (err) => {
-      showToast('error', 'Failed to save supplier', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to save supplier', apiErrorMessage(err));
     },
   });
 
   return (
-    <Modal
+    <SlideOverDrawer
       open={open}
       onClose={onClose}
       title={editing ? 'Edit Supplier' : 'Add New Supplier'}
@@ -144,15 +144,15 @@ export function QuickAddSupplierModal({
         </div>
         <Textarea label="Address" {...form.register('address')} />
         <Textarea label="Notes" {...form.register('notes')} />
-        <div className="flex justify-end gap-2 pt-3 border-t border-line">
+        <DrawerFooter>
           <Button type="button" variant="secondary" onClick={onClose}>
             Cancel
           </Button>
           <Button type="submit" isLoading={saveMutation.isPending}>
             {editing ? 'Save Changes' : 'Create Supplier'}
           </Button>
-        </div>
+        </DrawerFooter>
       </form>
-    </Modal>
+    </SlideOverDrawer>
   );
 }

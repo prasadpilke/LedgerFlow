@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne } from 'drizzle-orm';
 import { z } from 'zod';
-import { env } from '../../config/env.js';
 import {
-  authIdentities,
   businessInventories,
   expenseCategories,
   invoiceSettings,
@@ -14,62 +12,76 @@ import {
   permissions,
   rolePermissions,
   roles,
+  staffPermissions,
   units,
   userPreferences,
   users,
   warehouses,
 } from '../../database/schema.js';
-import type { AppDb, AuthProvider, AuthUserIdentity, DatabaseProvider } from '../../providers/interfaces.js';
+import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
+import { stateFromGstin } from '../../utils/gst.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import {
   ALL_PERMISSIONS,
   DEFAULT_EXPENSE_CATEGORIES,
   DEFAULT_ROLE_TEMPLATES,
   DEFAULT_UNITS,
+  PERMISSION_FEATURES,
+  withImpliedView,
   type PermissionCode,
 } from './constants.js';
+import { isPermissionCode, loadEffectiveAccess, saveStaffPermissions } from './effectivePermissions.js';
+
+export interface StaffActor {
+  userId: string;
+  isOwner: boolean;
+  permissions: ReadonlySet<PermissionCode>;
+}
+
+export interface AddStaffInput {
+  fullName: string;
+  mobileNumber: string;
+  roleId: string;
+  /** Exact permissions. When omitted the staff member follows the role preset. */
+  permissions?: PermissionCode[];
+  department?: string | null;
+  designation?: string | null;
+  assignedWarehouseId?: string | null;
+}
+
+export type UpdateStaffInput = Partial<AddStaffInput> & { isActive?: boolean };
 
 export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
 
+const optionalText = (max: number) => z.string().trim().max(max).optional().or(z.literal(''));
+
+/** Only the business name is required; everything else can be completed later in Settings. */
 export const onboardingSchema = z
   .object({
-    ownerFullName: z.string().trim().min(2).max(200),
-    ownerPhone: z.string().trim().min(6).max(30).optional().or(z.literal('')),
-    businessName: z.string().trim().min(2).max(200),
+    businessName: z.string().trim().min(2, 'Enter your business name').max(200),
     businessType: z.string().trim().min(2).max(100).default('retail'),
-    addressLine1: z.string().trim().min(2).max(300),
-    addressLine2: z.string().trim().max(300).optional().or(z.literal('')),
-    city: z.string().trim().min(2).max(100),
-    state: z.string().trim().min(2).max(100),
-    pinCode: z.string().trim().min(3).max(20),
+    gstin: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(GSTIN_REGEX, 'Invalid 15-character GSTIN format')
+      .optional()
+      .or(z.literal('')),
+    ownerFullName: optionalText(200),
+    addressLine1: optionalText(300),
+    addressLine2: optionalText(300),
+    city: optionalText(100),
+    state: optionalText(100),
+    pinCode: optionalText(20),
     country: z.string().trim().min(2).max(100).default('India'),
-    gstRegistered: z.boolean().default(false),
-    gstin: z.string().trim().toUpperCase().optional().or(z.literal('')),
     currency: z.string().trim().min(3).max(10).default('INR'),
     timezone: z.string().trim().min(2).max(100).default('Asia/Kolkata'),
     financialYearStartMonth: z.coerce.number().int().min(1).max(12).default(4),
     invoicePrefix: z.string().trim().min(1).max(20).default('INV'),
     defaultPaymentTerms: z.string().trim().max(100).optional().default('Due on Receipt'),
     sharedInventoryIds: z.array(z.string().uuid()).optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.gstRegistered) {
-      if (!data.gstin) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['gstin'],
-          message: 'GSTIN is required when GST registration is enabled',
-        });
-      } else if (!GSTIN_REGEX.test(data.gstin)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['gstin'],
-          message: 'Invalid 15-character GSTIN format (note: format check only)',
-        });
-      }
-    }
   });
 
 export type OnboardingInput = z.infer<typeof onboardingSchema>;
@@ -85,10 +97,7 @@ function slugify(name: string): string {
 }
 
 export class OrganizationService {
-  constructor(
-    private readonly dbProvider: DatabaseProvider,
-    private readonly authProvider?: AuthProvider,
-  ) {}
+  constructor(private readonly dbProvider: DatabaseProvider) {}
 
   async getUserMemberships(userId: string) {
     const rows = await this.dbProvider.db
@@ -107,6 +116,7 @@ export class OrganizationService {
         ownerUserId: organizations.ownerUserId,
         isOwner: organizationMemberships.isOwner,
         isActive: organizationMemberships.isActive,
+        designation: organizationMemberships.designation,
       })
       .from(organizationMemberships)
       .innerJoin(organizations, eq(organizations.id, organizationMemberships.organizationId))
@@ -133,17 +143,17 @@ export class OrganizationService {
 
   async createOrganizationFromOnboarding(
     userId: string,
-    input: OnboardingInput & { sharedInventoryIds?: string[] },
+    input: OnboardingInput,
   ) {
     return this.dbProvider.transaction(async (tx) => {
-      await tx
+      const [owner] = await tx
         .update(users)
         .set({
-          fullName: input.ownerFullName,
-          phone: input.ownerPhone || null,
+          ...(input.ownerFullName ? { fullName: input.ownerFullName } : {}),
           updatedAt: new Date(),
         })
-        .where(eq(users.id, userId));
+        .where(eq(users.id, userId))
+        .returning();
 
       const [org] = await tx
         .insert(organizations)
@@ -151,14 +161,15 @@ export class OrganizationService {
           name: input.businessName,
           slug: slugify(input.businessName),
           businessType: input.businessType,
-          addressLine1: input.addressLine1,
+          phone: owner.mobileNumber ?? owner.phone,
+          addressLine1: input.addressLine1 || null,
           addressLine2: input.addressLine2 || null,
-          city: input.city,
-          state: input.state,
-          pinCode: input.pinCode,
+          city: input.city || null,
+          state: input.state || stateFromGstin(input.gstin),
+          pinCode: input.pinCode || null,
           country: input.country,
-          gstRegistered: input.gstRegistered,
-          gstin: input.gstRegistered ? input.gstin || null : null,
+          gstRegistered: Boolean(input.gstin),
+          gstin: input.gstin || null,
           currency: input.currency,
           timezone: input.timezone,
           financialYearStartMonth: input.financialYearStartMonth,
@@ -268,6 +279,7 @@ export class OrganizationService {
           .map((code) => permMap.get(code))
           .filter((id): id is string => Boolean(id))
           .map((permissionId) => ({
+            organizationId: org.id,
             roleId: role.id,
             permissionId,
           }));
@@ -298,6 +310,7 @@ export class OrganizationService {
 
       if (ownerRoleId) {
         await tx.insert(membershipRoles).values({
+          organizationId: org.id,
           membershipId: membership.id,
           roleId: ownerRoleId,
         });
@@ -523,28 +536,6 @@ export class OrganizationService {
     });
   }
 
-  private generateTemporaryPassword(): string {
-    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-    const lower = 'abcdefghijkmnopqrstuvwxyz';
-    const digits = '23456789';
-    const symbols = '!@#$%&*';
-    const all = upper + lower + digits + symbols;
-    const chars = [
-      upper[crypto.randomInt(upper.length)],
-      lower[crypto.randomInt(lower.length)],
-      digits[crypto.randomInt(digits.length)],
-      symbols[crypto.randomInt(symbols.length)],
-    ];
-    for (let i = 0; i < 8; i++) {
-      chars.push(all[crypto.randomInt(all.length)]);
-    }
-    for (let i = chars.length - 1; i > 0; i--) {
-      const j = crypto.randomInt(i + 1);
-      [chars[i], chars[j]] = [chars[j], chars[i]];
-    }
-    return chars.join('');
-  }
-
   async listStaff(organizationId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const members = await tx
@@ -552,8 +543,8 @@ export class OrganizationService {
           membershipId: organizationMemberships.id,
           userId: users.id,
           fullName: users.fullName,
+          mobileNumber: users.mobileNumber,
           email: users.email,
-          phone: users.phone,
           isOwner: organizationMemberships.isOwner,
           isActive: organizationMemberships.isActive,
           employeeCode: organizationMemberships.employeeCode,
@@ -561,25 +552,15 @@ export class OrganizationService {
           designation: organizationMemberships.designation,
           assignedWarehouseId: organizationMemberships.assignedWarehouseId,
           assignedWarehouseName: warehouses.name,
-          mustChangePassword: users.mustChangePassword,
-          lastPasswordResetAt: organizationMemberships.lastPasswordResetAt,
+          businessName: organizations.name,
           joinedAt: organizationMemberships.joinedAt,
         })
         .from(organizationMemberships)
         .innerJoin(users, eq(users.id, organizationMemberships.userId))
+        .innerJoin(organizations, eq(organizations.id, organizationMemberships.organizationId))
         .leftJoin(warehouses, eq(warehouses.id, organizationMemberships.assignedWarehouseId))
         .where(eq(organizationMemberships.organizationId, organizationId))
         .orderBy(asc(organizationMemberships.joinedAt));
-
-      const userIds = members.map((m) => m.userId);
-      const identityLinks =
-        userIds.length > 0
-          ? await tx
-              .select({ userId: authIdentities.userId })
-              .from(authIdentities)
-              .where(inArray(authIdentities.userId, userIds))
-          : [];
-      const authLinkedSet = new Set(identityLinks.map((i) => i.userId));
 
       const memberIds = members.map((m) => m.membershipId);
       const roleLinks =
@@ -587,460 +568,349 @@ export class OrganizationService {
           ? await tx
               .select({
                 membershipId: membershipRoles.membershipId,
-                roleId: roles.id,
-                roleCode: roles.code,
-                roleName: roles.name,
+                id: roles.id,
+                code: roles.code,
+                name: roles.name,
               })
               .from(membershipRoles)
               .innerJoin(roles, eq(roles.id, membershipRoles.roleId))
-              .where(inArray(membershipRoles.membershipId, memberIds))
+              .where(
+                and(
+                  eq(membershipRoles.organizationId, organizationId),
+                  inArray(membershipRoles.membershipId, memberIds),
+                ),
+              )
           : [];
-
-      const rolesByMember = new Map<string, Array<{ id: string; code: string; name: string }>>();
-      for (const link of roleLinks) {
-        const list = rolesByMember.get(link.membershipId) ?? [];
-        list.push({ id: link.roleId, code: link.roleCode, name: link.roleName });
-        rolesByMember.set(link.membershipId, list);
-      }
+      const access = await loadEffectiveAccess(tx, organizationId, members);
 
       return members.map((m) => ({
         ...m,
-        hasAuthAccount: authLinkedSet.has(m.userId),
-        roles: rolesByMember.get(m.membershipId) ?? [],
+        roles: roleLinks
+          .filter((r) => r.membershipId === m.membershipId)
+          .map(({ id, code, name }) => ({ id, code, name })),
+        permissions: Array.from(access.get(m.membershipId)!.permissions),
+        hasCustomPermissions: access.get(m.membershipId)!.isCustom,
       }));
     });
   }
 
-  async inviteOrAddStaff(
-    organizationId: string,
-    actorUserId: string,
-    input: {
-      email: string;
-      fullName: string;
-      phone?: string;
-      roleId: string;
-      department?: string;
-      designation?: string;
-      assignedWarehouseId?: string | null;
-      passwordMode?: 'auto' | 'manual' | 'invite';
-      initialPassword?: string;
-    },
-  ) {
-    const emailNormalized = input.email.trim().toLowerCase();
-    const passwordMode = input.passwordMode ?? (input.initialPassword ? 'manual' : 'invite');
-
-    let tempPassword: string | null = null;
-    if (passwordMode === 'manual') {
-      if (!input.initialPassword || input.initialPassword.length < 8) {
-        throw new BadRequestError('Initial temporary password must be at least 8 characters');
-      }
-      tempPassword = input.initialPassword;
-    } else if (passwordMode === 'auto') {
-      tempPassword = this.generateTemporaryPassword();
+  private async assertStaffRole(tx: AppDb, organizationId: string, roleId: string) {
+    const [role] = await tx
+      .select()
+      .from(roles)
+      .where(and(eq(roles.id, roleId), eq(roles.organizationId, organizationId)))
+      .limit(1);
+    if (!role) throw new BadRequestError('Selected role does not belong to this business');
+    if (role.code === 'business_owner') {
+      throw new BadRequestError('The Business Owner role cannot be assigned to staff');
     }
+    return role;
+  }
 
-    // Pre-check role, warehouse, and whether user is already a member BEFORE calling external Auth API
-    const precheck = await this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [targetRole] = await tx
-        .select()
-        .from(roles)
-        .where(and(eq(roles.id, input.roleId), eq(roles.organizationId, organizationId)))
-        .limit(1);
-      if (!targetRole) {
-        throw new BadRequestError('Selected role does not belong to this organization');
+  private async assertOwnWarehouse(tx: AppDb, organizationId: string, warehouseId: string) {
+    const [wh] = await tx
+      .select({ id: warehouses.id })
+      .from(warehouses)
+      .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)))
+      .limit(1);
+    if (!wh) throw new BadRequestError('Selected warehouse does not belong to this business');
+  }
+
+  /** Staff managers can hand out only what they hold themselves. */
+  private assertCanGrant(actor: StaffActor, codes: Iterable<PermissionCode>) {
+    if (actor.isOwner) return;
+    for (const code of codes) {
+      if (!actor.permissions.has(code)) {
+        throw new ForbiddenError('You cannot grant or manage permissions that you do not have');
       }
-      if (targetRole.code === 'business_owner') {
-        throw new BadRequestError('Cannot assign Business Owner role to added employees');
-      }
-
-      if (input.assignedWarehouseId) {
-        const [wh] = await tx
-          .select({ id: warehouses.id })
-          .from(warehouses)
-          .where(
-            and(
-              eq(warehouses.id, input.assignedWarehouseId),
-              eq(warehouses.organizationId, organizationId),
-            ),
-          )
-          .limit(1);
-        if (!wh) throw new BadRequestError('Selected warehouse does not belong to this organization');
-      }
-
-      const [existingUser] = await tx
-        .select()
-        .from(users)
-        .where(eq(users.email, emailNormalized))
-        .limit(1);
-
-      if (existingUser) {
-        const existingMemberships = await tx
-          .select({
-            id: organizationMemberships.id,
-            organizationId: organizationMemberships.organizationId,
-          })
-          .from(organizationMemberships)
-          .where(
-            and(
-              eq(organizationMemberships.organizationId, organizationId),
-              eq(organizationMemberships.userId, existingUser.id),
-            ),
-          )
-          .limit(1);
-
-        if (existingMemberships.length > 0) {
-          throw new ConflictError('An employee with this email already exists in this business.');
-        }
-      }
-
-      return { targetRole, existingUser: existingUser ?? null };
-    });
-
-    // Provision / link auth account outside DB transaction, tracking newly created auth users for rollback
-    let authIdentity: AuthUserIdentity | null = null;
-    let createdNewAuthUser = false;
-
-    if (this.authProvider?.provisionEmployeeUser) {
-      const res = await this.authProvider.provisionEmployeeUser({
-        email: emailNormalized,
-        fullName: input.fullName,
-        phone: input.phone,
-        password: precheck.existingUser ? undefined : tempPassword ?? undefined,
-        emailConfirm: !env.AUTH_EMAIL_VERIFICATION_REQUIRED,
-      });
-      authIdentity = res.identity;
-      createdNewAuthUser = res.createdNew;
-    } else if (!precheck.existingUser && this.authProvider?.inviteUserByEmail) {
-      authIdentity = await this.authProvider.inviteUserByEmail(emailNormalized, input.fullName);
-      createdNewAuthUser = true;
-    }
-
-    const revealedTempPassword = precheck.existingUser ? null : tempPassword;
-
-    try {
-      return await this.dbProvider.withTenant(organizationId, async (tx) => {
-        let [user] = await tx
-          .select()
-          .from(users)
-          .where(eq(users.email, emailNormalized))
-          .limit(1);
-
-        if (!user) {
-          [user] = await tx
-            .insert(users)
-            .values({
-              email: emailNormalized,
-              fullName: input.fullName,
-              phone: input.phone || null,
-              emailVerified: Boolean(authIdentity?.emailVerified || !env.AUTH_EMAIL_VERIFICATION_REQUIRED),
-              mustChangePassword: Boolean(revealedTempPassword),
-            })
-            .returning();
-        }
-
-        if (authIdentity) {
-          await tx
-            .insert(authIdentities)
-            .values({
-              userId: user.id,
-              provider: authIdentity.provider,
-              providerUserId: authIdentity.providerUserId,
-            })
-            .onConflictDoNothing();
-        }
-
-        const [orgSettingsRow] = await tx
-          .select({ employeeIdPrefix: organizationSettings.employeeIdPrefix })
-          .from(organizationSettings)
-          .where(eq(organizationSettings.organizationId, organizationId))
-          .limit(1);
-
-        const prefix = (orgSettingsRow?.employeeIdPrefix || 'EMP').toUpperCase();
-        const employeeCode = await nextSequentialNumber(tx, {
-          organizationId,
-          sequenceType: 'employee',
-          financialYear: 'ALL',
-          prefix,
-        });
-
-        const [membership] = await tx
-          .insert(organizationMemberships)
-          .values({
-            organizationId,
-            userId: user.id,
-            isOwner: false,
-            isActive: true,
-            invitedBy: actorUserId,
-            employeeCode,
-            department: input.department || null,
-            designation: input.designation || null,
-            assignedWarehouseId: input.assignedWarehouseId || null,
-          })
-          .returning();
-
-        await tx.insert(membershipRoles).values({
-          membershipId: membership.id,
-          roleId: precheck.targetRole.id,
-        });
-
-        await writeAuditLog(tx, {
-          organizationId,
-          userId: actorUserId,
-          action: 'staff.added',
-          entityType: 'organization_membership',
-          entityId: membership.id,
-          metadata: {
-            email: emailNormalized,
-            employeeCode,
-            roleCode: precheck.targetRole.code,
-            passwordProvisioned: Boolean(revealedTempPassword),
-          },
-        });
-
-        return {
-          ...membership,
-          fullName: user.fullName,
-          email: user.email,
-          temporaryPassword: revealedTempPassword,
-          mustChangePassword: Boolean(revealedTempPassword),
-          existingUser: Boolean(precheck.existingUser),
-        };
-      });
-    } catch (err) {
-      if (createdNewAuthUser && authIdentity?.providerUserId && this.authProvider?.deleteUserByProviderId) {
-        await this.authProvider.deleteUserByProviderId(authIdentity.providerUserId);
-      }
-      throw err;
     }
   }
 
-  async updateStaffMembership(
+  private async findOrCreateUserByMobile(tx: AppDb, mobileNumber: string, fullName: string) {
+    await tx
+      .insert(users)
+      .values({ mobileNumber, phone: mobileNumber, fullName })
+      .onConflictDoNothing({ target: users.mobileNumber });
+    const [user] = await tx
+      .select()
+      .from(users)
+      .where(eq(users.mobileNumber, mobileNumber))
+      .limit(1);
+    return user;
+  }
+
+  private async assertNotAlreadyStaff(tx: AppDb, organizationId: string, userId: string) {
+    const [existing] = await tx
+      .select({ id: organizationMemberships.id })
+      .from(organizationMemberships)
+      .where(
+        and(
+          eq(organizationMemberships.organizationId, organizationId),
+          eq(organizationMemberships.userId, userId),
+        ),
+      )
+      .limit(1);
+    if (existing) {
+      throw new ConflictError('A staff member with this mobile number already exists in this business');
+    }
+  }
+
+  async addStaff(organizationId: string, actor: StaffActor, input: AddStaffInput) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const role = await this.assertStaffRole(tx, organizationId, input.roleId);
+      if (input.assignedWarehouseId) {
+        await this.assertOwnWarehouse(tx, organizationId, input.assignedWarehouseId);
+      }
+
+      const user = await this.findOrCreateUserByMobile(tx, input.mobileNumber, input.fullName);
+      await this.assertNotAlreadyStaff(tx, organizationId, user.id);
+
+      const [orgSettingsRow] = await tx
+        .select({ employeeIdPrefix: organizationSettings.employeeIdPrefix })
+        .from(organizationSettings)
+        .where(eq(organizationSettings.organizationId, organizationId))
+        .limit(1);
+      const employeeCode = await nextSequentialNumber(tx, {
+        organizationId,
+        sequenceType: 'employee',
+        financialYear: 'ALL',
+        prefix: (orgSettingsRow?.employeeIdPrefix || 'EMP').toUpperCase(),
+      });
+
+      const [membership] = await tx
+        .insert(organizationMemberships)
+        .values({
+          organizationId,
+          userId: user.id,
+          isOwner: false,
+          isActive: true,
+          invitedBy: actor.userId,
+          employeeCode,
+          department: input.department || null,
+          designation: input.designation || null,
+          assignedWarehouseId: input.assignedWarehouseId || null,
+        })
+        .returning();
+      await tx
+        .insert(membershipRoles)
+        .values({ organizationId, membershipId: membership.id, roleId: role.id });
+      if (input.permissions) {
+        await saveStaffPermissions(
+          tx,
+          organizationId,
+          { membershipId: membership.id, userId: user.id },
+          withImpliedView(input.permissions),
+        );
+      }
+
+      const granted = await this.loadMemberPermissions(tx, organizationId, membership);
+      this.assertCanGrant(actor, granted);
+
+      await writeAuditLog(tx, {
+        organizationId,
+        userId: actor.userId,
+        action: 'staff.added',
+        entityType: 'organization_membership',
+        entityId: membership.id,
+        metadata: { employeeCode, roleCode: role.code, permissions: Array.from(granted) },
+      });
+
+      return { ...membership, fullName: user.fullName, mobileNumber: user.mobileNumber };
+    });
+  }
+
+  private async loadMemberPermissions(
+    tx: AppDb,
     organizationId: string,
-    actorUserId: string,
+    member: { id: string; userId: string; isOwner: boolean },
+  ) {
+    const access = await loadEffectiveAccess(tx, organizationId, [
+      { membershipId: member.id, userId: member.userId, isOwner: member.isOwner },
+    ]);
+    return access.get(member.id)!.permissions;
+  }
+
+  /** Loads a staff member this actor may change: not the owner, not themself, not someone more privileged. */
+  private async loadManageableMember(
+    tx: AppDb,
+    organizationId: string,
+    actor: StaffActor,
     membershipId: string,
-    input: {
-      isActive?: boolean;
-      roleId?: string;
-      fullName?: string;
-      phone?: string | null;
-      department?: string | null;
-      designation?: string | null;
-      assignedWarehouseId?: string | null;
-    },
+  ) {
+    const [member] = await tx
+      .select()
+      .from(organizationMemberships)
+      .where(
+        and(
+          eq(organizationMemberships.id, membershipId),
+          eq(organizationMemberships.organizationId, organizationId),
+        ),
+      )
+      .limit(1);
+    if (!member) throw new NotFoundError('Staff member not found');
+    if (member.isOwner) {
+      throw new BadRequestError('The Business Owner cannot be changed or removed from staff');
+    }
+    if (member.userId === actor.userId) {
+      throw new ForbiddenError('You cannot change your own staff access');
+    }
+    this.assertCanGrant(actor, await this.loadMemberPermissions(tx, organizationId, member));
+    return member;
+  }
+
+  async updateStaff(
+    organizationId: string,
+    actor: StaffActor,
+    membershipId: string,
+    input: UpdateStaffInput,
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [existing] = await tx
+      const member = await this.loadManageableMember(tx, organizationId, actor, membershipId);
+      const [currentUser] = await tx
         .select()
-        .from(organizationMemberships)
+        .from(users)
+        .where(eq(users.id, member.userId))
+        .limit(1);
+
+      if (input.assignedWarehouseId) {
+        await this.assertOwnWarehouse(tx, organizationId, input.assignedWarehouseId);
+      }
+
+      // A user's mobile number is their login everywhere, so it is never edited from here.
+      // A new number moves this staff record to that number's own account instead.
+      let userId = member.userId;
+      if (input.mobileNumber && input.mobileNumber !== currentUser.mobileNumber) {
+        const nextUser = await this.findOrCreateUserByMobile(
+          tx,
+          input.mobileNumber,
+          input.fullName ?? currentUser.fullName,
+        );
+        await this.assertNotAlreadyStaff(tx, organizationId, nextUser.id);
+        userId = nextUser.id;
+        await tx
+          .update(staffPermissions)
+          .set({ userId, updatedAt: new Date() })
+          .where(
+            and(
+              eq(staffPermissions.organizationId, organizationId),
+              eq(staffPermissions.userId, member.userId),
+            ),
+          );
+      } else if (input.fullName && input.fullName !== currentUser.fullName) {
+        const elsewhere = await tx
+          .select({ id: organizationMemberships.id })
+          .from(organizationMemberships)
+          .where(
+            and(
+              eq(organizationMemberships.userId, userId),
+              ne(organizationMemberships.organizationId, organizationId),
+            ),
+          )
+          .limit(1);
+        if (elsewhere.length > 0) {
+          throw new BadRequestError(
+            'This person uses LedgerFlow outside your business, so their name cannot be changed here',
+          );
+        }
+        await tx
+          .update(users)
+          .set({ fullName: input.fullName, updatedAt: new Date() })
+          .where(eq(users.id, userId));
+      }
+
+      await tx
+        .update(organizationMemberships)
+        .set({
+          userId,
+          ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
+          ...(input.department !== undefined ? { department: input.department || null } : {}),
+          ...(input.designation !== undefined ? { designation: input.designation || null } : {}),
+          ...(input.assignedWarehouseId !== undefined
+            ? { assignedWarehouseId: input.assignedWarehouseId || null }
+            : {}),
+          updatedAt: new Date(),
+        })
         .where(
           and(
             eq(organizationMemberships.id, membershipId),
             eq(organizationMemberships.organizationId, organizationId),
           ),
-        )
-        .limit(1);
-
-      if (!existing) throw new NotFoundError('Staff membership not found');
-      if (existing.isOwner && input.isActive === false) {
-        throw new BadRequestError('Business owner membership cannot be deactivated');
-      }
-
-      if (input.assignedWarehouseId) {
-        const [wh] = await tx
-          .select({ id: warehouses.id })
-          .from(warehouses)
-          .where(
-            and(
-              eq(warehouses.id, input.assignedWarehouseId),
-              eq(warehouses.organizationId, organizationId),
-            ),
-          )
-          .limit(1);
-        if (!wh) throw new BadRequestError('Invalid warehouse for this organization');
-      }
-
-      const memberPatch: Record<string, unknown> = { updatedAt: new Date() };
-      if (input.isActive !== undefined) memberPatch.isActive = input.isActive;
-      if (input.department !== undefined) memberPatch.department = input.department || null;
-      if (input.designation !== undefined) memberPatch.designation = input.designation || null;
-      if (input.assignedWarehouseId !== undefined)
-        memberPatch.assignedWarehouseId = input.assignedWarehouseId || null;
-
-      await tx
-        .update(organizationMemberships)
-        .set(memberPatch)
-        .where(eq(organizationMemberships.id, membershipId));
-
-      if (input.fullName !== undefined || input.phone !== undefined) {
-        await tx
-          .update(users)
-          .set({
-            ...(input.fullName !== undefined ? { fullName: input.fullName } : {}),
-            ...(input.phone !== undefined ? { phone: input.phone || null } : {}),
-            updatedAt: new Date(),
-          })
-          .where(eq(users.id, existing.userId));
-      }
+        );
 
       if (input.roleId) {
-        const [targetRole] = await tx
-          .select()
-          .from(roles)
-          .where(and(eq(roles.id, input.roleId), eq(roles.organizationId, organizationId)))
-          .limit(1);
-        if (!targetRole) throw new BadRequestError('Invalid role for this organization');
-        if (existing.isOwner && targetRole.code !== 'business_owner') {
-          throw new BadRequestError('Business owner role cannot be downgraded');
-        }
-
-        await tx.delete(membershipRoles).where(eq(membershipRoles.membershipId, membershipId));
-        await tx.insert(membershipRoles).values({
-          membershipId,
-          roleId: targetRole.id,
-        });
+        const role = await this.assertStaffRole(tx, organizationId, input.roleId);
+        await tx
+          .delete(membershipRoles)
+          .where(
+            and(
+              eq(membershipRoles.organizationId, organizationId),
+              eq(membershipRoles.membershipId, membershipId),
+            ),
+          );
+        await tx.insert(membershipRoles).values({ organizationId, membershipId, roleId: role.id });
       }
+      if (input.permissions) {
+        await saveStaffPermissions(tx, organizationId, { membershipId, userId }, withImpliedView(input.permissions));
+      }
+
+      const granted = await this.loadMemberPermissions(tx, organizationId, {
+        id: membershipId,
+        userId,
+        isOwner: false,
+      });
+      this.assertCanGrant(actor, granted);
 
       await writeAuditLog(tx, {
         organizationId,
-        userId: actorUserId,
+        userId: actor.userId,
         action: 'staff.updated',
         entityType: 'organization_membership',
         entityId: membershipId,
         metadata: {
           isActive: input.isActive,
           roleId: input.roleId,
-          department: input.department,
-          designation: input.designation,
-          assignedWarehouseId: input.assignedWarehouseId,
+          mobileChanged: userId !== member.userId,
+          permissions: Array.from(granted),
         },
       });
-
       return { updated: true };
     });
   }
 
-  async resetStaffPassword(
-    organizationId: string,
-    actorUserId: string,
-    actorIsOwner: boolean,
-    membershipId: string,
-    input: { mode: 'auto' | 'manual'; newPassword?: string },
-  ) {
-    if (!actorIsOwner) {
-      throw new ForbiddenError('Only the Business Owner can reset employee login passwords');
-    }
-
-    let nextTempPassword: string;
-    if (input.mode === 'manual') {
-      if (!input.newPassword || input.newPassword.length < 8) {
-        throw new BadRequestError('Temporary password must be at least 8 characters');
-      }
-      nextTempPassword = input.newPassword;
-    } else {
-      nextTempPassword = this.generateTemporaryPassword();
-    }
-
-    const target = await this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [row] = await tx
-        .select({
-          membershipId: organizationMemberships.id,
-          userId: users.id,
-          email: users.email,
-          fullName: users.fullName,
-          isOwner: organizationMemberships.isOwner,
-          employeeCode: organizationMemberships.employeeCode,
-        })
-        .from(organizationMemberships)
-        .innerJoin(users, eq(users.id, organizationMemberships.userId))
+  async removeStaff(organizationId: string, actor: StaffActor, membershipId: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const member = await this.loadManageableMember(tx, organizationId, actor, membershipId);
+      await tx
+        .delete(staffPermissions)
+        .where(
+          and(
+            eq(staffPermissions.organizationId, organizationId),
+            eq(staffPermissions.userId, member.userId),
+          ),
+        );
+      await tx
+        .delete(organizationMemberships)
         .where(
           and(
             eq(organizationMemberships.id, membershipId),
             eq(organizationMemberships.organizationId, organizationId),
           ),
-        )
-        .limit(1);
-
-      if (!row) throw new NotFoundError('Employee membership not found in this organization');
-      if (row.isOwner) {
-        throw new BadRequestError('Owner account password cannot be reset via employee password reset');
-      }
-
-      const [identity] = await tx
-        .select({ providerUserId: authIdentities.providerUserId })
-        .from(authIdentities)
-        .where(eq(authIdentities.userId, row.userId))
-        .limit(1);
-
-      return { ...row, providerUserId: identity?.providerUserId ?? null };
-    });
-
-    if (!this.authProvider?.resetEmployeePassword) {
-      throw new BadRequestError('Configured authentication provider does not support admin password reset');
-    }
-
-    const linkedIdentity = await this.authProvider.resetEmployeePassword({
-      providerUserId: target.providerUserId,
-      email: target.email,
-      fullName: target.fullName,
-      newPassword: nextTempPassword,
-      emailConfirm: !env.AUTH_EMAIL_VERIFICATION_REQUIRED,
-    });
-
-    await this.dbProvider.withTenant(organizationId, async (tx) => {
-      await tx
-        .insert(authIdentities)
-        .values({
-          userId: target.userId,
-          provider: linkedIdentity.provider,
-          providerUserId: linkedIdentity.providerUserId,
-        })
-        .onConflictDoNothing();
-
-      await tx
-        .update(users)
-        .set({
-          mustChangePassword: true,
-          emailVerified: Boolean(linkedIdentity.emailVerified || !env.AUTH_EMAIL_VERIFICATION_REQUIRED),
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, target.userId));
-
-      await tx
-        .update(organizationMemberships)
-        .set({
-          lastPasswordResetAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(organizationMemberships.id, membershipId));
-
+        );
       await writeAuditLog(tx, {
         organizationId,
-        userId: actorUserId,
-        action: 'staff.password_reset',
+        userId: actor.userId,
+        action: 'staff.removed',
         entityType: 'organization_membership',
         entityId: membershipId,
-        metadata: {
-          employeeCode: target.employeeCode,
-          email: target.email,
-          mode: input.mode,
-        },
+        metadata: { employeeCode: member.employeeCode },
       });
+      return { removed: true };
     });
-
-    return {
-      membershipId: target.membershipId,
-      employeeCode: target.employeeCode,
-      email: target.email,
-      fullName: target.fullName,
-      temporaryPassword: nextTempPassword,
-      mustChangePassword: true,
-    };
   }
 
   async listRolesAndPermissions(organizationId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       await this.ensurePermissionsExist(tx);
-      const allPerms = await tx.select().from(permissions).orderBy(asc(permissions.module));
       const orgRoles = await tx
         .select()
         .from(roles)
@@ -1057,18 +927,24 @@ export class OrganizationService {
               })
               .from(rolePermissions)
               .innerJoin(permissions, eq(permissions.id, rolePermissions.permissionId))
-              .where(inArray(rolePermissions.roleId, roleIds))
+              .where(
+                and(
+                  eq(rolePermissions.organizationId, organizationId),
+                  inArray(rolePermissions.roleId, roleIds),
+                ),
+              )
           : [];
 
       const permsByRole = new Map<string, string[]>();
       for (const row of rpRows) {
+        if (!isPermissionCode(row.permissionCode)) continue;
         const list = permsByRole.get(row.roleId) ?? [];
         list.push(row.permissionCode);
         permsByRole.set(row.roleId, list);
       }
 
       return {
-        permissions: allPerms,
+        features: PERMISSION_FEATURES,
         roles: orgRoles.map((r) => ({
           ...r,
           permissions: permsByRole.get(r.id) ?? [],
@@ -1079,10 +955,12 @@ export class OrganizationService {
 
   async updateRolePermissions(
     organizationId: string,
-    actorUserId: string,
+    actor: StaffActor,
     roleId: string,
-    permissionCodes: PermissionCode[],
+    requestedCodes: PermissionCode[],
   ) {
+    const permissionCodes = withImpliedView(requestedCodes);
+    this.assertCanGrant(actor, permissionCodes);
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const [role] = await tx
         .select()
@@ -1100,10 +978,18 @@ export class OrganizationService {
           ? await tx.select().from(permissions).where(inArray(permissions.code, permissionCodes))
           : [];
 
-      await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, roleId));
+      await tx
+        .delete(rolePermissions)
+        .where(
+          and(
+            eq(rolePermissions.organizationId, organizationId),
+            eq(rolePermissions.roleId, roleId),
+          ),
+        );
       if (permRows.length > 0) {
         await tx.insert(rolePermissions).values(
           permRows.map((p) => ({
+            organizationId,
             roleId,
             permissionId: p.id,
           })),
@@ -1112,7 +998,7 @@ export class OrganizationService {
 
       await writeAuditLog(tx, {
         organizationId,
-        userId: actorUserId,
+        userId: actor.userId,
         action: 'role.permissions_updated',
         entityType: 'role',
         entityId: roleId,

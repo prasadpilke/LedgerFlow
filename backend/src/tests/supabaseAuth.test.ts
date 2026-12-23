@@ -7,7 +7,6 @@ import { SupabaseAuthProvider } from '../providers/auth/supabaseAuthProvider.js'
 import type { DatabaseProvider } from '../providers/interfaces.js';
 import { NoopNotificationProvider } from '../providers/notification/noopNotificationProvider.js';
 import { LocalStorageProvider } from '../providers/storage/localStorageProvider.js';
-import { decodeEncryptionKey } from '../utils/crypto.js';
 import { ServiceUnavailableError } from '../utils/errors.js';
 
 describe('Supabase Configuration, Pool Parsing & Error Mapping', () => {
@@ -46,11 +45,6 @@ describe('Supabase Configuration, Pool Parsing & Error Mapping', () => {
     expect(bracketed.meta.hasBracketWrappedPassword).toBe(true);
   });
 
-  it('decodes 64-char hex APP_ENCRYPTION_KEY to exactly 32 bytes', () => {
-    const buf = decodeEncryptionKey('a'.repeat(64));
-    expect(buf.length).toBe(32);
-  });
-
   it('initializes with modern sb_publishable_ and sb_secret_ keys without JWT decoding', () => {
     expect(
       () =>
@@ -68,33 +62,26 @@ describe('Supabase Configuration, Pool Parsing & Error Mapping', () => {
       'sb_publishable_test_key',
     );
 
-    await expect(
-      provider.signUp({
-        email: 'user@example.com',
-        password: 'Password123!',
-        fullName: 'Test User',
-      }),
-    ).rejects.toBeInstanceOf(ServiceUnavailableError);
+    await expect(provider.signIn('user@example.com', 'Password123!')).rejects.toBeInstanceOf(ServiceUnavailableError);
   });
 
-  it('reports 503 on /health and /health/ready and aborts /auth/register before calling Supabase when DB is down', async () => {
+  it('reports 503 on /health and /health/ready and on /auth/request-otp when DB is down', async () => {
+    const dbDown = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
     const fakeDb: DatabaseProvider = {
       db: {} as never,
-      transaction: vi.fn(),
+      transaction: vi.fn().mockRejectedValue(dbDown),
       withTenant: vi.fn(),
       healthCheck: vi.fn().mockResolvedValue(false),
       close: vi.fn(),
     };
     const fakeAuth = {
       providerName: 'test-auth',
-      signUp: vi.fn(),
       signIn: vi.fn(),
       verifyToken: vi.fn(),
       refreshSession: vi.fn(),
       signOut: vi.fn(),
       requestPasswordReset: vi.fn(),
       resetPassword: vi.fn(),
-      resendVerificationEmail: vi.fn(),
     };
 
     const app = createApp({
@@ -108,22 +95,19 @@ describe('Supabase Configuration, Pool Parsing & Error Mapping', () => {
     expect(health.status).toBe(503);
     expect(health.body.data.database).toBe('disconnected');
 
-    const reg = await request(app).post('/api/v1/auth/register').send({
-      fullName: 'Test User',
-      email: 'test@gmail.com',
-      password: 'Password123!',
-    });
-    expect(reg.status).toBe(503);
-    expect(reg.body.error.code).toBe('SERVICE_UNAVAILABLE');
-    expect(reg.body.error.requestId).toBeTruthy();
-    expect(fakeAuth.signUp).not.toHaveBeenCalled();
+    const otp = await request(app)
+      .post('/api/v1/auth/request-otp')
+      .send({ mobileNumber: '9876543210' });
+    expect(otp.status).toBe(503);
+    expect(otp.body.error.requestId).toBeTruthy();
   });
 
   it('enforces safe AUTH_EMAIL_VERIFICATION_REQUIRED defaults and rejects false in production', () => {
     const devCfg = parseEnvConfig({ NODE_ENV: 'development' });
     expect(devCfg.AUTH_EMAIL_VERIFICATION_REQUIRED).toBe(false);
 
-    const prodCfg = parseEnvConfig({ NODE_ENV: 'production' });
+    const JWT_SECRET = 'test-production-secret-of-40-characters!';
+    const prodCfg = parseEnvConfig({ NODE_ENV: 'production', JWT_SECRET });
     expect(prodCfg.AUTH_EMAIL_VERIFICATION_REQUIRED).toBe(true);
 
     expect(() =>
@@ -131,81 +115,9 @@ describe('Supabase Configuration, Pool Parsing & Error Mapping', () => {
     ).toThrow(/Unsafe configuration/);
   });
 
-  it('exposes /auth/config, disables resend-verification in dev mode, and flags missing Supabase session mismatch', async () => {
-    const fakeDb: DatabaseProvider = {
-      db: {
-        transaction: async (fn: (tx: unknown) => Promise<unknown>) =>
-          fn({
-            select: () => ({
-              from: () => ({
-                where: () => ({
-                  limit: async () => [{ id: 'user-1', phone: null, emailVerified: true }],
-                }),
-              }),
-            }),
-            update: () => ({ set: () => ({ where: async () => undefined }) }),
-            insert: () => ({ values: () => ({ onConflictDoUpdate: async () => undefined }) }),
-          }),
-      } as never,
-      transaction: async (fn) =>
-        fn({
-          select: () => ({
-            from: () => ({
-              where: () => ({
-                limit: async () => [{ id: 'user-1', phone: null, emailVerified: true }],
-              }),
-            }),
-          }),
-          update: () => ({ set: () => ({ where: async () => undefined }) }),
-          insert: () => ({ values: () => ({ onConflictDoUpdate: async () => undefined }) }),
-        } as never),
-      withTenant: vi.fn(),
-      healthCheck: vi.fn().mockResolvedValue(true),
-      close: vi.fn(),
-    };
-    const fakeAuth = {
-      providerName: 'supabase',
-      signUp: vi.fn().mockResolvedValue({
-        identity: {
-          provider: 'supabase',
-          providerUserId: 'sup-1',
-          email: 'devtest@gmail.com',
-          emailVerified: false,
-        },
-        session: null,
-        requiresEmailVerification: true,
-      }),
-      signIn: vi.fn(),
-      verifyToken: vi.fn(),
-      refreshSession: vi.fn(),
-      signOut: vi.fn(),
-      requestPasswordReset: vi.fn(),
-      resetPassword: vi.fn(),
-      resendVerificationEmail: vi.fn(),
-    };
-
-    const app = createApp({
-      dbProvider: fakeDb,
-      authProvider: fakeAuth,
-      storageProvider: new LocalStorageProvider('./uploads'),
-      notificationProvider: new NoopNotificationProvider(),
-    });
-
-    const cfgRes = await request(app).get('/api/v1/auth/config');
-    expect(cfgRes.status).toBe(200);
-    expect(cfgRes.body.data.emailVerificationRequired).toBe(false);
-
-    const resendRes = await request(app)
-      .post('/api/v1/auth/resend-verification')
-      .send({ email: 'devtest@gmail.com' });
-    expect(resendRes.status).toBe(404);
-
-    const mismatchReg = await request(app).post('/api/v1/auth/register').send({
-      fullName: 'Dev Tester',
-      email: 'devtest@gmail.com',
-      password: 'Password123!',
-    });
-    expect(mismatchReg.status).toBe(503);
-    expect(mismatchReg.body.error.code).toBe('SUPABASE_CONFIRM_EMAIL_ENABLED');
+  it('defaults to the on-screen OTP provider and refuses a default JWT_SECRET in production', () => {
+    expect(parseEnvConfig({ NODE_ENV: 'development' }).OTP_PROVIDER).toBe('mock_onscreen');
+    expect(() => parseEnvConfig({ NODE_ENV: 'development', OTP_PROVIDER: 'unknown' })).toThrow();
+    expect(() => parseEnvConfig({ NODE_ENV: 'production' })).toThrow(/JWT_SECRET/);
   });
 });

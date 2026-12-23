@@ -4,3 +4,5 @@ export { QuickAddProductModal, productFormSchema, type ProductFormValues } from 
 export { QuickAddSupplierModal, supplierFormSchema, type SupplierFormValues } from './QuickAddSupplierModal';
 export { QuickAddUnitModal } from './QuickAddUnitModal';
 export { QuickAddWarehouseModal } from './QuickAddWarehouseModal';
+export { QuickAddBankAccountDrawer } from './QuickAddBankAccountDrawer';
+export { QuickAddTermsDrawer, type TermsTemplate } from './QuickAddTermsDrawer';

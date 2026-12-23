@@ -10,6 +10,7 @@ import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { ConflictError, NotFoundError } from '../../utils/errors.js';
 import { round4 } from '../../utils/money.js';
+import { assertProductsAccessible } from '../products/productAccess.js';
 
 export class PriceListService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
@@ -85,7 +86,7 @@ export class PriceListService {
       .from(customerPriceListItems)
       .innerJoin(products, eq(products.id, customerPriceListItems.productId))
       .leftJoin(productVariants, eq(productVariants.id, customerPriceListItems.variantId))
-      .where(eq(customerPriceListItems.priceListId, priceListId))
+      .where(and(eq(customerPriceListItems.organizationId, organizationId), eq(customerPriceListItems.priceListId, priceListId)))
       .orderBy(asc(products.name));
 
     return { priceList: list, items };
@@ -137,6 +138,7 @@ export class PriceListService {
         .returning();
 
       if (input.items && input.items.length > 0) {
+        await assertProductsAccessible(tx, organizationId, input.items);
         await tx.insert(customerPriceListItems).values(
           input.items.map((item) => ({
             organizationId,
@@ -198,15 +200,16 @@ export class PriceListService {
       if (input.isActive !== undefined) patch.isActive = input.isActive;
 
       if (Object.keys(patch).length > 0) {
-        await tx.update(customerPriceLists).set(patch).where(eq(customerPriceLists.id, priceListId));
+        await tx.update(customerPriceLists).set(patch).where(and(eq(customerPriceLists.organizationId, organizationId), eq(customerPriceLists.id, priceListId)));
       }
 
       if (input.items) {
         await tx
           .delete(customerPriceListItems)
-          .where(eq(customerPriceListItems.priceListId, priceListId));
+          .where(and(eq(customerPriceListItems.organizationId, organizationId), eq(customerPriceListItems.priceListId, priceListId)));
 
         if (input.items.length > 0) {
+          await assertProductsAccessible(tx, organizationId, input.items);
           await tx.insert(customerPriceListItems).values(
             input.items.map((item) => ({
               organizationId,

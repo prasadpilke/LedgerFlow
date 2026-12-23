@@ -2,9 +2,11 @@ import { Router, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider, FileStorageProvider } from '../../providers/interfaces.js';
 import { validateAndSanitizeImage } from '../../utils/imageValidation.js';
+import { ForbiddenError } from '../../utils/errors.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { ProductService } from './product.service.js';
 
@@ -76,9 +78,17 @@ function canViewProductCosts(req: Request): boolean {
   if (!tenant) return false;
   return (
     tenant.isOwner ||
-    tenant.permissions.has('purchases:manage') ||
+    tenant.permissions.has('purchase_bills:view') ||
+    tenant.permissions.has('purchase_orders:view') ||
     tenant.permissions.has('reports:view')
   );
+}
+
+function assertOpeningStockAllowed(req: Request): void {
+  const { isOwner, permissions } = req.tenant!;
+  if (req.body.openingStock > 0 && !isOwner && !permissions.has('opening_stock:create')) {
+    throw new ForbiddenError('You do not have permission to enter opening stock');
+  }
 }
 
 function redactProductCost<T extends Record<string, any>>(product: T, allowed: boolean): T {
@@ -108,7 +118,7 @@ export function createProductRouter(
   const router = Router();
   const service = new ProductService(dbProvider);
 
-  router.get('/', requirePermission('products:view'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission(...PICKER_PERMISSIONS.products), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({
@@ -136,7 +146,7 @@ export function createProductRouter(
 
   router.get(
     '/lookup',
-    requirePermission('products:view'),
+    requirePermission(...PICKER_PERMISSIONS.products),
     async (req: Request, res: Response, next) => {
       try {
         const code = String(req.query.code || '');
@@ -157,6 +167,7 @@ export function createProductRouter(
     validateBody(createProductSchema),
     async (req: Request, res: Response, next) => {
       try {
+        assertOpeningStockAllowed(req);
         const product = await service.createProduct(
           req.tenant!.organizationId,
           req.auth!.userId,
@@ -187,7 +198,7 @@ export function createProductRouter(
 
   router.put(
     '/:id',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     validateBody(updateProductSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -206,7 +217,7 @@ export function createProductRouter(
 
   router.post(
     '/:id/generate-barcode',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     async (req: Request, res: Response, next) => {
       try {
         const product = await service.generateBarcodeForProduct(
@@ -223,7 +234,7 @@ export function createProductRouter(
 
   router.get(
     '/:id/variants',
-    requirePermission('products:view'),
+    requirePermission(...PICKER_PERMISSIONS.products),
     async (req: Request, res: Response, next) => {
       try {
         const variants = await service.listVariants(
@@ -243,10 +254,11 @@ export function createProductRouter(
 
   router.post(
     '/:id/variants',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     validateBody(createVariantSchema),
     async (req: Request, res: Response, next) => {
       try {
+        assertOpeningStockAllowed(req);
         const variant = await service.createVariant(
           req.tenant!.organizationId,
           req.auth!.userId,
@@ -262,7 +274,7 @@ export function createProductRouter(
 
   router.put(
     '/:id/variants/:variantId',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     validateBody(updateVariantSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -282,7 +294,7 @@ export function createProductRouter(
 
   router.post(
     '/:id/image',
-    requirePermission('products:update'),
+    requirePermission('products:edit'),
     upload.single('image'),
     async (req: Request, res: Response, next) => {
       try {
@@ -315,7 +327,7 @@ export function createProductRouter(
 
   router.delete(
     '/:id',
-    requirePermission('products:update'),
+    requirePermission('products:delete'),
     async (req: Request, res: Response, next) => {
       try {
         const product = await service.archiveProduct(

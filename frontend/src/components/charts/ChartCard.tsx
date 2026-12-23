@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { BarChart3 } from 'lucide-react';
 import { Card } from '../ui/Card';
+import { formatWholeRupees } from '../../utils/format';
 
 export const ENTERPRISE_CHART_PALETTE = [
   '#0F2942', // Deep Navy
@@ -20,12 +21,6 @@ export const CHART_COLORS = {
   gridStroke: 'var(--line, #E2E8F0)',
   axisTick: 'var(--ink-secondary, #64748B)',
 };
-
-export function formatInrTooltip(val: unknown): string {
-  const num = Number(val ?? 0);
-  if (Number.isNaN(num)) return '₹0';
-  return `₹${Math.round(num).toLocaleString('en-IN')}`;
-}
 
 export function ChartCard({
   title,
@@ -109,7 +104,7 @@ export function EnterpriseChartTooltip({
           <span className="font-semibold text-ink font-mono">
             {valueSuffix === '%'
               ? `${Number(entry.value ?? 0).toFixed(1)}%`
-              : formatInrTooltip(entry.value)}
+              : formatWholeRupees(entry.value)}
           </span>
         </div>
       ))}

@@ -130,12 +130,12 @@ export class SalesReturnService {
         })
         .from(salesReturnItems)
         .innerJoin(salesInvoiceItems, eq(salesInvoiceItems.id, salesReturnItems.invoiceItemId))
-        .where(eq(salesReturnItems.salesReturnId, returnId));
+        .where(and(eq(salesReturnItems.organizationId, organizationId), eq(salesReturnItems.salesReturnId, returnId)));
 
       const [creditNote] = await tx
         .select()
         .from(creditNotes)
-        .where(eq(creditNotes.salesReturnId, returnId))
+        .where(and(eq(creditNotes.organizationId, organizationId), eq(creditNotes.salesReturnId, returnId)))
         .limit(1);
 
       return { salesReturn: ret, items, creditNote: creditNote ?? null };
@@ -176,7 +176,7 @@ export class SalesReturnService {
       const invItems = await tx
         .select()
         .from(salesInvoiceItems)
-        .where(eq(salesInvoiceItems.invoiceId, inv.id));
+        .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, inv.id)));
       const invItemMap = new Map(invItems.map((i) => [i.id, i]));
 
       const prevReturnedRows = await tx
@@ -186,12 +186,9 @@ export class SalesReturnService {
         })
         .from(salesReturnItems)
         .innerJoin(salesReturns, eq(salesReturns.id, salesReturnItems.salesReturnId))
-        .where(
-          and(
-            eq(salesReturns.salesInvoiceId, inv.id),
+        .where(and(eq(salesReturnItems.organizationId, organizationId), eq(salesReturns.salesInvoiceId, inv.id),
             eq(salesReturns.status, 'completed'),
-          ),
-        )
+          ))
         .groupBy(salesReturnItems.invoiceItemId);
       const returnedMap = new Map(prevReturnedRows.map((r) => [r.invoiceItemId, dec(r.returnedQty)]));
 
@@ -468,7 +465,7 @@ export class SalesReturnService {
           remainingAmount: round2(newRemaining),
           status: newRemaining.lte(0) ? 'applied' : 'partially_applied',
         })
-        .where(eq(creditNotes.id, cn.id))
+        .where(and(eq(creditNotes.organizationId, organizationId), eq(creditNotes.id, cn.id)))
         .returning();
 
       const [updatedInv] = await tx
@@ -479,7 +476,7 @@ export class SalesReturnService {
           status: newInvStatus,
           updatedAt: new Date(),
         })
-        .where(eq(salesInvoices.id, inv.id))
+        .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)))
         .returning();
 
       await writeAuditLog(tx, {

@@ -36,7 +36,7 @@ export function createPurchaseOrderRouter(dbProvider: DatabaseProvider): Router 
   const router = Router();
   const service = new PurchaseOrderService(dbProvider);
 
-  router.get('/', requirePermission('purchases:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('purchase_orders:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema.extend({ status: z.string().optional() }).parse(req.query);
       const data = await service.listPurchaseOrders(req.tenant!.organizationId, q);
@@ -48,7 +48,7 @@ export function createPurchaseOrderRouter(dbProvider: DatabaseProvider): Router 
 
   router.post(
     '/',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_orders:create'),
     validateBody(createPoSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -66,7 +66,7 @@ export function createPurchaseOrderRouter(dbProvider: DatabaseProvider): Router 
 
   router.get(
     '/:id',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_orders:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getPurchaseOrderById(
@@ -82,7 +82,7 @@ export function createPurchaseOrderRouter(dbProvider: DatabaseProvider): Router 
 
   router.post(
     '/:id/status',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_orders:edit'),
     validateBody(statusSchema),
     async (req: Request, res: Response, next) => {
       try {

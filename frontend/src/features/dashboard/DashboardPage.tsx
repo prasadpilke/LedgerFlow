@@ -167,10 +167,10 @@ export function DashboardPage() {
 
   const isOwner = Boolean(activeOrg?.isOwner);
   const canViewFinancials = isOwner || hasPermission('reports:view');
-  const canViewSales = isOwner || hasPermission('sales:view') || hasPermission('reports:view');
-  const canViewPurchases = isOwner || hasPermission('purchases:manage') || hasPermission('reports:view');
-  const canViewExpenses = isOwner || hasPermission('expenses:manage') || hasPermission('reports:view');
-  const canViewApprovals = isOwner || hasPermission('approvals:manage');
+  const canViewSales = isOwner || hasPermission('invoices:view') || hasPermission('reports:view');
+  const canViewPurchases = isOwner || hasPermission('purchase_bills:view') || hasPermission('reports:view');
+  const canViewExpenses = isOwner || hasPermission('expenses:view') || hasPermission('reports:view');
+  const canViewApprovals = isOwner || hasPermission('approvals:view');
 
   const s = summaryQ.data;
   const act = activityQ.data;
@@ -257,7 +257,7 @@ export function DashboardPage() {
 
       {/* Quick Actions Bar */}
       <div className="flex flex-wrap gap-2">
-        {hasPermission('sales:create') && (
+        {hasPermission('invoices:create') && (
           <Link
             to="/sales/new"
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-brand text-brand-on text-xs font-medium hover:bg-brand-hover transition-colors"
@@ -266,7 +266,7 @@ export function DashboardPage() {
             Create Invoice
           </Link>
         )}
-        {hasPermission('purchases:manage') && (
+        {hasPermission('purchase_bills:create') && (
           <Link
             to="/purchases/new"
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"
@@ -284,7 +284,7 @@ export function DashboardPage() {
             Add Product
           </Link>
         )}
-        {hasPermission('expenses:manage') && (
+        {hasPermission('expenses:create') && (
           <Link
             to="/finance/expenses"
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"
@@ -293,7 +293,7 @@ export function DashboardPage() {
             Log Expense
           </Link>
         )}
-        {hasPermission('payments:manage') && (
+        {hasPermission('payment_receipts:create', 'payments_made:create') && (
           <Link
             to="/payments"
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"

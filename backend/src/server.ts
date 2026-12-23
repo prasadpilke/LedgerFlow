@@ -21,6 +21,11 @@ function bootstrap(): void {
     );
     process.exit(1);
   }
+  if (env.NODE_ENV === 'production' && env.OTP_PROVIDER === 'mock_onscreen') {
+    logger.warn(
+      'OTP_PROVIDER=mock_onscreen shows the OTP on screen: anyone who knows a mobile number can sign in as it. Configure an SMS provider before storing real business data.',
+    );
+  }
 
   const dbProvider = new PostgresDatabaseProvider(env.DATABASE_URL);
   const authProvider = new SupabaseAuthProvider(

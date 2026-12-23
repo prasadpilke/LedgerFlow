@@ -1,30 +1,37 @@
 import bcrypt from 'bcryptjs';
 import { Router, type Request, type Response } from 'express';
-import { and, eq, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
-import { logger } from '../../config/logger.js';
 import { authIdentities, organizationMemberships, organizations, users } from '../../database/schema.js';
 import {
   ACCESS_TOKEN_COOKIE,
+  assertEmailLinkAllowed,
   createAuthenticateMiddleware,
   ORG_ID_COOKIE,
   REFRESH_TOKEN_COOKIE,
 } from '../../middleware/authenticate.js';
 import { authRateLimiter } from '../../middleware/rateLimiters.js';
-import { createResolveOrganizationMiddleware } from '../../middleware/resolveOrganization.js';
+import { createRequireBusinessContextMiddleware } from '../../middleware/requireBusinessContext.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { AuthProvider, AuthSession, DatabaseProvider } from '../../providers/interfaces.js';
 import { getCookieBaseOptions } from '../../utils/cookies.js';
-import { AppError, BadRequestError, ForbiddenError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../utils/errors.js';
+import { BadRequestError, ConflictError, ForbiddenError, UnauthorizedError } from '../../utils/errors.js';
+import { createOtpProvider } from '../../providers/otp/index.js';
+import { mobileNumberSchema } from '../../utils/mobile.js';
 import { signPlatformAdminTokens, verifyPlatformAdminToken } from '../../utils/platformAdminJwt.js';
+import { signUserSession, verifyUserToken } from '../../utils/userJwt.js';
 import { onboardingSchema, OrganizationService } from '../organizations/organization.service.js';
+import { OtpService } from './otp.service.js';
+import { ProfileService, updateProfileSchema } from './profile.service.js';
 
-const registerSchema = z.object({
-  email: z.string().trim().toLowerCase().email('Enter a valid email address'),
-  password: z.string().min(8).max(128),
-  fullName: z.string().trim().min(2).max(200),
-  phone: z.string().trim().min(6).max(30).optional().or(z.literal('')),
+const PLACEHOLDER_NAME = 'New User';
+
+const requestOtpSchema = z.object({ mobileNumber: mobileNumberSchema });
+
+const verifyOtpSchema = z.object({
+  mobileNumber: mobileNumberSchema,
+  otp: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit OTP'),
 });
 
 const loginSchema = z
@@ -71,10 +78,6 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(8).max(128),
 });
 
-const resendVerificationSchema = z.object({
-  email: z.string().trim().toLowerCase().email('Enter a valid email address'),
-});
-
 const switchOrgSchema = z.object({
   organizationId: z.string().uuid(),
 });
@@ -106,138 +109,71 @@ function clearSessionCookies(res: Response): void {
 
 export function createAuthRouter(authProvider: AuthProvider, dbProvider: DatabaseProvider): Router {
   const router = Router();
-  const orgService = new OrganizationService(dbProvider, authProvider);
+  const orgService = new OrganizationService(dbProvider);
+  const otpService = new OtpService(dbProvider, createOtpProvider());
+  const profileService = new ProfileService(dbProvider);
   const authenticate = createAuthenticateMiddleware(authProvider, dbProvider);
-  const resolveOrganization = createResolveOrganizationMiddleware(dbProvider);
+  const requireBusinessContext = createRequireBusinessContextMiddleware(dbProvider);
 
   router.get('/config', (_req: Request, res: Response) => {
     res.json({
       success: true,
       data: {
-        emailVerificationRequired: env.AUTH_EMAIL_VERIFICATION_REQUIRED,
-        authProvider: authProvider.providerName,
+        otpProvider: env.OTP_PROVIDER,
       },
     });
   });
 
   router.post(
-    '/register',
+    '/request-otp',
     authRateLimiter,
-    validateBody(registerSchema),
+    validateBody(requestOtpSchema),
     async (req: Request, res: Response, next) => {
       try {
-        const dbReady = await dbProvider.healthCheck(req.requestId);
-        if (!dbReady) {
-          logger.error(
-            { requestId: req.requestId, path: '/auth/register' },
-            'Registration aborted because PostgreSQL database is unavailable',
-          );
-          throw new ServiceUnavailableError(
-            'Database service is currently unavailable. Please verify database connectivity and try again.',
-          );
+        const data = await otpService.requestOtp(req.body.mobileNumber);
+        res.json({ success: true, data: { mobileNumber: req.body.mobileNumber, ...data } });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/verify-otp',
+    authRateLimiter,
+    validateBody(verifyOtpSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { mobileNumber, otp } = req.body as z.infer<typeof verifyOtpSchema>;
+        await otpService.verifyOtp(mobileNumber, otp);
+
+        await dbProvider.db
+          .insert(users)
+          .values({ mobileNumber, phone: mobileNumber, fullName: PLACEHOLDER_NAME })
+          .onConflictDoNothing({ target: users.mobileNumber });
+        const [user] = await dbProvider.db
+          .update(users)
+          .set({ lastLoginAt: new Date(), updatedAt: new Date() })
+          .where(eq(users.mobileNumber, mobileNumber))
+          .returning();
+
+        if (!user.isActive || user.platformRole === 'SUPER_ADMIN') {
+          throw new ForbiddenError('This account is deactivated. Contact your Business Owner.');
+        }
+        const memberships = await orgService.getUserMemberships(user.id);
+        if (memberships.length === 0 && (await orgService.hasAnyMembership(user.id))) {
+          throw new ForbiddenError('Your staff access is inactive. Contact your Business Owner.');
         }
 
-        const { email, password, fullName, phone } = req.body;
-        const result = await authProvider.signUp({
-          email: email.toLowerCase(),
-          password,
-          fullName,
-          phone: phone || undefined,
-          emailRedirectTo: env.AUTH_EMAIL_VERIFICATION_REQUIRED
-            ? `${env.FRONTEND_URL}/verify-email`
-            : undefined,
-        });
-
-        const userId = await dbProvider.transaction(async (tx) => {
-          const existing = await tx
-            .select()
-            .from(users)
-            .where(eq(users.email, result.identity.email.toLowerCase()))
-            .limit(1);
-
-          let resolvedUserId: string;
-          if (existing.length > 0) {
-            resolvedUserId = existing[0].id;
-            await tx
-              .update(users)
-              .set({
-                fullName,
-                phone: phone || existing[0].phone,
-                emailVerified: result.identity.emailVerified || existing[0].emailVerified,
-                updatedAt: new Date(),
-              })
-              .where(eq(users.id, resolvedUserId));
-          } else {
-            const [inserted] = await tx
-              .insert(users)
-              .values({
-                email: result.identity.email.toLowerCase(),
-                fullName,
-                phone: phone || null,
-                emailVerified: result.identity.emailVerified,
-              })
-              .returning();
-            resolvedUserId = inserted.id;
-          }
-
-          await tx
-            .insert(authIdentities)
-            .values({
-              userId: resolvedUserId,
-              provider: result.identity.provider,
-              providerUserId: result.identity.providerUserId,
-            })
-            .onConflictDoUpdate({
-              target: [authIdentities.userId, authIdentities.provider],
-              set: { providerUserId: result.identity.providerUserId },
-            });
-
-          return resolvedUserId;
-        });
-
-        if (!env.AUTH_EMAIL_VERIFICATION_REQUIRED && !result.session) {
-          logger.error(
-            { requestId: req.requestId, provider: result.identity.provider },
-            'Development auth mode requires an immediate signup session, but Supabase returned no session because Confirm email is enabled',
-          );
-          throw new AppError(
-            503,
-            'SUPABASE_CONFIRM_EMAIL_ENABLED',
-            'Account was created, but Supabase did not return an active session because "Confirm email" is enabled in your Supabase project settings.',
-          );
-        }
-
-        const memberships = await orgService.getUserMemberships(userId);
-
-        logger.info(
-          {
-            requestId: req.requestId,
-            provider: result.identity.provider,
-            emailVerificationRequired: env.AUTH_EMAIL_VERIFICATION_REQUIRED,
-            hasSession: Boolean(result.session),
-          },
-          'User registered successfully',
-        );
-
-        if (result.session) {
-          setSessionCookies(res, result.session, memberships[0]?.organizationId);
-        }
-
-        res.status(201).json({
+        // Drop any business cookie left by the previous person on this device
+        clearSessionCookies(res);
+        setSessionCookies(res, signUserSession(user.id), memberships[0]?.organizationId);
+        res.json({
           success: true,
           data: {
-            requiresEmailVerification: env.AUTH_EMAIL_VERIFICATION_REQUIRED
-              ? result.requiresEmailVerification
-              : false,
-            authenticated: Boolean(result.session),
+            user: { id: user.id, mobileNumber, fullName: user.fullName },
+            memberships,
             requiresOnboarding: memberships.length === 0,
-            email: result.identity.email,
-            user: {
-              id: userId,
-              email: result.identity.email,
-              fullName,
-              emailVerified: result.identity.emailVerified,
-            },
           },
         });
       } catch (err) {
@@ -246,6 +182,39 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
     },
   );
 
+  // Lets an account created with email/password move to mobile OTP sign-in
+  router.post(
+    '/link-mobile',
+    authRateLimiter,
+    authenticate,
+    validateBody(verifyOtpSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { mobileNumber, otp } = req.body as z.infer<typeof verifyOtpSchema>;
+        if (req.auth!.platformRole === 'SUPER_ADMIN' || req.auth!.mobileNumber) {
+          throw new BadRequestError('A mobile number cannot be linked to this account');
+        }
+        await otpService.verifyOtp(mobileNumber, otp);
+        const [taken] = await dbProvider.db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.mobileNumber, mobileNumber))
+          .limit(1);
+        if (taken) {
+          throw new ConflictError('This mobile number already belongs to another account');
+        }
+        await dbProvider.db
+          .update(users)
+          .set({ mobileNumber, phone: mobileNumber, updatedAt: new Date() })
+          .where(eq(users.id, req.auth!.userId));
+        res.json({ success: true, data: { mobileNumber } });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // Legacy email / Employee ID sign-in: Platform Super Admin and accounts without a linked mobile
   router.post(
     '/login',
     authRateLimiter,
@@ -303,7 +272,7 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
             );
           }
 
-          loginEmail = activeMatches[0].email.toLowerCase();
+          loginEmail = (activeMatches[0].email ?? '').toLowerCase();
           preferredOrgId = activeMatches[0].organizationId;
         }
 
@@ -328,7 +297,7 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
             .set({ lastLoginAt: new Date(), updatedAt: new Date() })
             .where(eq(users.id, maybeAdmin.id));
 
-          const adminSession = signPlatformAdminTokens({ id: maybeAdmin.id, email: maybeAdmin.email });
+          const adminSession = signPlatformAdminTokens({ id: maybeAdmin.id, email: loginEmail });
           clearSessionCookies(res);
           setSessionCookies(res, adminSession);
 
@@ -340,13 +309,11 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
                 email: maybeAdmin.email,
                 fullName: maybeAdmin.fullName,
                 emailVerified: maybeAdmin.emailVerified,
-                mustChangePassword: false,
-                role: 'SUPER_ADMIN',
+                  role: 'SUPER_ADMIN',
               },
               role: 'SUPER_ADMIN',
               memberships: [],
               requiresOnboarding: false,
-              mustChangePassword: false,
             },
           });
           return;
@@ -366,6 +333,7 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
               clearSessionCookies(res);
               throw new UnauthorizedError('Your employee account has been deactivated. Contact your Business Owner.');
             }
+            await assertEmailLinkAllowed(tx, existing[0], identity);
             await tx
               .update(users)
               .set({ lastLoginAt: new Date(), updatedAt: new Date() })
@@ -422,15 +390,14 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
             user: {
               id: userRow.id,
               email: userRow.email,
+              mobileNumber: userRow.mobileNumber,
               fullName: userRow.fullName,
               emailVerified: userRow.emailVerified,
-              mustChangePassword: userRow.mustChangePassword,
               role,
             },
             role,
             memberships,
             requiresOnboarding: memberships.length === 0,
-            mustChangePassword: userRow.mustChangePassword,
           },
         });
       } catch (err) {
@@ -455,6 +422,12 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
         res.json({ success: true, data: { refreshed: true } });
         return;
       }
+      const mobileUserId = verifyUserToken(refreshToken, 'refresh');
+      if (mobileUserId) {
+        setSessionCookies(res, signUserSession(mobileUserId));
+        res.json({ success: true, data: { refreshed: true } });
+        return;
+      }
       const { session } = await authProvider.refreshSession(refreshToken);
       setSessionCookies(res, session);
       res.json({ success: true, data: { refreshed: true } });
@@ -465,7 +438,7 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
 
   router.post('/logout', async (req: Request, res: Response) => {
     const token = req.cookies?.[ACCESS_TOKEN_COOKIE];
-    if (token) {
+    if (token && !verifyUserToken(token, 'access')) {
       await authProvider.signOut(token).catch(() => undefined);
     }
     clearSessionCookies(res);
@@ -510,55 +483,6 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
     },
   );
 
-  router.post(
-    '/change-initial-password',
-    authRateLimiter,
-    authenticate,
-    validateBody(z.object({ newPassword: z.string().min(8).max(128) })),
-    async (req: Request, res: Response, next) => {
-      try {
-        await authProvider.resetPassword(req.auth!.accessToken, req.body.newPassword);
-        await dbProvider.transaction(async (tx) => {
-          await tx
-            .update(users)
-            .set({
-              mustChangePassword: false,
-              passwordUpdatedAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(eq(users.id, req.auth!.userId));
-        });
-        // Supabase invalidates existing session JWTs on password change; issue fresh session cookies seamlessly.
-        const fresh = await authProvider.signIn(req.auth!.email, req.body.newPassword);
-        setSessionCookies(res, fresh.session);
-        logger.info({ requestId: req.requestId, userId: req.auth!.userId }, 'Initial temporary password updated');
-        res.json({ success: true, data: { changed: true } });
-      } catch (err) {
-        next(err);
-      }
-    },
-  );
-
-  router.post(
-    '/resend-verification',
-    authRateLimiter,
-    validateBody(resendVerificationSchema),
-    async (req: Request, res: Response, next) => {
-      try {
-        if (!env.AUTH_EMAIL_VERIFICATION_REQUIRED) {
-          throw new NotFoundError('Email verification is disabled in development mode');
-        }
-        await authProvider.resendVerificationEmail(
-          req.body.email.toLowerCase(),
-          `${env.FRONTEND_URL}/verify-email`,
-        );
-        res.json({ success: true, data: { sent: true } });
-      } catch (err) {
-        next(err);
-      }
-    },
-  );
-
   router.get('/me', authenticate, async (req: Request, res: Response, next) => {
     try {
       if (req.auth!.platformRole === 'SUPER_ADMIN') {
@@ -570,7 +494,6 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
               email: req.auth!.email,
               fullName: req.auth!.fullName,
               emailVerified: req.auth!.emailVerified,
-              mustChangePassword: false,
               role: 'SUPER_ADMIN',
             },
             role: 'SUPER_ADMIN',
@@ -584,7 +507,10 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
         return;
       }
 
-      const memberships = await orgService.getUserMemberships(req.auth!.userId);
+      const [memberships, avatar] = await Promise.all([
+        orgService.getUserMemberships(req.auth!.userId),
+        profileService.getAvatar(req.auth!.userId),
+      ]);
       let activeOrganizationId: string | null = null;
       let permissions: string[] = [];
       let roles: string[] = [];
@@ -592,7 +518,7 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
       if (memberships.length > 0) {
         let resolvedErr: unknown = null;
         await new Promise<void>((resolve) => {
-          resolveOrganization(req, res, (err?: unknown) => {
+          requireBusinessContext(req, res, (err?: unknown) => {
             resolvedErr = err ?? null;
             resolve();
           });
@@ -603,7 +529,7 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
           res.clearCookie(ORG_ID_COOKIE, getCookieBaseOptions());
           delete req.cookies[ORG_ID_COOKIE];
           await new Promise<void>((resolve) => {
-            resolveOrganization(req, res, () => resolve());
+            requireBusinessContext(req, res, () => resolve());
           });
         }
 
@@ -622,7 +548,8 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
             email: req.auth!.email,
             fullName: req.auth!.fullName,
             emailVerified: req.auth!.emailVerified,
-            mustChangePassword: req.auth!.mustChangePassword,
+            mobileNumber: req.auth!.mobileNumber,
+            ...avatar,
             role: req.auth!.platformRole,
           },
           role: req.auth!.platformRole,
@@ -637,6 +564,34 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
       next(err);
     }
   });
+
+  router.get('/profile', authenticate, requireBusinessContext, async (req: Request, res: Response, next) => {
+    try {
+      const data = await profileService.getProfile(req.auth!.userId, req.tenant!.membershipId);
+      res.json({ success: true, data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch(
+    '/profile',
+    authenticate,
+    requireBusinessContext,
+    validateBody(updateProfileSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { organizationId, membershipId } = req.tenant!;
+        const data = await profileService.updateProfile(
+          { userId: req.auth!.userId, organizationId, membershipId },
+          req.body,
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   router.post(
     '/onboarding/complete',

@@ -11,7 +11,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product } from '../../types/api';
 import { formatSellingPrice } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -49,7 +49,8 @@ export function PriceListsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canManage = hasPermission('customers:manage');
+  const canCreate = hasPermission('price_lists:create');
+  const canManage = hasPermission('price_lists:edit');
   const currency = activeOrg?.currency || 'INR';
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -108,7 +109,7 @@ export function PriceListsPage() {
       showToast('success', editingId ? 'Price list updated' : 'Price list created');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Save failed', apiErrorMessage(err));
     },
   });
 
@@ -138,7 +139,7 @@ export function PriceListsPage() {
       );
       setModalOpen(true);
     } catch (err) {
-      showToast('error', 'Could not load price list', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Could not load price list', apiErrorMessage(err));
     }
   };
 
@@ -186,7 +187,7 @@ export function PriceListsPage() {
         title="Customer Price Lists"
         subtitle="Configure custom product pricing and tier discounts applied automatically during invoicing"
         actions={
-          canManage ? (
+          canCreate ? (
             <Button onClick={openCreate}>
               <Plus className="w-4 h-4 mr-1.5" />
               New Price List
@@ -232,7 +233,7 @@ export function PriceListsPage() {
               onChange={(e) => setCustomerId(e.target.value)}
               addNewLabel="Add New Customer"
               onAddNew={
-                hasPermission('customers:manage')
+                hasPermission('customers:create')
                   ? (q) => {
                       setCustInitialName(q);
                       setCustQuickOpen(true);

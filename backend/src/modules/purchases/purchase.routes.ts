@@ -53,7 +53,7 @@ export function createPurchaseRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:view'),
     async (req: Request, res: Response, next) => {
       try {
         const q = paginationQuerySchema
@@ -73,7 +73,7 @@ export function createPurchaseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:create'),
     validateBody(createPurchaseSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -91,7 +91,7 @@ export function createPurchaseRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/:id',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getPurchaseById(
@@ -107,7 +107,7 @@ export function createPurchaseRouter(dbProvider: DatabaseProvider): Router {
 
   router.put(
     '/:id',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:edit'),
     validateBody(createPurchaseSchema.partial()),
     async (req: Request, res: Response, next) => {
       try {
@@ -126,7 +126,7 @@ export function createPurchaseRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/receive',
-    requirePermission('purchases:manage'),
+    requirePermission('purchase_bills:edit'),
     validateBody(receivePurchaseSchema),
     async (req: Request, res: Response, next) => {
       try {

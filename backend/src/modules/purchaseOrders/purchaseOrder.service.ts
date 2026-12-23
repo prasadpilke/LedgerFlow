@@ -119,7 +119,7 @@ export class PurchaseOrderService {
       const items = await tx
         .select()
         .from(purchaseOrderItems)
-        .where(eq(purchaseOrderItems.purchaseOrderId, poId));
+        .where(and(eq(purchaseOrderItems.organizationId, organizationId), eq(purchaseOrderItems.purchaseOrderId, poId)));
 
       return { purchaseOrder: po, items };
     });
@@ -154,6 +154,7 @@ export class PurchaseOrderService {
 
       const warehouseId =
         input.warehouseId || (await this.inventoryService.getDefaultWarehouseId(tx, organizationId));
+      await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'write');
 
       const calc = await this.purchaseService.computePurchaseLines(
         tx,
@@ -253,7 +254,7 @@ export class PurchaseOrderService {
       const [updated] = await tx
         .update(purchaseOrders)
         .set({ status, updatedAt: new Date() })
-        .where(eq(purchaseOrders.id, poId))
+        .where(and(eq(purchaseOrders.organizationId, organizationId), eq(purchaseOrders.id, poId)))
         .returning();
 
       if (status === 'approved' || status === 'ordered') {

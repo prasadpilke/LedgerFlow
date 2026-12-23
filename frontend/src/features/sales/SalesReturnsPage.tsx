@@ -11,10 +11,11 @@ import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 
@@ -70,7 +71,8 @@ export function SalesReturnsPage() {
   const { showToast } = useToast();
   const [searchParams] = useSearchParams();
   const qc = useQueryClient();
-  const canReturn = hasPermission('sales_returns:manage');
+  const canReturn = hasPermission('credit_notes:create');
+  const canApply = hasPermission('credit_notes:edit');
   const currency = activeOrg?.currency || 'INR';
 
   const [tab, setTab] = useState<'returns' | 'credits'>('returns');
@@ -153,7 +155,7 @@ export function SalesReturnsPage() {
       showToast('success', 'Sales return recorded & credit note issued');
     },
     onError: (err) => {
-      showToast('error', 'Return failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Return failed', apiErrorMessage(err));
     },
   });
 
@@ -169,7 +171,7 @@ export function SalesReturnsPage() {
       showToast('success', 'Credit note applied to invoice');
     },
     onError: (err) => {
-      showToast('error', 'Apply failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Apply failed', apiErrorMessage(err));
     },
   });
 
@@ -237,7 +239,7 @@ export function SalesReturnsPage() {
             totalAmount={c.totalAmount}
             currency={currency}
           />
-          {canReturn && Number(c.remainingAmount) > 0 && (
+          {canApply && Number(c.remainingAmount) > 0 && (
             <Button
               size="sm"
               variant="secondary"
@@ -255,6 +257,8 @@ export function SalesReturnsPage() {
       ),
     },
   ];
+
+  useCreateParam(() => setCreateOpen(true));
 
   return (
     <div className="space-y-5">

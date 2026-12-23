@@ -20,10 +20,6 @@ export function round4(value: Decimal.Value): string {
   return new Decimal(value).toDecimalPlaces(4, Decimal.ROUND_HALF_UP).toFixed(4);
 }
 
-export function num2(value: Decimal.Value): number {
-  return Number(round2(value));
-}
-
 /**
  * Determine Indian/configured financial year label (e.g., "2026-27") from a YYYY-MM-DD date
  * and the organization's financial year start month (1..12, default 4 for April).

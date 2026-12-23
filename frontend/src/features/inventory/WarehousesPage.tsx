@@ -11,7 +11,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency } from '../../utils/format';
 
@@ -86,7 +86,8 @@ export function WarehousesPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
-  const canManage = hasPermission('warehouses:manage');
+  const canCreate = hasPermission('warehouses:create');
+  const canManage = hasPermission('warehouses:edit');
   const currency = activeOrg?.currency || 'INR';
 
   const [includeInactive, setIncludeInactive] = useState(false);
@@ -126,7 +127,7 @@ export function WarehousesPage() {
       showToast('success', 'Business inventory link updated');
     },
     onError: (err) => {
-      showToast('error', 'Link update failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Link update failed', apiErrorMessage(err));
     },
   });
 
@@ -138,7 +139,7 @@ export function WarehousesPage() {
       showToast('success', 'Inventory unlinked from business');
     },
     onError: (err) => {
-      showToast('error', 'Cannot unlink inventory', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Cannot unlink inventory', apiErrorMessage(err));
     },
   });
 
@@ -174,7 +175,7 @@ export function WarehousesPage() {
       showToast('success', editingId ? 'Warehouse updated' : 'Warehouse created');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Save failed', apiErrorMessage(err));
     },
   });
 
@@ -185,7 +186,7 @@ export function WarehousesPage() {
       showToast('success', 'Warehouse archived');
     },
     onError: (err) => {
-      showToast('error', 'Cannot archive', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Cannot archive', apiErrorMessage(err));
     },
   });
 
@@ -269,7 +270,7 @@ export function WarehousesPage() {
               <Button size="sm" variant="ghost" onClick={() => openEdit(w)}>
                 <Edit2 className="w-3.5 h-3.5" />
               </Button>
-              {w.isActive && !w.isDefault && (
+              {w.isActive && !w.isDefault && hasPermission('warehouses:delete') && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -319,7 +320,7 @@ export function WarehousesPage() {
               />
               Show Archived
             </label>
-            {canManage && (
+            {canCreate && (
               <Button onClick={openCreate}>
                 <Plus className="w-4 h-4 mr-1.5" />
                 Add Warehouse

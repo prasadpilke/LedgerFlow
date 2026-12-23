@@ -1,15 +1,7 @@
 import React, { Suspense, lazy } from 'react';
-import { Route, Routes } from 'react-router-dom';
-import { AppLayout } from '../layouts/AppLayout';
+import { Navigate, Route, Routes } from 'react-router-dom';
 import { PublicLayout } from '../layouts/PublicLayout';
-import { ChangeInitialPasswordPage } from '../pages/auth/ChangeInitialPasswordPage';
-import { ForgotPasswordPage } from '../pages/auth/ForgotPasswordPage';
-import { LoginPage } from '../pages/auth/LoginPage';
-import { OnboardingPage } from '../pages/auth/OnboardingPage';
-import { RegisterPage } from '../pages/auth/RegisterPage';
-import { ResetPasswordPage } from '../pages/auth/ResetPasswordPage';
 import { SessionExpiredPage } from '../pages/auth/SessionExpiredPage';
-import { VerifyEmailPage } from '../pages/auth/VerifyEmailPage';
 import { ForbiddenPage } from '../pages/errors/ForbiddenPage';
 import { MaintenancePage } from '../pages/errors/MaintenancePage';
 import { NotFoundPage } from '../pages/errors/NotFoundPage';
@@ -19,15 +11,21 @@ import { ServiceUnavailablePage } from '../pages/errors/ServiceUnavailablePage';
 import { UnauthorizedPage } from '../pages/errors/UnauthorizedPage';
 import { ProtectedRoute } from './ProtectedRoute';
 
-function lazyNamed<P extends object>(
-  loader: () => Promise<Record<string, unknown>>,
-  exportName: string,
+/** React.lazy for named exports; props stay fully typed. */
+function lazyNamed<K extends string, P extends object>(
+  loader: () => Promise<Record<K, React.ComponentType<P>>>,
+  exportName: K,
 ) {
-  return lazy(async () => {
-    const mod = await loader();
-    return { default: mod[exportName] as React.ComponentType<P> };
-  });
+  return lazy(async () => ({ default: (await loader())[exportName] }));
 }
+
+const EmailLoginPage = lazyNamed(() => import('../pages/auth/EmailLoginPage'), 'EmailLoginPage');
+const ForgotPasswordPage = lazyNamed(() => import('../pages/auth/ForgotPasswordPage'), 'ForgotPasswordPage');
+const LinkMobilePage = lazyNamed(() => import('../pages/auth/LinkMobilePage'), 'LinkMobilePage');
+const LoginPage = lazyNamed(() => import('../pages/auth/LoginPage'), 'LoginPage');
+const OnboardingPage = lazyNamed(() => import('../pages/auth/OnboardingPage'), 'OnboardingPage');
+const ResetPasswordPage = lazyNamed(() => import('../pages/auth/ResetPasswordPage'), 'ResetPasswordPage');
+const AppLayout = lazyNamed(() => import('../layouts/AppLayout'), 'AppLayout');
 
 const HomePage = lazyNamed(() => import('../pages/public/HomePage'), 'HomePage');
 const FeaturesPage = lazyNamed(() => import('../pages/public/FeaturesPage'), 'FeaturesPage');
@@ -62,12 +60,12 @@ const PurchaseEntryPage = lazyNamed(() => import('../features/purchases/Purchase
 const PurchaseOrdersPage = lazyNamed(() => import('../features/purchases/PurchaseOrdersPage'), 'PurchaseOrdersPage');
 const PurchaseReturnsPage = lazyNamed(() => import('../features/purchases/PurchaseReturnsPage'), 'PurchaseReturnsPage');
 const PurchasesListPage = lazyNamed(() => import('../features/purchases/PurchasesListPage'), 'PurchasesListPage');
-const ReportsPage = lazyNamed<{ initialTab?: never }>(() => import('../features/reports/ReportsPage'), 'ReportsPage');
+const ReportsPage = lazyNamed(() => import('../features/reports/ReportsPage'), 'ReportsPage');
 const CreateInvoicePage = lazyNamed(() => import('../features/sales/CreateInvoicePage'), 'CreateInvoicePage');
 const InvoiceDetailPage = lazyNamed(() => import('../features/sales/InvoiceDetailPage'), 'InvoiceDetailPage');
 const InvoicesListPage = lazyNamed(() => import('../features/sales/InvoicesListPage'), 'InvoicesListPage');
-const SalesDocPage = lazyNamed<{ mode: never }>(() => import('../features/sales/SalesDocPage'), 'SalesDocPage');
-const SalesExtensionsPage = lazyNamed<{ section: never }>(
+const SalesDocPage = lazyNamed(() => import('../features/sales/SalesDocPage'), 'SalesDocPage');
+const SalesExtensionsPage = lazyNamed(
   () => import('../features/sales/SalesExtensionsPage'),
   'SalesExtensionsPage',
 );
@@ -75,7 +73,7 @@ const CustomerPaymentsPage = lazyNamed(
   () => import('../features/sales/CustomerPaymentsPage'),
   'CustomerPaymentsPage',
 );
-const SupplierPayoutsPage = lazyNamed<{ initialMode?: never }>(
+const SupplierPayoutsPage = lazyNamed(
   () => import('../features/purchases/SupplierPayoutsPage'),
   'SupplierPayoutsPage',
 );
@@ -143,7 +141,7 @@ const SuperAdminLayout = lazyNamed(
   () => import('../features/admin/SuperAdminLayout'),
   'SuperAdminLayout',
 );
-const SuperAdminPage = lazyNamed<{ section: never }>(
+const SuperAdminPage = lazyNamed(
   () => import('../features/admin/SuperAdminPage'),
   'SuperAdminPage',
 );
@@ -153,7 +151,8 @@ const SalesOrdersPage = lazyNamed(() => import('../features/sales/SalesOrdersPag
 const SalesReturnsPage = lazyNamed(() => import('../features/sales/SalesReturnsPage'), 'SalesReturnsPage');
 const ImportWizardPage = lazyNamed(() => import('../features/settings/ImportWizardPage'), 'ImportWizardPage');
 const RolesPermissionsPage = lazyNamed(() => import('../features/settings/RolesPermissionsPage'), 'RolesPermissionsPage');
-const SettingsPage = lazyNamed<{ activeTab?: never }>(() => import('../features/settings/SettingsPage'), 'SettingsPage');
+const SettingsPage = lazyNamed(() => import('../features/settings/SettingsPage'), 'SettingsPage');
+const StaffFormPage = lazyNamed(() => import('../features/settings/StaffFormPage'), 'StaffFormPage');
 const TeamStaffPage = lazyNamed(() => import('../features/settings/TeamStaffPage'), 'TeamStaffPage');
 const SupplierDetailPage = lazyNamed(() => import('../features/suppliers/SupplierDetailPage'), 'SupplierDetailPage');
 const SuppliersPage = lazyNamed(() => import('../features/suppliers/SuppliersPage'), 'SuppliersPage');
@@ -185,16 +184,18 @@ export function AppRouter() {
 
         {/* Authentication Routes */}
         <Route path="/login" element={<LoginPage />} />
-        <Route path="/register" element={<RegisterPage />} />
+        <Route path="/login/email" element={<EmailLoginPage />} />
+        {/* Password sign-up was replaced by mobile OTP: old links land on the login page */}
+        <Route path="/register" element={<Navigate to="/login" replace />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
-        <Route path="/verify-email" element={<VerifyEmailPage />} />
+        <Route path="/verify-email" element={<Navigate to="/login" replace />} />
         <Route path="/session-expired" element={<SessionExpiredPage />} />
         <Route
-          path="/change-password"
+          path="/link-mobile"
           element={
             <ProtectedRoute allowWithoutOrg>
-              <ChangeInitialPasswordPage />
+              <LinkMobilePage />
             </ProtectedRoute>
           }
         />
@@ -228,10 +229,10 @@ export function AppRouter() {
             </ProtectedRoute>
           }
         >
-          <Route index element={<SuperAdminPage key="admin-overview" section={'overview' as never} />} />
-          <Route path="profit-share" element={<SuperAdminPage key="admin-profit" section={'profit-share' as never} />} />
-          <Route path="owners" element={<SuperAdminPage key="admin-owners" section={'owners' as never} />} />
-          <Route path="activity" element={<SuperAdminPage key="admin-activity" section={'activity' as never} />} />
+          <Route index element={<SuperAdminPage key="admin-overview" section="overview" />} />
+          <Route path="profit-share" element={<SuperAdminPage key="admin-profit" section="profit-share" />} />
+          <Route path="owners" element={<SuperAdminPage key="admin-owners" section="owners" />} />
+          <Route path="activity" element={<SuperAdminPage key="admin-activity" section="activity" />} />
         </Route>
 
         {/* Protected Business Workspace */}
@@ -255,7 +256,7 @@ export function AppRouter() {
           <Route
             path="sales/new"
             element={
-              <ProtectedRoute permission="sales:create">
+              <ProtectedRoute permission="invoices:create">
                 <CreateInvoicePage />
               </ProtectedRoute>
             }
@@ -263,7 +264,7 @@ export function AppRouter() {
           <Route
             path="sales/invoices"
             element={
-              <ProtectedRoute permission="sales:view">
+              <ProtectedRoute permission={['invoices:view', 'pos:view', 'proforma:view', 'delivery_challans:view']}>
                 <InvoicesListPage />
               </ProtectedRoute>
             }
@@ -271,7 +272,7 @@ export function AppRouter() {
           <Route
             path="sales/invoices/:id"
             element={
-              <ProtectedRoute permission="sales:view">
+              <ProtectedRoute permission={['invoices:view', 'pos:view', 'proforma:view', 'delivery_challans:view']}>
                 <InvoiceDetailPage />
               </ProtectedRoute>
             }
@@ -279,7 +280,7 @@ export function AppRouter() {
           <Route
             path="sales/quotations"
             element={
-              <ProtectedRoute permission="quotations:manage">
+              <ProtectedRoute permission="quotations:view">
                 <QuotationsPage />
               </ProtectedRoute>
             }
@@ -287,7 +288,7 @@ export function AppRouter() {
           <Route
             path="sales/orders"
             element={
-              <ProtectedRoute permission="sales_orders:manage">
+              <ProtectedRoute permission="sales_orders:view">
                 <SalesOrdersPage />
               </ProtectedRoute>
             }
@@ -295,7 +296,7 @@ export function AppRouter() {
           <Route
             path="sales/returns"
             element={
-              <ProtectedRoute permission="sales_returns:manage">
+              <ProtectedRoute permission="credit_notes:view">
                 <SalesReturnsPage />
               </ProtectedRoute>
             }
@@ -303,7 +304,7 @@ export function AppRouter() {
           <Route
             path="sales/price-lists"
             element={
-              <ProtectedRoute permission="customers:manage">
+              <ProtectedRoute permission="price_lists:view">
                 <PriceListsPage />
               </ProtectedRoute>
             }
@@ -311,71 +312,71 @@ export function AppRouter() {
           <Route
             path="sales/pos"
             element={
-              <ProtectedRoute permission="sales:create">
-                <SalesDocPage key="pos" mode={'pos_bill' as never} />
+              <ProtectedRoute permission="pos:view">
+                <SalesDocPage key="pos" mode="pos_bill" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/proforma"
             element={
-              <ProtectedRoute permission="sales:view">
-                <SalesDocPage key="proforma" mode={'proforma' as never} />
+              <ProtectedRoute permission="proforma:view">
+                <SalesDocPage key="proforma" mode="proforma" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/challans"
             element={
-              <ProtectedRoute permission="sales:view">
-                <SalesDocPage key="challans" mode={'dispatch_challan' as never} />
+              <ProtectedRoute permission="delivery_challans:view">
+                <SalesDocPage key="challans" mode="dispatch_challan" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/export"
             element={
-              <ProtectedRoute permission="sales:view">
-                <SalesDocPage key="export" mode={'export' as never} />
+              <ProtectedRoute permission="invoices:view">
+                <SalesDocPage key="export" mode="export" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/adjustments"
             element={
-              <ProtectedRoute permission="sales:view">
-                <SalesDocPage key="adjustments" mode={'sales_adjustment' as never} />
+              <ProtectedRoute permission="invoices:view">
+                <SalesDocPage key="adjustments" mode="sales_adjustment" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/auto-billing"
             element={
-              <ProtectedRoute permission="sales:create">
-                <SalesExtensionsPage key="auto-billing" section={'auto-billing' as never} />
+              <ProtectedRoute permission="recurring_job_work:view">
+                <SalesExtensionsPage key="auto-billing" section="auto-billing" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/job-work"
             element={
-              <ProtectedRoute permission="sales:view">
-                <SalesExtensionsPage key="job-work" section={'job-work' as never} />
+              <ProtectedRoute permission="recurring_job_work:view">
+                <SalesExtensionsPage key="job-work" section="job-work" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/e-invoice"
             element={
-              <ProtectedRoute permission="sales:view">
-                <SalesExtensionsPage key="e-invoice" section={'e-invoice' as never} />
+              <ProtectedRoute permission="invoices:view">
+                <SalesExtensionsPage key="e-invoice" section="e-invoice" />
               </ProtectedRoute>
             }
           />
           <Route
             path="sales/receipts-refunds"
             element={
-              <ProtectedRoute permission="payments:manage">
+              <ProtectedRoute permission="payment_receipts:view">
                 <CustomerPaymentsPage />
               </ProtectedRoute>
             }
@@ -383,7 +384,7 @@ export function AppRouter() {
           <Route
             path="payments"
             element={
-              <ProtectedRoute permission="payments:manage">
+              <ProtectedRoute permission={['payment_receipts:view', 'payments_made:view']}>
                 <PaymentsPage />
               </ProtectedRoute>
             }
@@ -391,7 +392,7 @@ export function AppRouter() {
           <Route
             path="finance/expenses"
             element={
-              <ProtectedRoute permission="expenses:manage">
+              <ProtectedRoute permission="expenses:view">
                 <ExpensesPage />
               </ProtectedRoute>
             }
@@ -407,7 +408,7 @@ export function AppRouter() {
           <Route
             path="approvals"
             element={
-              <ProtectedRoute permission="approvals:manage">
+              <ProtectedRoute permission="approvals:view">
                 <ApprovalsPage />
               </ProtectedRoute>
             }
@@ -425,7 +426,7 @@ export function AppRouter() {
           <Route
             path="purchases"
             element={
-              <ProtectedRoute permission="purchases:manage">
+              <ProtectedRoute permission="purchase_bills:view">
                 <PurchasesListPage />
               </ProtectedRoute>
             }
@@ -433,7 +434,7 @@ export function AppRouter() {
           <Route
             path="purchases/orders"
             element={
-              <ProtectedRoute permission="purchases:manage">
+              <ProtectedRoute permission="purchase_orders:view">
                 <PurchaseOrdersPage />
               </ProtectedRoute>
             }
@@ -441,7 +442,7 @@ export function AppRouter() {
           <Route
             path="purchases/receipts"
             element={
-              <ProtectedRoute permission="purchases:manage">
+              <ProtectedRoute permission="goods_receipts:view">
                 <GoodsReceiptsPage />
               </ProtectedRoute>
             }
@@ -449,7 +450,7 @@ export function AppRouter() {
           <Route
             path="purchases/returns"
             element={
-              <ProtectedRoute permission="purchase_returns:manage">
+              <ProtectedRoute permission="debit_notes:view">
                 <PurchaseReturnsPage />
               </ProtectedRoute>
             }
@@ -457,7 +458,7 @@ export function AppRouter() {
           <Route
             path="purchases/new"
             element={
-              <ProtectedRoute permission="purchases:manage">
+              <ProtectedRoute permission="purchase_bills:create">
                 <PurchaseEntryPage />
               </ProtectedRoute>
             }
@@ -465,23 +466,23 @@ export function AppRouter() {
           <Route
             path="purchases/payouts"
             element={
-              <ProtectedRoute permission="payments:manage">
-                <SupplierPayoutsPage key="sup-payouts" initialMode={'payouts' as never} />
+              <ProtectedRoute permission="payments_made:view">
+                <SupplierPayoutsPage key="sup-payouts" initialMode="payouts" />
               </ProtectedRoute>
             }
           />
           <Route
             path="purchases/refunds"
             element={
-              <ProtectedRoute permission="payments:manage">
-                <SupplierPayoutsPage key="sup-refunds" initialMode={'refunds' as never} />
+              <ProtectedRoute permission="payments_made:view">
+                <SupplierPayoutsPage key="sup-refunds" initialMode="refunds" />
               </ProtectedRoute>
             }
           />
           <Route
             path="purchases/:id"
             element={
-              <ProtectedRoute permission="purchases:manage">
+              <ProtectedRoute permission="purchase_bills:view">
                 <PurchaseDetailPage />
               </ProtectedRoute>
             }
@@ -515,7 +516,7 @@ export function AppRouter() {
           <Route
             path="inventory/warehouses"
             element={
-              <ProtectedRoute permission="inventory:view">
+              <ProtectedRoute permission="warehouses:view">
                 <WarehousesPage />
               </ProtectedRoute>
             }
@@ -523,7 +524,7 @@ export function AppRouter() {
           <Route
             path="inventory/transfers"
             element={
-              <ProtectedRoute permission="inventory:view">
+              <ProtectedRoute permission="warehouse_transfers:view">
                 <TransfersPage />
               </ProtectedRoute>
             }
@@ -531,7 +532,7 @@ export function AppRouter() {
           <Route
             path="inventory/batches"
             element={
-              <ProtectedRoute permission="inventory:view">
+              <ProtectedRoute permission="stock:view">
                 <BatchesPage />
               </ProtectedRoute>
             }
@@ -539,7 +540,7 @@ export function AppRouter() {
           <Route
             path="inventory/stock-counts"
             element={
-              <ProtectedRoute permission="inventory:view">
+              <ProtectedRoute permission="stock_adjustments:view">
                 <StockCountsPage />
               </ProtectedRoute>
             }
@@ -547,7 +548,7 @@ export function AppRouter() {
           <Route
             path="inventory/stock"
             element={
-              <ProtectedRoute permission="inventory:view">
+              <ProtectedRoute permission="stock:view">
                 <StockOverviewPage />
               </ProtectedRoute>
             }
@@ -555,7 +556,7 @@ export function AppRouter() {
           <Route
             path="inventory/history"
             element={
-              <ProtectedRoute permission="inventory:view">
+              <ProtectedRoute permission="stock:view">
                 <StockHistoryPage />
               </ProtectedRoute>
             }
@@ -565,7 +566,7 @@ export function AppRouter() {
           <Route
             path="contacts/customers"
             element={
-              <ProtectedRoute permission="customers:manage">
+              <ProtectedRoute permission="customers:view">
                 <CustomersPage />
               </ProtectedRoute>
             }
@@ -573,7 +574,7 @@ export function AppRouter() {
           <Route
             path="contacts/customers/:id"
             element={
-              <ProtectedRoute permission="customers:manage">
+              <ProtectedRoute permission="customers:view">
                 <CustomerDetailPage />
               </ProtectedRoute>
             }
@@ -581,7 +582,7 @@ export function AppRouter() {
           <Route
             path="contacts/suppliers"
             element={
-              <ProtectedRoute permission="suppliers:manage">
+              <ProtectedRoute permission="vendors:view">
                 <SuppliersPage />
               </ProtectedRoute>
             }
@@ -589,7 +590,7 @@ export function AppRouter() {
           <Route
             path="contacts/suppliers/:id"
             element={
-              <ProtectedRoute permission="suppliers:manage">
+              <ProtectedRoute permission="vendors:view">
                 <SupplierDetailPage />
               </ProtectedRoute>
             }
@@ -599,7 +600,7 @@ export function AppRouter() {
           <Route
             path="compliance/eway-dispatch"
             element={
-              <ProtectedRoute permission="sales:view">
+              <ProtectedRoute permission={['delivery_challans:view', 'invoices:view']}>
                 <EwayDispatchPage />
               </ProtectedRoute>
             }
@@ -607,7 +608,7 @@ export function AppRouter() {
           <Route
             path="compliance/gst"
             element={
-              <ProtectedRoute permission="reports:view">
+              <ProtectedRoute permission="gst_reports:view">
                 <GstCompliancePage />
               </ProtectedRoute>
             }
@@ -615,7 +616,7 @@ export function AppRouter() {
           <Route
             path="books/ledgers"
             element={
-              <ProtectedRoute permission="reports:view">
+              <ProtectedRoute permission="books:view">
                 <PartyLedgersPage />
               </ProtectedRoute>
             }
@@ -623,7 +624,7 @@ export function AppRouter() {
           <Route
             path="books/bank-accounts"
             element={
-              <ProtectedRoute permission="payments:manage">
+              <ProtectedRoute permission="bank_accounts:view">
                 <BankAccountsPage />
               </ProtectedRoute>
             }
@@ -631,7 +632,7 @@ export function AppRouter() {
           <Route
             path="books/accounts"
             element={
-              <ProtectedRoute permission="reports:view">
+              <ProtectedRoute permission="books:view">
                 <AccountDirectoryPage />
               </ProtectedRoute>
             }
@@ -639,7 +640,7 @@ export function AppRouter() {
           <Route
             path="books/journals"
             element={
-              <ProtectedRoute permission="expenses:manage">
+              <ProtectedRoute permission="books:view">
                 <JournalVouchersPage />
               </ProtectedRoute>
             }
@@ -647,7 +648,7 @@ export function AppRouter() {
           <Route
             path="books/period-lock"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <PeriodLockPage />
               </ProtectedRoute>
             }
@@ -658,7 +659,7 @@ export function AppRouter() {
             path="reports"
             element={
               <ProtectedRoute permission="reports:view">
-                <ReportsPage key="visual" initialTab={'visual' as never} />
+                <ReportsPage key="visual" initialTab="visual" />
               </ProtectedRoute>
             }
           />
@@ -674,15 +675,15 @@ export function AppRouter() {
             path="reports/sales"
             element={
               <ProtectedRoute permission="reports:view">
-                <ReportsPage key="sales" initialTab={'sales' as never} />
+                <ReportsPage key="sales" initialTab="sales" />
               </ProtectedRoute>
             }
           />
           <Route
             path="reports/tax"
             element={
-              <ProtectedRoute permission="reports:view">
-                <ReportsPage key="tax-summary" initialTab={'tax-summary' as never} />
+              <ProtectedRoute permission={['reports:view', 'gst_reports:view']}>
+                <ReportsPage key="tax-summary" initialTab="tax-summary" />
               </ProtectedRoute>
             }
           />
@@ -690,7 +691,7 @@ export function AppRouter() {
             path="reports/purchases"
             element={
               <ProtectedRoute permission="reports:view">
-                <ReportsPage key="purchases" initialTab={'purchases' as never} />
+                <ReportsPage key="purchases" initialTab="purchases" />
               </ProtectedRoute>
             }
           />
@@ -698,7 +699,7 @@ export function AppRouter() {
             path="reports/stock"
             element={
               <ProtectedRoute permission="reports:view">
-                <ReportsPage key="stock" initialTab={'stock' as never} />
+                <ReportsPage key="stock" initialTab="stock" />
               </ProtectedRoute>
             }
           />
@@ -706,7 +707,7 @@ export function AppRouter() {
             path="reports/payments"
             element={
               <ProtectedRoute permission="reports:view">
-                <ReportsPage key="payments" initialTab={'payments' as never} />
+                <ReportsPage key="payments" initialTab="payments" />
               </ProtectedRoute>
             }
           />
@@ -715,15 +716,31 @@ export function AppRouter() {
           <Route
             path="team/staff"
             element={
-              <ProtectedRoute permission="staff:manage">
+              <ProtectedRoute permission="staff:view">
                 <TeamStaffPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="team/staff/new"
+            element={
+              <ProtectedRoute permission="staff:create">
+                <StaffFormPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="team/staff/:membershipId/edit"
+            element={
+              <ProtectedRoute permission="staff:edit">
+                <StaffFormPage />
               </ProtectedRoute>
             }
           />
           <Route
             path="team/roles"
             element={
-              <ProtectedRoute permission="staff:manage">
+              <ProtectedRoute permission="staff:view">
                 <RolesPermissionsPage />
               </ProtectedRoute>
             }
@@ -733,31 +750,31 @@ export function AppRouter() {
           <Route
             path="settings/profile"
             element={
-              <ProtectedRoute permission="settings:manage">
-                <SettingsPage key="profile" activeTab={'profile' as never} />
+              <ProtectedRoute permission="settings:view">
+                <SettingsPage key="profile" activeTab="profile" />
               </ProtectedRoute>
             }
           />
           <Route
             path="settings/tax"
             element={
-              <ProtectedRoute permission="settings:manage">
-                <SettingsPage key="tax" activeTab={'tax' as never} />
+              <ProtectedRoute permission="settings:view">
+                <SettingsPage key="tax" activeTab="tax" />
               </ProtectedRoute>
             }
           />
           <Route
             path="settings/invoice"
             element={
-              <ProtectedRoute permission="settings:manage">
-                <SettingsPage key="invoice" activeTab={'invoice' as never} />
+              <ProtectedRoute permission="settings:view">
+                <SettingsPage key="invoice" activeTab="invoice" />
               </ProtectedRoute>
             }
           />
           <Route
             path="settings/import"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <ImportWizardPage />
               </ProtectedRoute>
             }
@@ -765,7 +782,7 @@ export function AppRouter() {
           <Route
             path="settings/document-designer"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <DocumentDesignerPage />
               </ProtectedRoute>
             }
@@ -773,7 +790,7 @@ export function AppRouter() {
           <Route
             path="settings/signatory"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <AuthorizedSignatoryPage />
               </ProtectedRoute>
             }
@@ -781,7 +798,7 @@ export function AppRouter() {
           <Route
             path="settings/numbering"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <NumberingSeriesPage />
               </ProtectedRoute>
             }
@@ -789,7 +806,7 @@ export function AppRouter() {
           <Route
             path="settings/modules"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <ModulePreferencesPage />
               </ProtectedRoute>
             }
@@ -797,7 +814,7 @@ export function AppRouter() {
           <Route
             path="settings/followups"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <PaymentFollowupsPage />
               </ProtectedRoute>
             }
@@ -805,7 +822,7 @@ export function AppRouter() {
           <Route
             path="settings/cleanup"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <DataCleanupPage />
               </ProtectedRoute>
             }
@@ -813,7 +830,7 @@ export function AppRouter() {
           <Route
             path="settings/trash"
             element={
-              <ProtectedRoute permission="settings:manage">
+              <ProtectedRoute permission="settings:edit">
                 <TrashRecoveryPage />
               </ProtectedRoute>
             }
@@ -821,8 +838,8 @@ export function AppRouter() {
           <Route
             path="settings/preferences"
             element={
-              <ProtectedRoute permission="settings:manage">
-                <SettingsPage key="preferences" activeTab={'preferences' as never} />
+              <ProtectedRoute permission="settings:view">
+                <SettingsPage key="preferences" activeTab="preferences" />
               </ProtectedRoute>
             }
           />

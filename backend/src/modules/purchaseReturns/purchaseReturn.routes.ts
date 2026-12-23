@@ -30,7 +30,7 @@ export function createPurchaseReturnRouter(dbProvider: DatabaseProvider): Router
   const router = Router();
   const service = new PurchaseReturnService(dbProvider);
 
-  router.get('/', requirePermission('purchases:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('debit_notes:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({ supplierId: z.string().uuid().optional() })
@@ -44,7 +44,7 @@ export function createPurchaseReturnRouter(dbProvider: DatabaseProvider): Router
 
   router.post(
     '/',
-    requirePermission('purchase_returns:manage'),
+    requirePermission('debit_notes:create'),
     validateBody(createReturnSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -62,7 +62,7 @@ export function createPurchaseReturnRouter(dbProvider: DatabaseProvider): Router
 
   router.get(
     '/:id',
-    requirePermission('purchases:manage'),
+    requirePermission('debit_notes:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.getPurchaseReturnById(
@@ -83,7 +83,7 @@ export function createDebitNoteRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new PurchaseReturnService(dbProvider);
 
-  router.get('/', requirePermission('purchases:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('debit_notes:view'), async (req: Request, res: Response, next) => {
     try {
       const q = paginationQuerySchema
         .extend({ status: z.string().optional(), supplierId: z.string().uuid().optional() })
@@ -97,7 +97,7 @@ export function createDebitNoteRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/:id/apply',
-    requirePermission('purchase_returns:manage'),
+    requirePermission('debit_notes:edit'),
     validateBody(applyDebitNoteSchema),
     async (req: Request, res: Response, next) => {
       try {

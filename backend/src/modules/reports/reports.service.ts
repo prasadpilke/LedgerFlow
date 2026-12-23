@@ -208,7 +208,7 @@ export class ReportsService {
           balanceDue: sql<string>`COALESCE(SUM(${salesInvoices.balanceDue}), 0)::numeric(14,2)`,
         })
         .from(salesInvoices)
-        .where(and(...conditions))
+        .where(and(eq(salesInvoices.organizationId, organizationId), ...conditions))
         .groupBy(sql`COALESCE(${salesInvoices.customerId}::text, 'walk_in')`)
         .orderBy(desc(sql`SUM(${salesInvoices.grandTotal})`));
 

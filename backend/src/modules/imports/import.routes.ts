@@ -19,7 +19,7 @@ export function createImportRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/preview',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(importPayloadSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -38,7 +38,7 @@ export function createImportRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/commit',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(importPayloadSchema),
     async (req: Request, res: Response, next) => {
       try {

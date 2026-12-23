@@ -2,7 +2,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseEnvConfig } from '../config/env.js';
 import { cleanDemoData, seedDemoData } from '../database/demoManager.js';
-import { createTestContext, type TestContext } from './testHelpers.js';
+import { createTestContext, loginWithOtp, type TestContext } from './testHelpers.js';
 
 describe('Removable Demo Data System & Public Inquiries Suite', () => {
   let ctx: TestContext;
@@ -28,11 +28,7 @@ describe('Removable Demo Data System & Public Inquiries Suite', () => {
   it('2. Seeds demo data idempotently and cleans ONLY demo records without touching real business data', async () => {
     // Create a real user & organization first
     const ownerAgent = request.agent(ctx.app);
-    await ownerAgent.post('/api/v1/auth/register').send({
-      email: 'realowner@hardware.in',
-      password: 'RealPassword!123',
-      fullName: 'Real Business Owner',
-    });
+    await loginWithOtp(ownerAgent, '9811110004');
     const ob = await ownerAgent.post('/api/v1/auth/onboarding/complete').send({
       ownerFullName: 'Real Business Owner',
       businessName: 'Real Hardware Co',
@@ -46,28 +42,19 @@ describe('Removable Demo Data System & Public Inquiries Suite', () => {
     const realOrgId = ob.body.data.organization.id;
 
     // Seed demo dataset cleanly
-    const seed1 = await seedDemoData(ctx.dbProvider, ctx.authProvider, {
-      allowInTest: true,
-      passwordOverride: 'TestDemo!Pass123',
-    });
+    const seed1 = await seedDemoData(ctx.dbProvider, { allowInTest: true });
     expect(seed1.alreadySeeded).toBe(false);
     expect(seed1.organizationName).toBe('Hardware Shop Demo');
     expect(seed1.counts.products).toBe(8);
 
     // Second seed run is idempotent -> zero duplicates
-    const seed2 = await seedDemoData(ctx.dbProvider, ctx.authProvider, {
-      allowInTest: true,
-      passwordOverride: 'TestDemo!Pass123',
-    });
+    const seed2 = await seedDemoData(ctx.dbProvider, { allowInTest: true });
     expect(seed2.alreadySeeded).toBe(true);
     expect(seed2.organizationId).toBe(seed1.organizationId);
 
     // Demo owner signs in and receives real dashboard metrics computed from seeded DB records
     const demoAgent = request.agent(ctx.app);
-    const demoLogin = await demoAgent.post('/api/v1/auth/login').send({
-      email: 'demo-owner@ledgerflow.local',
-      password: 'TestDemo!Pass123',
-    });
+    const demoLogin = await loginWithOtp(demoAgent, '9800001001');
     expect(demoLogin.status).toBe(200);
 
     const dash = await demoAgent.get('/api/v1/dashboard/summary');

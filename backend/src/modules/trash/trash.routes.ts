@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { ForbiddenError } from '../../utils/errors.js';
 import { TrashService, type SoftDeletableEntity } from './trash.service.js';
 
 const entityTypes = [
@@ -26,7 +27,7 @@ export function createTrashRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new TrashService(dbProvider);
 
-  router.get('/', requirePermission('settings:manage'), async (req: Request, res: Response, next) => {
+  router.get('/', requirePermission('settings:edit'), async (req: Request, res: Response, next) => {
     try {
       const entityType =
         typeof req.query.entityType === 'string' &&
@@ -42,10 +43,18 @@ export function createTrashRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/delete',
-    requirePermission('settings:manage'),
     validateBody(mutationSchema),
     async (req: Request, res: Response, next) => {
       try {
+        const { organizationId, isOwner, permissions } = req.tenant!;
+        const needed = await service.deletePermission(
+          organizationId,
+          req.body.entityType,
+          req.body.entityId,
+        );
+        if (!isOwner && !permissions.has(needed)) {
+          throw new ForbiddenError('Insufficient permissions to delete this record');
+        }
         const data = await service.softDelete(
           req.tenant!.organizationId,
           req.auth!.userId,
@@ -61,7 +70,7 @@ export function createTrashRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/restore',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(mutationSchema),
     async (req: Request, res: Response, next) => {
       try {

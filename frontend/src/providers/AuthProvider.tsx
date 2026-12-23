@@ -1,11 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { apiClient, ApiClientError, setApiOrganizationId } from '../services/apiClient';
 import type { AuthMeData, OrganizationMembershipSummary } from '../types/api';
-
-interface AuthConfigResponse {
-  emailVerificationRequired: boolean;
-  authProvider: string;
-}
 
 interface AuthContextValue {
   isLoading: boolean;
@@ -13,11 +9,12 @@ interface AuthContextValue {
   isSuperAdmin: boolean;
   sessionExpired: boolean;
   serviceUnavailable: boolean;
-  emailVerificationRequired: boolean;
   data: AuthMeData | null;
   activeOrg: OrganizationMembershipSummary | null;
-  hasPermission: (permission: string) => boolean;
-  refreshSession: () => Promise<void>;
+  /** True when the user holds at least one of the given codes (owners always do). */
+  hasPermission: (...anyOf: string[]) => boolean;
+  /** `silent` re-reads the user in place, without the full-page loading screen. */
+  refreshSession: (options?: { silent?: boolean }) => Promise<void>;
   switchOrganization: (organizationId: string) => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -29,18 +26,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<AuthMeData | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [serviceUnavailable, setServiceUnavailable] = useState(false);
-  const [emailVerificationRequired, setEmailVerificationRequired] = useState(
-    !import.meta.env.DEV,
-  );
+  const qc = useQueryClient();
   const inFlightRefresh = useRef<Promise<void> | null>(null);
 
-  const refreshSession = useCallback(async () => {
+  const refreshSession = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
     if (inFlightRefresh.current) {
       return inFlightRefresh.current;
     }
 
     const task = (async () => {
-      setIsLoading(true);
+      if (!silent) setIsLoading(true);
       setServiceUnavailable(false);
       try {
         const me = await apiClient.get<AuthMeData>('/auth/me');
@@ -48,6 +43,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setData(me);
         setSessionExpired(false);
       } catch (err) {
+        // A failed background refresh keeps the current session on screen
+        if (silent && !(err instanceof ApiClientError && err.status === 401)) return;
         if (err instanceof ApiClientError) {
           if (err.status === 401) {
             setData(null);
@@ -72,23 +69,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    apiClient
-      .get<AuthConfigResponse>('/auth/config')
-      .then((cfg) => {
-        setEmailVerificationRequired(Boolean(cfg.emailVerificationRequired));
-      })
-      .catch(() => undefined);
-
     void refreshSession();
   }, [refreshSession]);
 
   const switchOrganization = useCallback(
     async (organizationId: string) => {
       await apiClient.post('/auth/switch-organization', { organizationId });
+      // Tenant boundary: abort in-flight reads and drop every cached record of the previous
+      // business before anything is fetched for the new one.
+      await qc.cancelQueries();
       setApiOrganizationId(organizationId);
+      qc.clear();
       await refreshSession();
+      qc.clear();
     },
-    [refreshSession],
+    [refreshSession, qc],
   );
 
   const logout = useCallback(async () => {
@@ -98,15 +93,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setApiOrganizationId(null);
       setData(null);
       setSessionExpired(false);
+      qc.clear();
     }
-  }, []);
+  }, [qc]);
 
   const hasPermission = useCallback(
-    (permission: string): boolean => {
+    (...anyOf: string[]): boolean => {
       if (!data) return false;
       const membership = data.memberships.find((m) => m.organizationId === data.activeOrganizationId);
       if (membership?.isOwner) return true;
-      return data.permissions.includes(permission);
+      return anyOf.some((code) => data.permissions.includes(code));
     },
     [data],
   );
@@ -116,26 +112,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const isSuperAdmin =
     data?.role === 'SUPER_ADMIN' || data?.user?.role === 'SUPER_ADMIN';
 
-  return (
-    <AuthContext.Provider
-      value={{
-        isLoading,
-        isAuthenticated: Boolean(data?.user),
-        isSuperAdmin,
-        sessionExpired,
-        serviceUnavailable,
-        emailVerificationRequired,
-        data,
-        activeOrg,
-        hasPermission,
-        refreshSession,
-        switchOrganization,
-        logout,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      isLoading,
+      isAuthenticated: Boolean(data?.user),
+      isSuperAdmin,
+      sessionExpired,
+      serviceUnavailable,
+      data,
+      activeOrg,
+      hasPermission,
+      refreshSession,
+      switchOrganization,
+      logout,
+    }),
+    [
+      isLoading,
+      isSuperAdmin,
+      sessionExpired,
+      serviceUnavailable,
+      data,
+      activeOrg,
+      hasPermission,
+      refreshSession,
+      switchOrganization,
+      logout,
+    ],
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth(): AuthContextValue {

@@ -389,7 +389,7 @@ export class BooksService {
             })
             .from(journalVoucherLines)
             .innerJoin(accounts, eq(accounts.id, journalVoucherLines.accountId))
-            .where(eq(journalVoucherLines.voucherId, v.id));
+            .where(and(eq(journalVoucherLines.organizationId, organizationId), eq(journalVoucherLines.voucherId, v.id)));
           return { ...v, lines };
         }),
       );

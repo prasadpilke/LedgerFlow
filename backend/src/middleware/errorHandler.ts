@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { ZodError } from 'zod';
 import { logger } from '../config/logger.js';
 import { AppError } from '../utils/errors.js';
+import { toFieldErrors } from './validate.js';
 
 const PG_CONNECTION_ERROR_CODES = new Set([
   '28P01', // invalid_password
@@ -38,19 +39,13 @@ export function errorHandler(
   }
 
   if (err instanceof ZodError) {
-    const fieldErrors: Record<string, string[]> = {};
-    for (const issue of err.issues) {
-      const key = issue.path.join('.') || '_root';
-      fieldErrors[key] = fieldErrors[key] ?? [];
-      fieldErrors[key].push(issue.message);
-    }
     res.status(422).json({
       success: false,
       error: {
         code: 'VALIDATION_ERROR',
         message: 'Validation failed',
         ...(requestId ? { requestId } : {}),
-        details: fieldErrors,
+        details: toFieldErrors(err),
       },
     });
     return;

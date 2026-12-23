@@ -16,6 +16,7 @@ import { BadRequestError, ConflictError, NotFoundError } from '../../utils/error
 import { dec, round4 } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { accessibleProductFilter } from './productAccess.js';
 
 export interface ProductInput {
   name: string;
@@ -57,17 +58,6 @@ function generateAutoBarcode(): string {
   }
   const check = (10 - (sum % 10)) % 10;
   return `${digits}${check}`;
-}
-
-function accessibleProductFilter(organizationId: string) {
-  return or(
-    eq(products.organizationId, organizationId),
-    sql`EXISTS (
-      SELECT 1 FROM stock_balances sb
-      INNER JOIN business_inventories bi ON bi.inventory_id = sb.warehouse_id
-      WHERE sb.product_id = ${products.id} AND bi.business_id = ${organizationId}
-    )`,
-  )!;
 }
 
 export class ProductService {
@@ -906,7 +896,7 @@ export class ProductService {
       return tx
         .select()
         .from(productCategories)
-        .where(and(...conditions))
+        .where(and(eq(productCategories.organizationId, organizationId), ...conditions))
         .orderBy(asc(productCategories.name));
     });
   }

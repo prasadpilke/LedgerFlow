@@ -124,6 +124,9 @@ export const queryKeys = {
     list: (businessId?: string | null, filters?: unknown) =>
       ['payments', businessId ?? null, filters ?? {}] as const,
   },
+  profile: {
+    current: (businessId?: string | null) => ['profile', businessId ?? null] as const,
+  },
   dashboard: {
     all: ['dashboard'] as const,
   },

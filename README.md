@@ -125,7 +125,8 @@ Create a `backend/.env` file:
 ```env
 PORT=5000
 DATABASE_URL=postgresql://user:password@host:5432/postgres
-JWT_SECRET=your_strong_jwt_secret
+JWT_SECRET=your_strong_jwt_secret_of_32_or_more_characters
+OTP_PROVIDER=mock_onscreen
 FRONTEND_URL=http://localhost:5173
 NODE_ENV=development
 ```
@@ -177,7 +178,7 @@ cd ../frontend && npm run build
 | Service | Recommended Platform | Key Configuration |
 | :--- | :--- | :--- |
 | **Frontend** | Cloudflare Pages *(or Netlify)* | Root: `frontend` · Build: `npm run build` · Output: `dist` |
-| **Backend** | Render | Root: `backend` · Set `FRONTEND_URL`, `DATABASE_URL`, `JWT_SECRET`, and CORS origins |
+| **Backend** | Render | Root: `backend` · Set `FRONTEND_URL`, `DATABASE_URL`, `JWT_SECRET` (32+ random characters), `SUPER_ADMIN_PASSWORD`, `OTP_PROVIDER`, and CORS origins |
 | **Database** | Supabase (Mumbai / Singapore) | PostgreSQL with RLS enabled on all `public` tables |
 
 ---

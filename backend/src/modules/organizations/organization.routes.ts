@@ -4,11 +4,17 @@ import { z } from 'zod';
 import { ORG_ID_COOKIE } from '../../middleware/authenticate.js';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
-import type { AuthProvider, DatabaseProvider, FileStorageProvider } from '../../providers/interfaces.js';
+import type { DatabaseProvider, FileStorageProvider } from '../../providers/interfaces.js';
 import { getCookieBaseOptions } from '../../utils/cookies.js';
 import { validateAndSanitizeImage } from '../../utils/imageValidation.js';
+import { mobileNumberSchema } from '../../utils/mobile.js';
 import { ALL_PERMISSIONS, type PermissionCode } from './constants.js';
-import { GSTIN_REGEX, onboardingSchema, OrganizationService } from './organization.service.js';
+import {
+  GSTIN_REGEX,
+  onboardingSchema,
+  OrganizationService,
+  type StaffActor,
+} from './organization.service.js';
 
 const updateOrgSchema = z
   .object({
@@ -86,32 +92,17 @@ const updatePreferencesSchema = z.object({
   theme: z.enum(['light', 'dark']).optional(),
 });
 
-const inviteStaffSchema = z.object({
-  email: z.string().trim().email(),
-  fullName: z.string().trim().min(2).max(200),
-  phone: z.string().trim().max(30).optional().or(z.literal('')),
-  roleId: z.string().uuid(),
-  department: z.string().trim().max(120).optional().or(z.literal('')),
-  designation: z.string().trim().max(120).optional().or(z.literal('')),
-  assignedWarehouseId: z.string().uuid().nullable().optional(),
-  passwordMode: z.enum(['auto', 'manual', 'invite']).optional(),
-  initialPassword: z.string().min(8).max(128).optional().or(z.literal('')),
-});
-
-const updateStaffSchema = z.object({
-  isActive: z.boolean().optional(),
-  roleId: z.string().uuid().optional(),
-  fullName: z.string().trim().min(2).max(200).optional(),
-  phone: z.string().trim().max(30).nullable().optional(),
+const addStaffSchema = z.object({
+  fullName: z.string().trim().min(2, 'Enter the staff name').max(200),
+  mobileNumber: mobileNumberSchema,
+  roleId: z.string().uuid('Select a role'),
+  permissions: z.array(z.enum(ALL_PERMISSIONS)).optional(),
   department: z.string().trim().max(120).nullable().optional(),
   designation: z.string().trim().max(120).nullable().optional(),
   assignedWarehouseId: z.string().uuid().nullable().optional(),
 });
 
-const resetPasswordSchema = z.object({
-  mode: z.enum(['auto', 'manual']).default('auto'),
-  newPassword: z.string().min(8).max(128).optional().or(z.literal('')),
-});
+const updateStaffSchema = addStaffSchema.partial().extend({ isActive: z.boolean().optional() });
 
 const updateRolePermsSchema = z.object({
   permissions: z.array(z.enum(ALL_PERMISSIONS)),
@@ -122,13 +113,20 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
+function staffActor(req: Request): StaffActor {
+  return {
+    userId: req.auth!.userId,
+    isOwner: req.tenant!.isOwner,
+    permissions: req.tenant!.permissions,
+  };
+}
+
 export function createOrganizationRouter(
   dbProvider: DatabaseProvider,
-  authProvider: AuthProvider,
   storageProvider: FileStorageProvider,
 ): Router {
   const router = Router();
-  const service = new OrganizationService(dbProvider, authProvider);
+  const service = new OrganizationService(dbProvider);
 
   router.get('/businesses', async (req: Request, res: Response, next) => {
     try {
@@ -167,7 +165,7 @@ export function createOrganizationRouter(
 
   router.put(
     '/current',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(updateOrgSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -190,7 +188,7 @@ export function createOrganizationRouter(
 
   router.post(
     '/current/logo',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     upload.single('logo'),
     async (req: Request, res: Response, next) => {
       try {
@@ -222,7 +220,7 @@ export function createOrganizationRouter(
 
   router.put(
     '/settings',
-    requirePermission('settings:manage'),
+    requirePermission('settings:edit'),
     validateBody(updateSettingsSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -240,7 +238,7 @@ export function createOrganizationRouter(
 
   router.get(
     '/staff',
-    requirePermission('staff:manage'),
+    requirePermission('staff:view'),
     async (req: Request, res: Response, next) => {
       try {
         const staff = await service.listStaff(req.tenant!.organizationId);
@@ -253,16 +251,12 @@ export function createOrganizationRouter(
 
   router.post(
     '/staff',
-    requirePermission('staff:manage'),
-    validateBody(inviteStaffSchema),
+    requirePermission('staff:create'),
+    validateBody(addStaffSchema),
     async (req: Request, res: Response, next) => {
       try {
-        const membership = await service.inviteOrAddStaff(
-          req.tenant!.organizationId,
-          req.auth!.userId,
-          req.body,
-        );
-        res.status(201).json({ success: true, data: membership });
+        const data = await service.addStaff(req.tenant!.organizationId, staffActor(req), req.body);
+        res.status(201).json({ success: true, data });
       } catch (err) {
         next(err);
       }
@@ -271,40 +265,34 @@ export function createOrganizationRouter(
 
   router.put(
     '/staff/:membershipId',
-    requirePermission('staff:manage'),
+    requirePermission('staff:edit'),
     validateBody(updateStaffSchema),
     async (req: Request, res: Response, next) => {
       try {
-        const result = await service.updateStaffMembership(
+        const data = await service.updateStaff(
           req.tenant!.organizationId,
-          req.auth!.userId,
+          staffActor(req),
           String(req.params.membershipId),
           req.body,
         );
-        res.json({ success: true, data: result });
+        res.json({ success: true, data });
       } catch (err) {
         next(err);
       }
     },
   );
 
-  router.post(
-    '/staff/:membershipId/reset-password',
-    requirePermission('staff:manage'),
-    validateBody(resetPasswordSchema),
+  router.delete(
+    '/staff/:membershipId',
+    requirePermission('staff:delete'),
     async (req: Request, res: Response, next) => {
       try {
-        const result = await service.resetStaffPassword(
+        const data = await service.removeStaff(
           req.tenant!.organizationId,
-          req.auth!.userId,
-          req.tenant!.isOwner,
+          staffActor(req),
           String(req.params.membershipId),
-          {
-            mode: req.body.mode,
-            newPassword: req.body.newPassword || undefined,
-          },
         );
-        res.json({ success: true, data: result });
+        res.json({ success: true, data });
       } catch (err) {
         next(err);
       }
@@ -313,7 +301,7 @@ export function createOrganizationRouter(
 
   router.get(
     '/roles',
-    requirePermission('staff:manage'),
+    requirePermission('staff:view'),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.listRolesAndPermissions(req.tenant!.organizationId);
@@ -326,13 +314,13 @@ export function createOrganizationRouter(
 
   router.put(
     '/roles/:roleId/permissions',
-    requirePermission('staff:manage'),
+    requirePermission('staff:edit'),
     validateBody(updateRolePermsSchema),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.updateRolePermissions(
           req.tenant!.organizationId,
-          req.auth!.userId,
+          staffActor(req),
           String(req.params.roleId),
           req.body.permissions as PermissionCode[],
         );

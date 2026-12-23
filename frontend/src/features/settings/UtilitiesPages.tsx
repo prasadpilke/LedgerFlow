@@ -9,7 +9,7 @@ import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import { formatCurrency, formatDate } from '../../utils/format';
 
 // ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ export function DocumentDesignerPage() {
       qc.invalidateQueries({ queryKey: ['org-current'] });
       showToast('success', 'Document Designer layout saved');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (
@@ -237,7 +237,7 @@ export function AuthorizedSignatoryPage() {
       qc.invalidateQueries({ queryKey: ['org-signatory'] });
       showToast('success', 'Authorized signatory saved');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (
@@ -373,7 +373,7 @@ export function NumberingSeriesPage() {
       qc.invalidateQueries({ queryKey: ['org-series'] });
       showToast('success', 'Document numbering series updated');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (
@@ -482,7 +482,7 @@ export function ModulePreferencesPage() {
       qc.invalidateQueries({ queryKey: ['org-mod-prefs'] });
       showToast('success', 'Module preferences updated');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   return (
@@ -596,7 +596,7 @@ export function PaymentFollowupsPage() {
       qc.invalidateQueries({ queryKey: ['payment-followups'] });
       showToast('success', 'Follow-up template saved');
     },
-    onError: (e) => showToast('error', 'Failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
   });
 
   const buildMsg = (inv: { invoice_number: string; customer_name: string; balance_due: string; due_date: string | null }) =>
@@ -721,7 +721,7 @@ export function DataCleanupPage() {
       setSourceId('');
       setTargetId('');
     },
-    onError: (e) => showToast('error', 'Merge failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Merge failed', apiErrorMessage(e)),
   });
 
   return (
@@ -840,7 +840,7 @@ export function TrashRecoveryPage() {
       qc.invalidateQueries({ queryKey: ['trash-items'] });
       showToast('success', 'Document restored in 1 click');
     },
-    onError: (e) => showToast('error', 'Restore failed', e instanceof ApiClientError ? e.message : undefined),
+    onError: (e) => showToast('error', 'Restore failed', apiErrorMessage(e)),
   });
 
   return (

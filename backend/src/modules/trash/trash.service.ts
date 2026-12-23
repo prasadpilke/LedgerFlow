@@ -2,6 +2,8 @@ import { sql } from 'drizzle-orm';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, NotFoundError } from '../../utils/errors.js';
+import type { PermissionCode } from '../organizations/constants.js';
+import { salesDocPermission } from '../sales/docTypeAccess.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 
 export type SoftDeletableEntity =
@@ -156,6 +158,45 @@ export class TrashService {
       items.sort((a, b) => (a.deletedAt < b.deletedAt ? 1 : -1));
       return { items };
     });
+  }
+
+  /** Permission a staff member needs to move this record to Trash. */
+  async deletePermission(
+    organizationId: string,
+    entityType: SoftDeletableEntity,
+    entityId: string,
+  ): Promise<PermissionCode> {
+    const kind = await this.dbProvider.withTenant(organizationId, async (tx) => {
+      if (entityType !== 'sales_invoice' && entityType !== 'payment') return '';
+      const res = await tx.execute(sql`
+        SELECT ${sql.raw(entityType === 'payment' ? 'party_type' : 'doc_type')} AS kind
+        FROM ${sql.raw(ENTITY_MAP[entityType].table)}
+        WHERE id = ${entityId} AND organization_id = ${organizationId}
+      `);
+      if (!res.rows[0]) throw new NotFoundError(`${ENTITY_MAP[entityType].label} not found`);
+      return String(res.rows[0].kind);
+    });
+
+    switch (entityType) {
+      case 'sales_invoice':
+        return salesDocPermission(kind, 'delete');
+      case 'payment':
+        return kind === 'customer' ? 'payment_receipts:delete' : 'payments_made:delete';
+      case 'purchase':
+        return 'purchase_bills:delete';
+      case 'expense':
+        return 'expenses:delete';
+      case 'quotation':
+        return 'quotations:delete';
+      case 'sales_order':
+        return 'sales_orders:delete';
+      case 'purchase_order':
+        return 'purchase_orders:delete';
+      case 'job_work_order':
+        return 'recurring_job_work:edit';
+      case 'journal_voucher':
+        return 'settings:edit';
+    }
   }
 
   async softDelete(

@@ -8,6 +8,7 @@ import { PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
@@ -16,7 +17,7 @@ import type { PaginatedData, Supplier } from '../../types/api';
 import { formatCurrency } from '../../utils/format';
 
 export function SuppliersPage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -41,6 +42,8 @@ export function SuppliersPage() {
     setEditing(null);
     setModalOpen(true);
   };
+
+  useCreateParam(openCreate);
 
   const openEdit = (s: Supplier) => {
     setEditing(s);
@@ -101,10 +104,12 @@ export function SuppliersPage() {
           <Link to={`/contacts/suppliers/${s.id}`} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
             <Eye className="h-4 w-4" />
           </Link>
-          <button type="button" onClick={() => openEdit(s)} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
-            <Edit2 className="h-4 w-4" />
-          </button>
-          {s.status === 'active' && (
+          {hasPermission('vendors:edit') && (
+            <button type="button" onClick={() => openEdit(s)} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
+              <Edit2 className="h-4 w-4" />
+            </button>
+          )}
+          {s.status === 'active' && hasPermission('vendors:delete') && (
             <button
               type="button"
               onClick={() => setArchiving(s)}
@@ -124,10 +129,12 @@ export function SuppliersPage() {
         title="Suppliers"
         subtitle="Manage vendors, purchase bills, and payables"
         actions={
-          <Button onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            Add Supplier
-          </Button>
+          hasPermission('vendors:create') && (
+            <Button onClick={openCreate}>
+              <Plus className="h-4 w-4" />
+              Add Supplier
+            </Button>
+          )
         }
       />
 

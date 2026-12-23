@@ -16,6 +16,8 @@ import { getFinancialYear, todayIsoDate } from '../../utils/money.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { SalesService } from '../sales/sales.service.js';
+import { InventoryService } from '../inventory/inventory.service.js';
+import { assertProductsAccessible } from '../products/productAccess.js';
 
 function addFrequencyInterval(isoDate: string, frequency: string): string {
   const d = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`);
@@ -28,9 +30,11 @@ function addFrequencyInterval(isoDate: string, frequency: string): string {
 
 export class SalesExtensionsService {
   private readonly salesService: SalesService;
+  private readonly inventoryService: InventoryService;
 
   constructor(private readonly dbProvider: DatabaseProvider) {
     this.salesService = new SalesService(dbProvider);
+    this.inventoryService = new InventoryService(dbProvider);
   }
 
   // ---------- AUTO-BILLING (RECURRING SCHEDULES) ----------
@@ -174,7 +178,7 @@ export class SalesExtensionsService {
           status: nextStatus,
           updatedAt: new Date(),
         })
-        .where(eq(recurringSchedules.id, sched.id))
+        .where(and(eq(recurringSchedules.organizationId, organizationId), eq(recurringSchedules.id, sched.id)))
         .returning();
 
       return { schedule: updatedSched, invoice: invoiceRes.invoice };
@@ -243,6 +247,14 @@ export class SalesExtensionsService {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const issueDate = input.issueDate || todayIsoDate();
       await assertNotPeriodLocked(tx, organizationId, issueDate);
+      if (input.warehouseId) {
+        await this.inventoryService.assertWarehouseAccess(tx, organizationId, input.warehouseId);
+      }
+      await assertProductsAccessible(
+        tx,
+        organizationId,
+        input.items.flatMap((i) => (i.productId ? [{ productId: i.productId }] : [])),
+      );
 
       let partyName = 'External Job Worker';
       if (input.partyType === 'customer' && input.customerId) {
@@ -367,7 +379,7 @@ export class SalesExtensionsService {
           const items = await tx
             .select()
             .from(salesInvoiceItems)
-            .where(eq(salesInvoiceItems.invoiceId, inv.id));
+            .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, inv.id)));
           const errors: string[] = [];
           if (!org?.gstin) errors.push('Business GSTIN missing in Settings');
           if (!org?.state) errors.push('Supplier State missing in Business Profile');
@@ -414,7 +426,7 @@ export class SalesExtensionsService {
       const items = await tx
         .select()
         .from(salesInvoiceItems)
-        .where(eq(salesInvoiceItems.invoiceId, inv.id));
+        .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, inv.id)));
 
       return {
         Version: '1.1',
@@ -515,7 +527,7 @@ export class SalesExtensionsService {
           eInvoiceStatus: 'generated',
           updatedAt: new Date(),
         })
-        .where(eq(salesInvoices.id, inv.id))
+        .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)))
         .returning();
 
       await writeAuditLog(tx, {

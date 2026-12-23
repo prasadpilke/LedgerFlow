@@ -8,11 +8,12 @@ import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Product, ProductBatch, ProductVariant, Warehouse } from '../../types/api';
 import { formatCurrency, formatDate, formatNumber, formatSellingPrice } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -132,7 +133,7 @@ export function ProductDetailPage() {
       setAdjRemarks('');
     },
     onError: (err) => {
-      showToast('error', 'Adjustment failed', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Adjustment failed', apiErrorMessage(err));
     },
   });
 
@@ -144,7 +145,7 @@ export function ProductDetailPage() {
       showToast('success', 'EAN-13 barcode generated');
     },
     onError: (err) => {
-      showToast('error', 'Failed to generate barcode', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to generate barcode', apiErrorMessage(err));
     },
   });
 
@@ -170,7 +171,7 @@ export function ProductDetailPage() {
       setVarStock('0');
     },
     onError: (err) => {
-      showToast('error', 'Failed to add variant', err instanceof ApiClientError ? err.message : undefined);
+      showToast('error', 'Failed to add variant', apiErrorMessage(err));
     },
   });
 
@@ -221,7 +222,7 @@ export function ProductDetailPage() {
         }
         actions={
           <div className="flex items-center gap-2 flex-wrap">
-            {hasPermission('products:update') && (
+            {hasPermission('products:edit') && (
               <Button
                 variant="secondary"
                 onClick={() => generateBarcodeMutation.mutate()}
@@ -231,13 +232,13 @@ export function ProductDetailPage() {
                 {p?.barcode ? 'Regenerate Barcode' : 'Generate Barcode'}
               </Button>
             )}
-            {hasPermission('products:update') && (
+            {hasPermission('products:edit') && (
               <Button variant="secondary" onClick={() => setVarOpen(true)}>
                 <Plus className="h-4 w-4" />
                 Add Variant
               </Button>
             )}
-            {hasPermission('inventory:adjust') && (
+            {hasPermission('stock_adjustments:create') && (
               <Button onClick={() => setAdjOpen(true)}>
                 <SlidersHorizontal className="h-4 w-4" />
                 Adjust Stock
@@ -314,7 +315,7 @@ export function ProductDetailPage() {
                       <th className="py-2 px-3">Variant</th>
                       <th className="py-2 px-3 text-right">On Hand</th>
                       <th className="py-2 px-3 text-right">In Transit</th>
-                      {(hasPermission('purchases:manage') || hasPermission('reports:view')) && (
+                      {(hasPermission('purchase_bills:view', 'purchase_orders:view', 'reports:view')) && (
                         <th className="py-2 pl-3 text-right">Weighted Avg Cost</th>
                       )}
                     </tr>
@@ -332,7 +333,7 @@ export function ProductDetailPage() {
                         <td className="py-2 px-3 text-right text-ink-secondary">
                           {formatNumber(ws.inTransitQuantity)}
                         </td>
-                        {(hasPermission('purchases:manage') || hasPermission('reports:view')) && (
+                        {(hasPermission('purchase_bills:view', 'purchase_orders:view', 'reports:view')) && (
                           <td className="py-2 pl-3 text-right text-ink">
                             {ws.avgCost !== null ? formatCurrency(ws.avgCost, currency) : '-'}
                           </td>
@@ -362,7 +363,7 @@ export function ProductDetailPage() {
         <Card className="p-4">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-semibold text-ink">Product Variants</h2>
-            {hasPermission('products:update') && (
+            {hasPermission('products:edit') && (
               <Button size="sm" onClick={() => setVarOpen(true)}>
                 <Plus className="h-3.5 w-3.5" />
                 Add Variant
@@ -456,7 +457,7 @@ export function ProductDetailPage() {
         </Card>
       )}
 
-      <Modal open={adjOpen} onClose={() => setAdjOpen(false)} title="Adjust Stock">
+      <SlideOverDrawer open={adjOpen} onClose={() => setAdjOpen(false)} title="Adjust Stock">
         <div className="space-y-4">
           <Select
             label="Warehouse"
@@ -464,7 +465,7 @@ export function ProductDetailPage() {
             onChange={(e) => setAdjWhId(e.target.value)}
             addNewLabel="Add New Warehouse"
             onAddNew={
-              hasPermission('warehouses:manage')
+              hasPermission('warehouses:create')
                 ? (q) => {
                     setWhInitialName(q);
                     setWhQuickOpen(true);
@@ -502,16 +503,16 @@ export function ProductDetailPage() {
             onChange={(e) => setAdjRemarks(e.target.value)}
             placeholder="Physical stock verification"
           />
-          <div className="flex justify-end gap-2 pt-2">
+          <DrawerFooter>
             <Button variant="secondary" onClick={() => setAdjOpen(false)}>
               Cancel
             </Button>
             <Button onClick={() => adjustMutation.mutate()} isLoading={adjustMutation.isPending}>
               Save Adjustment
             </Button>
-          </div>
+          </DrawerFooter>
         </div>
-      </Modal>
+      </SlideOverDrawer>
 
       <Modal open={varOpen} onClose={() => setVarOpen(false)} title="Add Product Variant">
         <div className="space-y-4">

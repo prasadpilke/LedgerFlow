@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
+import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { toCsv } from '../reports/reports.service.js';
@@ -58,7 +59,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
   const service = new BooksService(dbProvider);
 
   // Account Directory
-  router.get('/accounts', requirePermission('reports:view'), async (req: Request, res: Response, next) => {
+  router.get('/accounts', requirePermission('books:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listAccounts(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -69,7 +70,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/accounts',
-    requirePermission('settings:manage'),
+    requirePermission('books:create'),
     validateBody(createAccountSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -86,7 +87,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
   );
 
   // Bank Accounts & Reconciliations
-  router.get('/bank-accounts', requirePermission('payments:manage'), async (req: Request, res: Response, next) => {
+  router.get('/bank-accounts', requirePermission(...PICKER_PERMISSIONS.bankAccounts), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listBankAccounts(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -97,7 +98,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/bank-accounts',
-    requirePermission('settings:manage'),
+    requirePermission('bank_accounts:create'),
     validateBody(createBankSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -109,7 +110,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
     },
   );
 
-  router.get('/bank-accounts/:id/transactions', requirePermission('payments:manage'), async (req: Request, res: Response, next) => {
+  router.get('/bank-accounts/:id/transactions', requirePermission('bank_accounts:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.getBankTransactions(req.tenant!.organizationId, String(req.params.id));
       res.json({ success: true, data });
@@ -120,7 +121,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/bank-reconciliations',
-    requirePermission('payments:manage'),
+    requirePermission('bank_accounts:edit'),
     validateBody(reconcileSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -137,7 +138,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
   );
 
   // Journal Vouchers
-  router.get('/journals', requirePermission('reports:view'), async (req: Request, res: Response, next) => {
+  router.get('/journals', requirePermission('books:view'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.listJournals(req.tenant!.organizationId);
       res.json({ success: true, data });
@@ -148,7 +149,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
 
   router.post(
     '/journals',
-    requirePermission('expenses:manage'),
+    requirePermission('books:create'),
     validateBody(createJournalSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -165,7 +166,7 @@ export function createBooksRouter(dbProvider: DatabaseProvider): Router {
   );
 
   // Party & Cash Ledgers
-  router.get('/ledger', requirePermission('reports:view'), async (req: Request, res: Response, next) => {
+  router.get('/ledger', requirePermission('books:view'), async (req: Request, res: Response, next) => {
     try {
       const q = z
         .object({

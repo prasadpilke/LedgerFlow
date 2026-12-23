@@ -16,7 +16,7 @@ import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, ApiClientError } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Product, Supplier, Warehouse } from '../../types/api';
 import { formatCurrency, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
@@ -169,7 +169,7 @@ export function PurchaseEntryPage() {
       navigate(`/purchases/${res.purchase.id}`);
     },
     onError: (err) => {
-      const msg = err instanceof ApiClientError ? err.message : (err as Error).message;
+      const msg = apiErrorMessage(err) ?? (err as Error).message;
       showToast('error', 'Could not save purchase', msg);
     },
   });
@@ -190,7 +190,7 @@ export function PurchaseEntryPage() {
             onChange={(e) => setSupplierId(e.target.value)}
             addNewLabel="Add New Supplier"
             onAddNew={
-              hasPermission('suppliers:manage')
+              hasPermission('vendors:create')
                 ? (q) => {
                     setSupInitialName(q);
                     setSupQuickOpen(true);
@@ -211,7 +211,7 @@ export function PurchaseEntryPage() {
             onChange={(e) => setWarehouseId(e.target.value)}
             addNewLabel="Add New Warehouse"
             onAddNew={
-              hasPermission('warehouses:manage')
+              hasPermission('warehouses:create')
                 ? (q) => {
                     setWhInitialName(q);
                     setWhQuickOpen(true);

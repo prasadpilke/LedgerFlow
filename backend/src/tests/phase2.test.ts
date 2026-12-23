@@ -3,7 +3,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as schema from '../database/schema.js';
 import { realtimeBus, type RealtimeEventPayload } from '../lib/realtimeBus.js';
-import { createTestContext } from './testHelpers.js';
+import { createTestContext, loginWithOtp } from './testHelpers.js';
 
 describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
   let ctx: Awaited<ReturnType<typeof createTestContext>>;
@@ -20,12 +20,8 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
     ctx = await createTestContext();
     agent = request.agent(ctx.app);
 
-    const reg = await agent.post('/api/v1/auth/register').send({
-      email: 'phase2owner@ledgerflow.test',
-      password: 'Password123!',
-      fullName: 'Phase Two Owner',
-    });
-    expect(reg.status).toBe(201);
+    const reg = await loginWithOtp(agent, '9811110001');
+    expect(reg.status).toBe(200);
 
     const onboard = await agent.post('/api/v1/auth/onboarding/complete').send({
       ownerFullName: 'Phase Two Owner',
@@ -559,11 +555,7 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
 
     // Another independent owner must be forbidden (403) from linking Owner 1's warehouse
     const otherAgent = request.agent(ctx.app);
-    await otherAgent.post('/api/v1/auth/register').send({
-      email: 'otherowner@ledgerflow.test',
-      password: 'Password123!',
-      fullName: 'Other Owner',
-    });
+    await loginWithOtp(otherAgent, '9811110002');
     const otherOnboard = await otherAgent.post('/api/v1/auth/onboarding/complete').send({
       ownerFullName: 'Other Owner',
       businessName: 'Independent Shop',
