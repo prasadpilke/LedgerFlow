@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { FilePlus2 } from 'lucide-react';
+import { Edit2, FilePlus2 } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '../../components/ui/Button';
@@ -7,6 +7,7 @@ import { PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { salesDocPermission } from '../../lib/salesDocAccess';
 import { useAuth } from '../../providers/AuthProvider';
 import { apiClient } from '../../services/apiClient';
 import type { PaginatedData, SalesInvoice } from '../../types/api';
@@ -77,10 +78,20 @@ export function InvoicesListPage() {
     { key: 'status', header: 'Status', render: (inv) => <StatusBadge status={inv.status} /> },
     {
       key: 'actions',
-      header: 'Share',
+      header: 'Actions',
       align: 'right',
       render: (inv) => (
-        <div className="flex justify-end" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
+          {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'edit')) && (
+            <Link
+              to={`/sales/invoices/${inv.id}/edit`}
+              aria-label={`Edit ${inv.invoiceNumber}`}
+              className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-md border border-line-strong bg-surface text-ink hover:bg-surface-subtle"
+            >
+              <Edit2 className="h-3.5 w-3.5" />
+              Edit
+            </Link>
+          )}
           <WhatsAppShareButton
             compact
             variant="ghost"

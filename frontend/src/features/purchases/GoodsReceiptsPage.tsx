@@ -14,13 +14,15 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { PaginatedData, Product, Supplier, Warehouse } from '../../types/api';
+import type { PaginatedData, Product, Supplier } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { quantityInputProps } from '../../utils/unitPrecision';
 
 interface GrnRow {
   id: string;
@@ -77,7 +79,6 @@ export function GoodsReceiptsPage() {
 
   const [purchaseOrderId, setPurchaseOrderId] = useState(searchParams.get('poId') || '');
   const [supplierId, setSupplierId] = useState('');
-  const [warehouseId, setWarehouseId] = useState('');
   const [notes, setNotes] = useState('');
   const [createPurchaseBill, setCreatePurchaseBill] = useState(true);
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState('');
@@ -92,7 +93,7 @@ export function GoodsReceiptsPage() {
   const [prodInitialName, setProdInitialName] = useState('');
   const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraSuppliers, setExtraSuppliers] = useState<Supplier[]>([]);
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
+  const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice('stock');
   const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   useEffect(() => {
@@ -155,19 +156,13 @@ export function GoodsReceiptsPage() {
   const suppliersQ = useQuery({
     queryKey: ['suppliers-lookup-grn'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Supplier>>('/suppliers?limit=200'),
-  });
-
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-active'],
-    enabled: createOpen,
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
+    queryFn: () => apiClient.get<PaginatedData<Supplier>>('/suppliers?limit=100'),
   });
 
   const productsQ = useQuery({
     queryKey: ['products-lookup-grn'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=200&status=active'),
+    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
   const createMutation = useMutation({
@@ -218,7 +213,8 @@ export function GoodsReceiptsPage() {
     },
   });
 
-  const products = productsQ.data?.items ?? [];
+  const products = mergeCreated(productsQ.data?.items, extraProducts);
+  const unitOf = (productId: string) => products.find((p) => p.id === productId)?.unitShortName;
 
   const columns: ColumnDef<GrnRow>[] = [
     { key: 'grnNumber', header: 'GRN #', render: (g) => <span className="font-mono font-medium">{g.grnNumber}</span> },
@@ -316,10 +312,9 @@ export function GoodsReceiptsPage() {
                   : undefined
               }
             >
-              <option value="">Default Warehouse</option>
-              {mergeCreated(warehousesQ.data, extraWarehouses).map((w) => (
+              {warehouses.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.name}{w.isShared ? ' [Shared]' : ''}
+                  {warehouseLabel(w)}
                 </option>
               ))}
             </Select>
@@ -354,11 +349,11 @@ export function GoodsReceiptsPage() {
                     label={idx === 0 ? 'Product' : undefined}
                     value={line.productId}
                     onChange={(e) => {
-                      const prod = mergeCreated(products, extraProducts).find((pr) => pr.id === e.target.value);
+                      const prod = products.find((pr) => pr.id === e.target.value);
                       setLines((p) =>
                         p.map((x, i) =>
                           i === idx
-                            ? { ...x, productId: e.target.value, unitCost: prod ? prod.purchasePrice : '0' }
+                            ? { ...x, productId: e.target.value, unitCost: prod?.purchasePrice ?? '0' }
                             : x,
                         ),
                       );
@@ -375,7 +370,7 @@ export function GoodsReceiptsPage() {
                     }
                   >
                     <option value="">Select product...</option>
-                    {mergeCreated(products, extraProducts).map((pr) => (
+                    {products.map((pr) => (
                       <option key={pr.id} value={pr.id}>
                         {pr.name} ({pr.sku})
                       </option>
@@ -385,9 +380,7 @@ export function GoodsReceiptsPage() {
                 <div className="col-span-2">
                   <Input
                     label={idx === 0 ? 'Good Qty' : undefined}
-                    type="number"
-                    min="0"
-                    step="0.01"
+                    {...quantityInputProps(unitOf(line.productId), { allowZero: true })}
                     value={line.receivedQuantity}
                     onChange={(e) =>
                       setLines((p) =>
@@ -399,9 +392,7 @@ export function GoodsReceiptsPage() {
                 <div className="col-span-1">
                   <Input
                     label={idx === 0 ? 'Dmg' : undefined}
-                    type="number"
-                    min="0"
-                    step="0.01"
+                    {...quantityInputProps(unitOf(line.productId), { allowZero: true })}
                     value={line.damagedQuantity}
                     onChange={(e) =>
                       setLines((p) =>
@@ -559,10 +550,7 @@ export function GoodsReceiptsPage() {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setWarehouseId(wh.id);
-        }}
+        onCreated={addWarehouse}
       />
       <QuickAddProductModal
         open={prodQuickOpen}

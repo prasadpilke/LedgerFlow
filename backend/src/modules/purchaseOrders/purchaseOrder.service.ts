@@ -10,10 +10,12 @@ import {
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { ConflictError, NotFoundError } from '../../utils/errors.js';
+import { assertNotBefore } from '../../utils/dateRules.js';
 import { getFinancialYear, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { assertProductQuantities } from '../products/productAccess.js';
 import { PurchaseService, type PurchaseLineInput } from '../purchases/purchase.service.js';
 
 export interface CreatePurchaseOrderInput {
@@ -145,6 +147,8 @@ export class PurchaseOrderService {
         .limit(1);
 
       const orderDate = input.orderDate || todayIsoDate();
+      assertNotBefore('expectedDate', 'Expected date', input.expectedDate, orderDate, 'order date');
+      await assertProductQuantities(tx, organizationId, input.items);
       const poNumber = await nextSequentialNumber(tx, {
         organizationId,
         sequenceType: 'purchase_order',

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
@@ -12,10 +13,12 @@ import type {
   Product,
   Supplier,
   Unit,
-  Warehouse,
 } from '../../types/api';
+import { toGstChoice } from '../../utils/gstOptions';
 import { invalidateEntityQueries, mergeCreated } from '../../utils/queryInvalidation';
+import { quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 import { Button } from '../ui/Button';
+import { GstSelect } from '../ui/GstSelect';
 import { Input } from '../ui/Input';
 import { DrawerFooter, SlideOverDrawer } from '../ui/SlideOverDrawer';
 import { Select } from '../ui/Select';
@@ -30,7 +33,7 @@ const optionalNonNegPrice = z.preprocess(
     if (v === '' || v === null || v === undefined) return null;
     return v;
   },
-  z.coerce.number().min(0, 'Must be >= 0').nullable(),
+  z.coerce.number().min(0, 'Cannot be negative').nullable(),
 );
 
 export const productFormSchema = z.object({
@@ -41,18 +44,23 @@ export const productFormSchema = z.object({
   description: z.string().trim().optional(),
   categoryId: z.string().optional(),
   preferredSupplierId: z.string().optional(),
-  warehouseId: z.string().optional(),
   unitId: z.string().uuid('Select a unit'),
-  purchasePrice: z.coerce.number().min(0, 'Must be >= 0'),
-  sellingPrice: optionalNonNegPrice.optional(),
-  taxRate: z.coerce.number().min(0).max(100),
-  isTaxExempt: z.boolean().default(false),
+  purchasePrice: optionalNonNegPrice.optional(),
+  sellingPrice: z.coerce
+    .number({ invalid_type_error: 'Selling price is required' })
+    .positive('Selling price is required and must be more than 0'),
+  gst: z.object({
+    gstType: z.enum(['NOT_APPLICABLE', 'GST', 'EXEMPTED', 'NON_GST']),
+    taxRate: z.string(),
+  }),
   trackBatches: z.boolean().default(false),
-  openingStock: z.coerce.number().min(0).default(0),
-  minStockLevel: z.coerce.number().min(0).default(0),
+  openingStock: z.coerce.number().min(0, 'Cannot be negative').default(0),
+  minStockLevel: z.coerce.number().min(0, 'Cannot be negative').default(0),
 });
 
 export type ProductFormValues = z.infer<typeof productFormSchema>;
+
+const DEFAULT_GST = { gstType: 'GST', taxRate: '18' } as const;
 
 function suggestSkuFromName(name: string): string {
   const prefix = name
@@ -96,7 +104,6 @@ export function QuickAddProductModal({
   const [extraCats, setExtraCats] = useState<Category[]>([]);
   const [extraUnits, setExtraUnits] = useState<Unit[]>([]);
   const [extraSuppliers, setExtraSuppliers] = useState<Supplier[]>([]);
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
 
   const categoriesQ = useQuery({
     queryKey: ['categories', activeOrg?.organizationId],
@@ -116,17 +123,15 @@ export function QuickAddProductModal({
     enabled: open && hasPermission('vendors:view', 'products:create'),
   });
 
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-select', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
-    enabled: open && hasPermission('warehouses:view', 'products:create'),
-  });
+  const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice(
+    'stock',
+    open && !editing && hasPermission('warehouses:view', 'products:create'),
+  );
 
   const form = useForm<ProductFormValues>({
     resolver: zodResolver(productFormSchema),
     defaultValues: {
-      taxRate: 18,
-      isTaxExempt: false,
+      gst: DEFAULT_GST,
       trackBatches: false,
       openingStock: 0,
       minStockLevel: 5,
@@ -144,17 +149,16 @@ export function QuickAddProductModal({
         description: editing.description || '',
         categoryId: editing.categoryId || '',
         preferredSupplierId: editing.preferredSupplierId || '',
-        warehouseId: '',
         unitId: editing.unitId,
-        purchasePrice: Number(editing.purchasePrice),
+        purchasePrice:
+          editing.purchasePrice === null ? ('' as unknown as null) : Number(editing.purchasePrice),
         sellingPrice:
           editing.sellingPrice !== null &&
           editing.sellingPrice !== undefined &&
           String(editing.sellingPrice).trim() !== ''
             ? Number(editing.sellingPrice)
-            : ('' as unknown as null),
-        taxRate: Number(editing.taxRate),
-        isTaxExempt: editing.isTaxExempt,
+            : ('' as unknown as number),
+        gst: toGstChoice(editing),
         trackBatches: Boolean(editing.trackBatches),
         openingStock: Number(editing.openingStock),
         minStockLevel: Number(editing.minStockLevel),
@@ -168,12 +172,10 @@ export function QuickAddProductModal({
         description: '',
         categoryId: '',
         preferredSupplierId: '',
-        warehouseId: warehousesQ.data?.find((w) => w.isDefault)?.id ?? warehousesQ.data?.[0]?.id ?? '',
         unitId: unitsQ.data?.[0]?.id ?? '',
-        purchasePrice: 0,
-        sellingPrice: '' as unknown as null,
-        taxRate: 18,
-        isTaxExempt: false,
+        purchasePrice: '' as unknown as null,
+        sellingPrice: '' as unknown as number,
+        gst: DEFAULT_GST,
         trackBatches: false,
         openingStock: 0,
         minStockLevel: 5,
@@ -190,18 +192,22 @@ export function QuickAddProductModal({
 
   const saveMutation = useMutation({
     mutationFn: async (values: ProductFormValues) => {
+      const { gst, ...fields } = values;
       const payload = {
-        ...values,
+        ...fields,
+        ...gst,
+        taxRate: Number(gst.taxRate),
         categoryId: values.categoryId || null,
         preferredSupplierId: values.preferredSupplierId || null,
-        warehouseId: values.warehouseId || undefined,
+        warehouseId: warehouseId || undefined,
         barcode: values.barcode || null,
         hsnSac: values.hsnSac || null,
         description: values.description || null,
-        sellingPrice:
-          values.sellingPrice === undefined || values.sellingPrice === null
-            ? null
-            : values.sellingPrice,
+        // A cost this user may not see arrives as null; leaving it out keeps it unchanged.
+        purchasePrice:
+          editing?.purchasePrice === null && values.purchasePrice === null
+            ? undefined
+            : values.purchasePrice,
       };
       if (editing) {
         const { openingStock: _omit, warehouseId: _omitWh, ...rest } = payload;
@@ -234,7 +240,17 @@ export function QuickAddProductModal({
   const categories = mergeCreated(categoriesQ.data, extraCats);
   const units = mergeCreated(unitsQ.data, extraUnits);
   const suppliers = mergeCreated(suppliersQ.data?.items, extraSuppliers);
-  const warehouses = mergeCreated(warehousesQ.data, extraWarehouses);
+  const unit = units.find((u) => u.id === form.watch('unitId'))?.shortName;
+
+  const submit = (values: ProductFormValues) => {
+    const invalid = (editing ? ['minStockLevel'] : ['openingStock', 'minStockLevel']).filter((f) => {
+      const field = f as 'openingStock' | 'minStockLevel';
+      const problem = quantityProblem(values[field], unit, { allowZero: true });
+      if (problem) form.setError(field, { message: problem });
+      return problem;
+    });
+    if (invalid.length === 0) saveMutation.mutate(values);
+  };
 
   return (
     <>
@@ -247,7 +263,7 @@ export function QuickAddProductModal({
         <form
           onSubmit={(e) => {
             e.stopPropagation();
-            void form.handleSubmit((vals) => saveMutation.mutate(vals))(e);
+            void form.handleSubmit(submit)(e);
           }}
           className="space-y-4"
           noValidate
@@ -333,42 +349,41 @@ export function QuickAddProductModal({
               </Select>
             )}
             <Input
-              label="Purchase Price"
+              label="Selling Price"
               type="number"
+              min="0"
               step="0.01"
               required
-              error={form.formState.errors.purchasePrice?.message}
-              {...form.register('purchasePrice')}
-            />
-            <Input
-              label="Selling Price (Optional)"
-              type="number"
-              step="0.01"
-              placeholder="Leave blank to set during billing"
+              placeholder="Rate before GST"
               error={form.formState.errors.sellingPrice?.message}
               {...form.register('sellingPrice')}
             />
             <Input
-              label="Tax Rate (%)"
+              label="Purchase Price (Optional)"
               type="number"
+              min="0"
               step="0.01"
-              disabled={form.watch('isTaxExempt')}
-              error={form.formState.errors.taxRate?.message}
-              {...form.register('taxRate')}
+              placeholder={editing?.purchasePrice === null ? 'Hidden for your role' : undefined}
+              error={form.formState.errors.purchasePrice?.message}
+              {...form.register('purchasePrice')}
+            />
+            <GstSelect
+              label="GST %"
+              value={form.watch('gst')}
+              onChange={(gst) => form.setValue('gst', gst, { shouldDirty: true })}
             />
             {!editing && (
               <>
                 <Input
                   label="Opening Stock"
-                  type="number"
-                  step="0.01"
+                  {...quantityInputProps(unit, { allowZero: true })}
                   error={form.formState.errors.openingStock?.message}
                   {...form.register('openingStock')}
                 />
                 <Select
                   label="Opening Warehouse"
-                  value={form.watch('warehouseId') || ''}
-                  onChange={(e) => form.setValue('warehouseId', e.target.value)}
+                  value={warehouseId}
+                  onChange={(e) => setWarehouseId(e.target.value)}
                   addNewLabel="Add New Warehouse"
                   onAddNew={
                     canCreateWarehouse
@@ -379,10 +394,9 @@ export function QuickAddProductModal({
                       : undefined
                   }
                 >
-                  <option value="">Default Warehouse</option>
                   {warehouses.map((w) => (
                     <option key={w.id} value={w.id}>
-                      {w.name} ({w.code})
+                      {warehouseLabel(w)}
                     </option>
                   ))}
                 </Select>
@@ -390,18 +404,13 @@ export function QuickAddProductModal({
             )}
             <Input
               label="Minimum Stock Level"
-              type="number"
-              step="0.01"
+              {...quantityInputProps(unit, { allowZero: true })}
               error={form.formState.errors.minStockLevel?.message}
               {...form.register('minStockLevel')}
             />
           </div>
 
           <div className="flex flex-wrap gap-5">
-            <label className="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
-              <input type="checkbox" {...form.register('isTaxExempt')} />
-              <span>Tax-exempt item (0% GST)</span>
-            </label>
             <label className="inline-flex items-center gap-2 text-xs text-ink cursor-pointer">
               <input type="checkbox" {...form.register('trackBatches')} />
               <span>Enable batch &amp; expiry tracking</span>
@@ -452,10 +461,7 @@ export function QuickAddProductModal({
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitial}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          form.setValue('warehouseId', wh.id, { shouldDirty: true });
-        }}
+        onCreated={addWarehouse}
       />
     </>
   );

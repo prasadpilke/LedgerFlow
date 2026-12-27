@@ -1,12 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BellRing, Merge, PenTool, RotateCcw, Save } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
+import { useBusinessImages } from '../../hooks/useBusinessImages';
+import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
@@ -151,90 +154,66 @@ export function DocumentDesignerPage() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. AUTHORIZED SIGNATORY (DRAW + UPLOAD)
+// 2. AUTHORIZED SIGNATORY (CAPTION + DRAW)
 // ---------------------------------------------------------------------------
 
 export function AuthorizedSignatoryPage() {
   const { activeOrg } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
+  const { uploadMutation } = useBusinessImages();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawingRef = useRef(false);
+  const [hasDrawing, setHasDrawing] = useState(false);
 
   const orgQ = useQuery({
     queryKey: ['org-signatory', activeOrg?.organizationId],
     queryFn: () =>
       apiClient.get<{
-        invoiceSettings: {
-          signatureLabel?: string | null;
-          showSignature?: boolean;
-          signatureImageUrl?: string | null;
-          stampImageUrl?: string | null;
-        };
+        invoiceSettings: { signatureLabel?: string | null; showSignature?: boolean };
       }>('/organizations/current'),
   });
 
   const [signatureLabel, setSignatureLabel] = useState('Authorized Signatory');
   const [showSignature, setShowSignature] = useState(true);
-  const [sigUrl, setSigUrl] = useState<string | null>(null);
-  const [stampUrl, setStampUrl] = useState<string | null>(null);
 
   useEffect(() => {
     const s = orgQ.data?.invoiceSettings;
     if (s) {
       if (s.signatureLabel) setSignatureLabel(s.signatureLabel);
       if (s.showSignature !== undefined) setShowSignature(s.showSignature);
-      if (s.signatureImageUrl !== undefined) setSigUrl(s.signatureImageUrl ?? null);
-      if (s.stampImageUrl !== undefined) setStampUrl(s.stampImageUrl ?? null);
     }
   }, [orgQ.data]);
 
-  const handleFile = (file: File | null, target: 'sig' | 'stamp') => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        if (target === 'sig') setSigUrl(reader.result);
-        else setStampUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+  /** Pointer position in canvas pixels; the canvas is scaled down on narrow screens. */
+  const point = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return [
+      ((e.clientX - r.left) * e.currentTarget.width) / r.width,
+      ((e.clientY - r.top) * e.currentTarget.height) / r.height,
+    ] as const;
   };
 
-  const startDraw = (x: number, y: number) => {
-    const ctx = canvasRef.current?.getContext('2d');
-    if (!ctx) return;
-    drawingRef.current = true;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
+  const clearDrawing = () => {
+    const c = canvasRef.current;
+    c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+    setHasDrawing(false);
   };
 
-  const moveDraw = (x: number, y: number) => {
-    if (!drawingRef.current) return;
-    const ctx = canvasRef.current?.getContext('2d');
-    if (!ctx) return;
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = '#183B56';
-    ctx.lineTo(x, y);
-    ctx.stroke();
-  };
-
-  const endDraw = () => {
-    if (!drawingRef.current || !canvasRef.current) return;
-    drawingRef.current = false;
-    setSigUrl(canvasRef.current.toDataURL('image/png'));
+  const saveDrawing = () => {
+    canvasRef.current?.toBlob((blob) => {
+      if (!blob) return;
+      uploadMutation.mutate(
+        { kind: 'signature', file: blob, name: 'Drawn signature' },
+        { onSuccess: clearDrawing },
+      );
+    }, 'image/png');
   };
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      apiClient.put('/organizations/settings', {
-        signatureLabel,
-        showSignature,
-        signatureImageUrl: sigUrl,
-        stampImageUrl: stampUrl,
-      }),
+    mutationFn: () => apiClient.put('/organizations/settings', { signatureLabel, showSignature }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['org-signatory'] });
+      syncEntity(qc, 'settings', { businessId: activeOrg?.organizationId });
       showToast('success', 'Authorized signatory saved');
     },
     onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
@@ -244,68 +223,71 @@ export function AuthorizedSignatoryPage() {
     <div className="space-y-5 max-w-3xl">
       <PageHeader
         title="Authorized Signatory"
-        subtitle="Draw or upload a signature and company stamp to auto-place on generated PDFs"
+        subtitle="Set the signatory caption and draw a signature"
+        actions={
+          <Link to="/digital-signature" className="text-sm font-medium text-brand hover:underline">
+            Manage saved signatures and stamps
+          </Link>
+        }
       />
       <Card className="p-5 space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <Input label="Signatory Caption" value={signatureLabel} onChange={(e) => setSignatureLabel(e.target.value)} />
           <label className="flex items-center gap-2 text-sm text-ink pt-6 cursor-pointer">
             <input type="checkbox" checked={showSignature} onChange={(e) => setShowSignature(e.target.checked)} />
-            <span>Auto-place signature on all PDFs</span>
+            <span>Place the default signature and stamp on new bills</span>
           </label>
         </div>
-
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
-              <PenTool className="h-3.5 w-3.5" /> Draw Signature Pad
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                const c = canvasRef.current;
-                c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
-                setSigUrl(null);
-              }}
-              className="text-xs text-red-600 hover:underline"
-            >
-              Clear Signature
-            </button>
-          </div>
-          <canvas
-            ref={canvasRef}
-            width={440}
-            height={140}
-            onMouseDown={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              startDraw(e.clientX - r.left, e.clientY - r.top);
-            }}
-            onMouseMove={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              moveDraw(e.clientX - r.left, e.clientY - r.top);
-            }}
-            onMouseUp={endDraw}
-            onMouseLeave={endDraw}
-            className="border border-line-strong rounded-md bg-white cursor-crosshair max-w-full"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-          <div>
-            <label className="block text-xs font-medium text-ink mb-1">Or Upload Signature Image</label>
-            <input type="file" accept="image/*" onChange={(e) => handleFile(e.target.files?.[0] ?? null, 'sig')} className="text-xs" />
-            {sigUrl && <img src={sigUrl} alt="Signature preview" className="h-14 mt-2 border border-line rounded p-1 bg-white" />}
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-ink mb-1">Upload Company Stamp (Optional)</label>
-            <input type="file" accept="image/*" onChange={(e) => handleFile(e.target.files?.[0] ?? null, 'stamp')} className="text-xs" />
-            {stampUrl && <img src={stampUrl} alt="Stamp preview" className="h-14 mt-2 border border-line rounded p-1 bg-white" />}
-          </div>
-        </div>
-
         <div className="flex justify-end">
           <Button onClick={() => saveMutation.mutate()} isLoading={saveMutation.isPending}>
             Save Signatory Settings
+          </Button>
+        </div>
+      </Card>
+
+      <Card className="p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-ink flex items-center gap-1.5">
+            <PenTool className="h-3.5 w-3.5" /> Draw Signature Pad
+          </span>
+          <button type="button" onClick={clearDrawing} className="text-xs text-red-600 hover:underline">
+            Clear Signature
+          </button>
+        </div>
+        <canvas
+          ref={canvasRef}
+          width={440}
+          height={140}
+          onPointerDown={(e) => {
+            const ctx = e.currentTarget.getContext('2d');
+            if (!ctx) return;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            drawingRef.current = true;
+            ctx.beginPath();
+            ctx.moveTo(...point(e));
+          }}
+          onPointerMove={(e) => {
+            const ctx = e.currentTarget.getContext('2d');
+            if (!drawingRef.current || !ctx) return;
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#183B56';
+            ctx.lineTo(...point(e));
+            ctx.stroke();
+            setHasDrawing(true);
+          }}
+          onPointerUp={() => {
+            drawingRef.current = false;
+          }}
+          className="border border-line-strong rounded-md bg-white cursor-crosshair max-w-full touch-none"
+        />
+        <div className="flex justify-end">
+          <Button
+            variant="secondary"
+            onClick={saveDrawing}
+            disabled={!hasDrawing}
+            isLoading={uploadMutation.isPending}
+          >
+            Save to Digital Signature
           </Button>
         </div>
       </Card>
@@ -441,7 +423,6 @@ export function ModulePreferencesPage() {
         organization: { businessType: string };
         settings: {
           allowNegativeStock: boolean;
-          taxInclusivePricing: boolean;
           blockExpiredSales?: boolean;
           modulePreferences?: Record<string, unknown>;
         };
@@ -450,7 +431,6 @@ export function ModulePreferencesPage() {
   });
 
   const [businessType, setBusinessType] = useState('retail');
-  const [taxInclusive, setTaxInclusive] = useState(false);
   const [allowNeg, setAllowNeg] = useState(false);
   const [blockExp, setBlockExp] = useState(true);
   const [paymentTerms, setPaymentTerms] = useState('Due on Receipt');
@@ -459,7 +439,6 @@ export function ModulePreferencesPage() {
   useEffect(() => {
     if (orgQ.data) {
       setBusinessType(orgQ.data.organization.businessType);
-      setTaxInclusive(orgQ.data.settings.taxInclusivePricing);
       setAllowNeg(orgQ.data.settings.allowNegativeStock);
       setBlockExp(orgQ.data.settings.blockExpiredSales ?? true);
       setPaymentTerms(orgQ.data.invoiceSettings.defaultPaymentTerms || 'Due on Receipt');
@@ -472,7 +451,6 @@ export function ModulePreferencesPage() {
       await apiClient.put('/organizations/current', { businessType });
       await apiClient.put('/organizations/settings', {
         allowNegativeStock: allowNeg,
-        taxInclusivePricing: taxInclusive,
         blockExpiredSales: blockExp,
         defaultPaymentTerms: paymentTerms,
         modulePreferences: { trackBatches },
@@ -489,7 +467,7 @@ export function ModulePreferencesPage() {
     <div className="space-y-5 max-w-3xl">
       <PageHeader
         title="Module Preferences"
-        subtitle="Industry type, default GST mode, payment terms, negative stock behavior & batch controls"
+        subtitle="Industry type, payment terms, negative stock behavior & batch controls"
       />
       <Card className="p-5 space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -505,10 +483,6 @@ export function ModulePreferencesPage() {
           <Input label="Default Payment Terms" value={paymentTerms} onChange={(e) => setPaymentTerms(e.target.value)} />
         </div>
         <div className="space-y-2.5 pt-2">
-          <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
-            <input type="checkbox" checked={taxInclusive} onChange={(e) => setTaxInclusive(e.target.checked)} />
-            <span>Default GST mode to Tax-Inclusive pricing</span>
-          </label>
           <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
             <input type="checkbox" checked={!allowNeg} onChange={(e) => setAllowNeg(!e.target.checked)} />
             <span>Strictly block negative stock during billing &amp; dispatch</span>

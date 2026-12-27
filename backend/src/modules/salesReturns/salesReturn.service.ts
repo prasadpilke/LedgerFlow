@@ -14,6 +14,7 @@ import { BadRequestError, ConflictError, NotFoundError } from '../../utils/error
 import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { assertQuantity } from '../../utils/unitPrecision.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 
 export interface CreateSalesReturnInput {
@@ -224,6 +225,15 @@ export class SalesReturnService {
         if (qty.lte(0) || qty.gt(eligible)) {
           throw new BadRequestError(
             `Return quantity (${qty.toFixed(2)}) exceeds eligible returnable quantity (${eligible.toFixed(2)}) for ${invItem.productNameSnapshot}`,
+          );
+        }
+
+        // Returning everything that is left is always allowed, also for older fractional sales.
+        if (!qty.eq(eligible)) {
+          assertQuantity(
+            qty,
+            invItem.unitNameSnapshot,
+            `Return quantity for ${invItem.productNameSnapshot}`,
           );
         }
 

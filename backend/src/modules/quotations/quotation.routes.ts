@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { GST_TYPES } from '../../utils/gstOptions.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import { signatureFieldsSchema } from '../businessImages/businessImage.service.js';
 import { QuotationService } from './quotation.service.js';
 
 const createQuotationSchema = z.object({
@@ -15,6 +17,7 @@ const createQuotationSchema = z.object({
   discountAmount: z.coerce.number().min(0).optional().default(0),
   notes: z.string().trim().max(2000).optional(),
   termsAndConditions: z.string().trim().max(4000).optional(),
+  ...signatureFieldsSchema.shape,
   items: z
     .array(
       z.object({
@@ -24,7 +27,10 @@ const createQuotationSchema = z.object({
         hsnSac: z.string().trim().max(30).nullable().optional(),
         quantity: z.coerce.number().positive(),
         unitPrice: z.coerce.number().min(0).optional(),
+        discountType: z.enum(['percent', 'amount']).optional().default('percent'),
         discountPercent: z.coerce.number().min(0).max(100).optional().default(0),
+        discountAmount: z.coerce.number().min(0).optional().default(0),
+        gstType: z.enum(GST_TYPES).nullable().optional(),
         taxRate: z.coerce.number().min(0).max(100).optional(),
         isTaxExempt: z.boolean().optional(),
       }),

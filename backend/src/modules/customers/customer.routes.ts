@@ -5,6 +5,7 @@ import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import { IMAGE_URL_REGEX } from '../businessImages/businessImage.service.js';
 import { GSTIN_REGEX } from '../organizations/organization.service.js';
 import { CustomerService } from './customer.service.js';
 
@@ -28,6 +29,7 @@ const customerSchema = z.object({
   openingBalance: z.coerce.number().min(0).optional().default(0),
   creditLimit: z.coerce.number().min(0).optional().default(0),
   paymentTerms: z.string().trim().max(100).nullable().optional(),
+  logoUrl: z.string().regex(IMAGE_URL_REGEX).nullable().optional(),
   notes: z.string().trim().max(2000).nullable().optional(),
 });
 

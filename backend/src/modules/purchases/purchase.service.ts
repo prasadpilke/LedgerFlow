@@ -12,12 +12,14 @@ import {
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
+import { assertNotBefore } from '../../utils/dateRules.js';
+import { resolveGst } from '../../utils/gstOptions.js';
 import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
-import { accessibleProductFilter } from '../products/productAccess.js';
+import { accessibleProductFilter, assertProductQuantities } from '../products/productAccess.js';
 import { PaymentService, type PaymentMethod } from '../payments/payment.service.js';
 
 export interface PurchaseLineInput {
@@ -30,6 +32,7 @@ export interface PurchaseLineInput {
   quantity: number;
   unitCost: number;
   discountAmount?: number;
+  gstType?: string | null;
   taxRate?: number;
 }
 
@@ -160,6 +163,8 @@ export class PurchaseService {
         sku: products.sku,
         hsnSac: products.hsnSac,
         taxRate: products.taxRate,
+        gstType: products.gstType,
+        isTaxExempt: products.isTaxExempt,
         unitShortName: units.shortName,
       })
       .from(products)
@@ -198,7 +203,15 @@ export class PurchaseService {
       const qty = dec(line.quantity);
       const cost = dec(line.unitCost);
       const disc = dec(line.discountAmount ?? 0);
-      const taxRate = dec(line.taxRate ?? prod.taxRate);
+      const { gstType, taxRate } = resolveGst(
+        line.gstType || line.taxRate === undefined
+          ? {
+              gstType: line.gstType ?? prod.gstType,
+              taxRate: line.taxRate ?? prod.taxRate,
+              isTaxExempt: prod.isTaxExempt,
+            }
+          : { taxRate: line.taxRate },
+      );
 
       if (qty.lte(0)) throw new BadRequestError('Quantity must be greater than zero');
       if (cost.lt(0)) throw new BadRequestError('Unit cost cannot be negative');
@@ -242,6 +255,7 @@ export class PurchaseService {
         quantity: round4(qty),
         unitCost: round4(cost),
         discountAmount: round2(disc),
+        gstType,
         taxRate: round4(taxRate),
         taxAmount: round2(taxAmt),
         lineTotal: round2(lineTotal),
@@ -295,6 +309,7 @@ export class PurchaseService {
 
     const purchaseDate = input.purchaseDate || todayIsoDate();
     await assertNotPeriodLocked(tx, organizationId, purchaseDate);
+    assertNotBefore('dueDate', 'Due date', input.dueDate, purchaseDate, 'purchase date');
     const fy = getFinancialYear(purchaseDate, org?.fyStart ?? 4);
     const purchaseNumber = await nextSequentialNumber(tx, {
       organizationId,
@@ -395,9 +410,10 @@ export class PurchaseService {
   }
 
   async createPurchase(organizationId: string, userId: string, input: PurchaseInput) {
-    return this.dbProvider.withTenant(organizationId, (tx) =>
-      this.createPurchaseInTx(tx, organizationId, userId, input),
-    );
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      await assertProductQuantities(tx, organizationId, input.items);
+      return this.createPurchaseInTx(tx, organizationId, userId, input);
+    });
   }
 
   async updateDraftPurchase(
@@ -417,6 +433,15 @@ export class PurchaseService {
       if (existing.status !== 'draft') {
         throw new ConflictError('Only draft purchases can be edited');
       }
+
+      assertNotBefore(
+        'dueDate',
+        'Due date',
+        input.dueDate ?? existing.dueDate,
+        input.purchaseDate ?? existing.purchaseDate,
+        'purchase date',
+      );
+      if (input.items) await assertProductQuantities(tx, organizationId, input.items);
 
       let supplierSnapshot: Record<string, unknown> = {};
       if (input.supplierId && input.supplierId !== existing.supplierId) {

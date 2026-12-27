@@ -16,7 +16,11 @@ import { dec, getFinancialYear, round4, todayIsoDate } from '../../utils/money.j
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
-import { accessibleProductFilter, assertProductsAccessible } from '../products/productAccess.js';
+import {
+  accessibleProductFilter,
+  assertProductQuantities,
+  assertProductsAccessible,
+} from '../products/productAccess.js';
 
 export interface CreateTransferInput {
   fromWarehouseId: string;
@@ -242,6 +246,7 @@ export class TransferService {
           ),
         );
       await assertProductsAccessible(tx, organizationId, input.items);
+      await assertProductQuantities(tx, organizationId, input.items);
       const prodMap = new Map(prodRows.map((p) => [p.id, p]));
       for (const item of input.items) {
         if (!prodMap.has(item.productId)) {

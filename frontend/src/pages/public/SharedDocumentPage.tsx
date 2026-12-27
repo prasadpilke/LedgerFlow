@@ -1,11 +1,14 @@
 import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, Printer } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
+import { SignatoryBlock } from '../../components/SignatoryBlock';
 import { Button } from '../../components/ui/Button';
 import { StatusBadge } from '../../components/ui/Card';
 import { LedgerFlowLogo } from '../../components/ui/Logo';
 import { apiClient, ApiClientError } from '../../services/apiClient';
+import type { DocumentSignatory } from '../../types/api';
 import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
+import { resolveImageUrl } from '../../utils/imageUrl';
 import { usePageSeo } from '../../utils/seo';
 
 interface SharedDocumentPayload {
@@ -18,7 +21,6 @@ interface SharedDocumentPayload {
   currencyCode: string;
   gstApplicable: boolean;
   isInterState: boolean;
-  taxInclusive: boolean;
   business: {
     name: string;
     gstRegistered: boolean;
@@ -36,7 +38,11 @@ interface SharedDocumentPayload {
     gstin: string | null;
     address: string | null;
     placeOfSupply: string | null;
+    email?: string | null;
+    logoUrl?: string | null;
   };
+  signatory?: DocumentSignatory | null;
+  ewayBillNumber?: string | null;
   items: Array<{
     name: string;
     sku: string;
@@ -195,8 +201,16 @@ export function SharedDocumentPage() {
               <p className="text-[11px] font-mono uppercase tracking-wider text-ink-secondary mb-1">
                 {isPaymentReceipt ? 'Received From' : 'Bill To'}
               </p>
+              {d.customer.logoUrl && (
+                <img
+                  src={resolveImageUrl(d.customer.logoUrl)}
+                  alt={`${d.customer.name} logo`}
+                  className="h-12 max-w-[160px] object-contain mb-1"
+                />
+              )}
               <p className="text-sm font-semibold text-ink">{d.customer.name}</p>
               {d.customer.phone && <p className="text-ink-secondary">Phone: {d.customer.phone}</p>}
+              {d.customer.email && <p className="text-ink-secondary">Email: {d.customer.email}</p>}
               {d.customer.address && <p className="text-ink-secondary">{d.customer.address}</p>}
               {d.customer.gstin && (
                 <p className="font-medium text-ink pt-0.5">GSTIN: {d.customer.gstin}</p>
@@ -218,11 +232,7 @@ export function SharedDocumentPage() {
               {d.summary.referenceNumber && (
                 <p className="text-ink-secondary">Ref: {d.summary.referenceNumber}</p>
               )}
-              {!isPaymentReceipt && (
-                <p className="text-ink-secondary">
-                  Tax Mode: {d.gstApplicable ? (d.isInterState ? 'IGST' : 'CGST + SGST') : 'Non-GST'}
-                </p>
-              )}
+              {d.ewayBillNumber && <p className="text-ink">E-Way Bill No: {d.ewayBillNumber}</p>}
             </div>
           </div>
 
@@ -255,7 +265,7 @@ export function SharedDocumentPage() {
                       </td>
                       {!isPaymentReceipt && (
                         <td className="p-2.5 text-right whitespace-nowrap">
-                          {formatNumber(item.quantity)} {item.unit}
+                          {formatNumber(item.quantity, 3)} {item.unit}
                         </td>
                       )}
                       {!isPaymentReceipt && (
@@ -361,6 +371,8 @@ export function SharedDocumentPage() {
               )}
             </div>
           </div>
+
+          {d.signatory && <SignatoryBlock signatory={d.signatory} businessName={d.business.name} />}
 
           {d.business.footerText && (
             <div className="pt-4 border-t border-line text-center text-xs text-ink-secondary">

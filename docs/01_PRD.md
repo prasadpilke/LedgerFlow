@@ -20,7 +20,7 @@ LedgerFlow is a multi-tenant Inventory Management and Billing SaaS platform desi
 3. **Products & Inventory**: Product CRUD, SKU uniqueness per org, categories, default & custom units, atomic stock ledger (`stock_movements` + `stock_balances`), manual adjustments, low stock indicators.
 4. **Contacts**: Customer and supplier CRUD with transaction history and computed outstanding balances.
 5. **Purchases**: Draft purchases (no stock impact), receiving goods (atomic stock increase), partial/full supplier payments.
-6. **Sales & Billing**: Fast billing screen with SKU/barcode lookup, CGST/SGST vs IGST calculation, inclusive/exclusive tax, discounts, sequential FY invoice numbering, full/partial/credit payments, print-ready invoices, and audited cancellations with stock reversal.
+6. **Sales & Billing**: Fast billing screen with SKU/barcode lookup, CGST/SGST vs IGST calculation, GST added on top of the taxable value, discounts in % or ₹, sequential FY invoice numbering, full/partial/credit payments, print-ready invoices, and audited cancellations with stock reversal.
 7. **Live Dashboard & Reports**: Real-time database KPIs, trend charts, and 9 reports (Sales, Purchases, Stock, Low Stock, Products, Customer Outstanding, Supplier Outstanding, Payments, Stock Movements) with CSV export.
 
 ## 4. Acceptance Criteria

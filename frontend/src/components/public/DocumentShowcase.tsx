@@ -49,7 +49,7 @@ const DOCUMENTS: DocumentSpec[] = [
       'Create finalized GST invoices with HSN/SAC codes, CGST/SGST or IGST tax splits, automatic stock deduction, and Print / PDF support.',
     benefits: [
       'Automatic intra-state CGST + SGST or inter-state IGST calculation',
-      'HSN/SAC codes and tax-inclusive or tax-exclusive pricing modes',
+      'HSN/SAC codes with GST added on top of the taxable value',
       'Live stock deduction across warehouses upon finalization',
       'Customer balance tracking, payment allocations, and Print / PDF export',
     ],

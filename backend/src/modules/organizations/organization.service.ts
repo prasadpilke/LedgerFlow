@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, eq, inArray, ne } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   businessInventories,
@@ -21,7 +21,7 @@ import {
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
-import { stateFromGstin } from '../../utils/gst.js';
+import { GSTIN_REGEX, stateFromGstin } from '../../utils/gst.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import {
   ALL_PERMISSIONS,
@@ -53,7 +53,7 @@ export interface AddStaffInput {
 
 export type UpdateStaffInput = Partial<AddStaffInput> & { isActive?: boolean };
 
-export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+export { GSTIN_REGEX };
 
 const optionalText = (max: number) => z.string().trim().max(max).optional().or(z.literal(''));
 
@@ -405,6 +405,12 @@ export class OrganizationService {
         .update(organizations)
         .set({
           ...patch,
+          // Saving only the GSTIN also tells the state, which decides CGST/SGST or IGST.
+          ...(patch.gstin && patch.state === undefined
+            ? {
+                state: sql`COALESCE(NULLIF(${organizations.state}, ''), ${stateFromGstin(patch.gstin)})`,
+              }
+            : {}),
           updatedAt: new Date(),
         })
         .where(eq(organizations.id, organizationId))
@@ -429,7 +435,6 @@ export class OrganizationService {
     userId: string,
     patch: {
       allowNegativeStock?: boolean;
-      taxInclusivePricing?: boolean;
       defaultTaxRate?: string;
       dateFormat?: string;
       language?: string;
@@ -455,8 +460,6 @@ export class OrganizationService {
       printTemplate?: string;
       paperSize?: string;
       visibleFields?: Record<string, boolean>;
-      signatureImageUrl?: string | null;
-      stampImageUrl?: string | null;
       seriesConfig?: Record<string, unknown>;
     },
   ) {
@@ -464,8 +467,6 @@ export class OrganizationService {
       const orgSettingsPatch: Record<string, unknown> = { updatedAt: new Date() };
       if (patch.allowNegativeStock !== undefined)
         orgSettingsPatch.allowNegativeStock = patch.allowNegativeStock;
-      if (patch.taxInclusivePricing !== undefined)
-        orgSettingsPatch.taxInclusivePricing = patch.taxInclusivePricing;
       if (patch.defaultTaxRate !== undefined) orgSettingsPatch.defaultTaxRate = patch.defaultTaxRate;
       if (patch.dateFormat !== undefined) orgSettingsPatch.dateFormat = patch.dateFormat;
       if (patch.language !== undefined) orgSettingsPatch.language = patch.language;
@@ -507,9 +508,6 @@ export class OrganizationService {
       if (patch.printTemplate !== undefined) invSettingsPatch.printTemplate = patch.printTemplate;
       if (patch.paperSize !== undefined) invSettingsPatch.paperSize = patch.paperSize;
       if (patch.visibleFields !== undefined) invSettingsPatch.visibleFields = patch.visibleFields;
-      if (patch.signatureImageUrl !== undefined)
-        invSettingsPatch.signatureImageUrl = patch.signatureImageUrl;
-      if (patch.stampImageUrl !== undefined) invSettingsPatch.stampImageUrl = patch.stampImageUrl;
       if (patch.seriesConfig !== undefined) invSettingsPatch.seriesConfig = patch.seriesConfig;
 
       const [updatedSettings] = await tx

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { GST_TYPES } from '../../utils/gstOptions.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { SalesOrderService } from './salesOrder.service.js';
 
@@ -24,6 +25,7 @@ const createOrderSchema = z.object({
         quantity: z.coerce.number().positive(),
         unitPrice: z.coerce.number().min(0).optional(),
         discountPercent: z.coerce.number().min(0).max(100).optional().default(0),
+        gstType: z.enum(GST_TYPES).nullable().optional(),
         taxRate: z.coerce.number().min(0).max(100).optional(),
         isTaxExempt: z.boolean().optional(),
       }),

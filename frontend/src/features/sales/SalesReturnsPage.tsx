@@ -18,6 +18,7 @@ import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
+import { quantityInputProps } from '../../utils/unitPrecision';
 
 interface SalesReturnRow {
   id: string;
@@ -60,6 +61,7 @@ interface InvoiceDetailForReturn {
   items: Array<{
     id: string;
     productNameSnapshot: string;
+    unitNameSnapshot: string;
     skuSnapshot: string;
     quantity: string;
     unitPrice: string;
@@ -371,10 +373,12 @@ export function SalesReturnsPage() {
                         <td className="px-3 py-2 text-right font-mono">{it.quantity}</td>
                         <td className="px-3 py-2 text-right">
                           <input
-                            type="number"
-                            min="0"
+                            {...quantityInputProps(
+                                // Older bills may hold part quantities of a whole unit.
+                                Number.isInteger(Number(it.quantity)) ? it.unitNameSnapshot : null,
+                                { allowZero: true },
+                              )}
                             max={it.quantity}
-                            step="0.01"
                             className="w-24 h-8 px-2 text-right rounded border border-line-strong bg-surface text-ink text-xs"
                             value={st.qty}
                             onChange={(e) =>

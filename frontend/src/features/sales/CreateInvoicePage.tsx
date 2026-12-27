@@ -2,7 +2,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Decimal } from 'decimal.js';
 import { Barcode, Camera, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { BusinessGstinSetup } from '../../components/BusinessGstinSetup';
+import { DiscountInput, discountProblem, type DiscountType } from '../../components/DiscountInput';
 import {
   QuickAddCustomerModal,
   QuickAddProductModal,
@@ -10,33 +12,142 @@ import {
   QuickAddWarehouseModal,
   type TermsTemplate,
 } from '../../components/quick-add';
+import { SignatureSection, useDocumentSignature } from '../../components/SignatureSection';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader } from '../../components/ui/Card';
+import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
+import {
+  findSellableItem,
+  sellableKey,
+  toSellableItems,
+  useSellableItems,
+  type SellableItem,
+} from '../../hooks/useSellableItems';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Product, Warehouse } from '../../types/api';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
+import type { Customer, PaginatedData, SalesInvoice, SalesInvoiceItem } from '../../types/api';
+import { calcLine, canChargeGst, toDecimal } from '../../utils/billing';
+import { clampEndDate } from '../../utils/dates';
 import { formatCurrency, formatNumber, hasSellingPrice, todayIso } from '../../utils/format';
+import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
+import { resolveImageUrl } from '../../utils/imageUrl';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface InvoiceLine {
+  /** Matches SellableItem.key; empty until a product is picked. */
+  key: string;
   productId: string;
-  variantId?: string | null;
+  variantId: string | null;
+  batchId: string | null;
+  name: string;
+  unit: string;
   description: string;
-  hsnSac?: string | null;
+  hsnSac: string | null;
   quantity: string;
   unitPrice: string;
-  discountPercent: string;
-  taxRate: string;
-  isTaxExempt: boolean;
+  discountType: DiscountType;
+  discount: string;
+  gst: GstChoice;
 }
 
+interface DraftInvoice {
+  invoice: SalesInvoice;
+  items: SalesInvoiceItem[];
+}
+
+const EMPTY_LINE: InvoiceLine = {
+  key: '',
+  productId: '',
+  variantId: null,
+  batchId: null,
+  name: '',
+  unit: '',
+  description: '',
+  hsnSac: null,
+  quantity: '1',
+  unitPrice: '',
+  discountType: 'percent',
+  discount: '0',
+  gst: { gstType: 'NOT_APPLICABLE', taxRate: '0' },
+};
+
+const CELL_INPUT =
+  'w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand';
+
+/** These documents never take a payment. */
+const NON_RECEIVABLE_DOCS = ['proforma', 'export_proforma', 'dispatch_challan'];
+
+const plain = (value: string | null | undefined) => String(Number(value ?? 0));
+
+function toInvoiceLine(item: SalesInvoiceItem): InvoiceLine {
+  const discountType = item.discountType ?? 'percent';
+  return {
+    key: sellableKey(item.productId, item.variantId),
+    productId: item.productId,
+    variantId: item.variantId ?? null,
+    batchId: item.batchId ?? null,
+    name: item.productNameSnapshot,
+    unit: item.unitNameSnapshot,
+    description: item.descriptionSnapshot ?? '',
+    hsnSac: item.hsnSacSnapshot ?? null,
+    quantity: plain(item.quantity),
+    unitPrice: plain(item.unitPrice),
+    discountType,
+    discount: plain(discountType === 'amount' ? item.discountAmount : item.discountPercent),
+    gst: toGstChoice(item),
+  };
+}
+
+/** The invoice stores one discount total; the header part is what the items do not explain. */
+function headerDiscount({ invoice, items }: DraftInvoice): string {
+  return items
+    .reduce((left, item) => left.minus(item.discountAmount), new Decimal(invoice.discountAmount))
+    .toString();
+}
+
+/** Creates an invoice, or edits a saved draft when the address has an invoice id. */
 export function CreateInvoicePage() {
+  const { id } = useParams<{ id: string }>();
+  const { activeOrg } = useAuth();
+  const draftQ = useQuery({
+    queryKey: ['invoice-draft', activeOrg?.organizationId, id],
+    queryFn: () => apiClient.get<DraftInvoice>(`/sales/invoices/${id}`),
+    enabled: Boolean(id),
+    // The form keeps its own copy, so it must start from fresh data and not be reloaded.
+    gcTime: 0,
+    staleTime: Infinity,
+  });
+
+  if (!id) return <InvoiceForm key="new" />;
+  if (draftQ.data?.invoice.status === 'draft') return <InvoiceForm key={id} draft={draftQ.data} />;
+  return (
+    <Card className="p-5 text-sm text-ink-secondary space-y-2">
+      <p>
+        {draftQ.isLoading
+          ? 'Loading draft invoice...'
+          : draftQ.data
+            ? `${draftQ.data.invoice.invoiceNumber} is no longer a draft, so it cannot be edited.`
+            : (apiErrorMessage(draftQ.error) ?? 'Could not load this invoice.')}
+      </p>
+      {!draftQ.isLoading && (
+        <Link to={draftQ.data ? `/sales/invoices/${id}` : '/sales/invoices'} className="text-brand hover:underline">
+          {draftQ.data ? 'Open the invoice' : 'Back to All Invoices'}
+        </Link>
+      )}
+    </Card>
+  );
+}
+
+function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
+  const saved = draft?.invoice;
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
@@ -51,60 +162,50 @@ export function CreateInvoicePage() {
   const [prodInitialName, setProdInitialName] = useState('');
   const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
-  const [extraProducts, setExtraProducts] = useState<Product[]>([]);
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
 
-  const [customerId, setCustomerId] = useState('');
-  const [walkInCustomerName, setWalkInCustomerName] = useState('Walk-in Customer');
-  const [warehouseId, setWarehouseId] = useState('');
-  const [invoiceDate, setInvoiceDate] = useState(todayIso());
-  const [dueDate, setDueDate] = useState('');
-  const [customerPoNumber, setCustomerPoNumber] = useState('');
-  const [paymentTerms, setPaymentTerms] = useState('Due on Receipt');
-  const [placeOfSupply, setPlaceOfSupply] = useState(activeOrg?.state || '');
-  const [taxInclusive, setTaxInclusive] = useState(false);
-  const [extraDiscount, setExtraDiscount] = useState('0');
-  const [shippingCharges, setShippingCharges] = useState('0');
-  const [packagingCharges, setPackagingCharges] = useState('0');
-  const [additionalCharges, setAdditionalCharges] = useState('0');
-  const [notes, setNotes] = useState('');
-  const [termsAndConditions, setTermsAndConditions] = useState('');
-  const [internalRemarks, setInternalRemarks] = useState('');
+  const [customerId, setCustomerId] = useState(saved?.customerId ?? '');
+  const [walkInCustomerName, setWalkInCustomerName] = useState(
+    saved && !saved.customerId ? saved.customerNameSnapshot : 'Walk-in Customer',
+  );
+  const { warehouses, warehouseId, selectedWarehouse, setWarehouseId, addWarehouse } =
+    useWarehouseChoice('sell', true, saved?.warehouseId ?? '');
+  const { items: sellable, isLoading: sellableLoading } = useSellableItems(warehouseId);
+  const [invoiceDate, setInvoiceDate] = useState(saved?.invoiceDate ?? todayIso());
+  const [dueDate, setDueDate] = useState(saved?.dueDate ?? '');
+  const [customerPoNumber, setCustomerPoNumber] = useState(saved?.customerPoNumber ?? '');
+  const [paymentTerms, setPaymentTerms] = useState(saved?.paymentTerms ?? 'Due on Receipt');
+  const [placeOfSupply, setPlaceOfSupply] = useState(saved?.placeOfSupply ?? activeOrg?.state ?? '');
+  const [extraDiscount, setExtraDiscount] = useState(draft ? headerDiscount(draft) : '0');
+  const [shippingCharges, setShippingCharges] = useState(plain(saved?.shippingCharges));
+  const [packagingCharges, setPackagingCharges] = useState(plain(saved?.packagingCharges));
+  const [additionalCharges, setAdditionalCharges] = useState(plain(saved?.additionalCharges));
+  const signature = useDocumentSignature(
+    saved
+      ? {
+          showSignature: Boolean(saved.showSignature),
+          signatureUrl: saved.signatureUrl ?? null,
+          stampUrl: saved.stampUrl ?? null,
+        }
+      : null,
+  );
+  const [notes, setNotes] = useState(saved?.notes ?? '');
+  const [termsAndConditions, setTermsAndConditions] = useState(saved?.termsAndConditions ?? '');
+  const [internalRemarks, setInternalRemarks] = useState(saved?.internalRemarks ?? '');
   const [barcodeInput, setBarcodeInput] = useState('');
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const videoRef = useRef<HTMLVideoElement>(null);
-
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-billing', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
-  });
 
   const [paymentMode, setPaymentMode] = useState<'full' | 'partial' | 'credit'>('full');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'upi' | 'card' | 'bank_transfer'>('cash');
   const [partialAmount, setPartialAmount] = useState('0');
   const [paymentRef, setPaymentRef] = useState('');
 
-  const [lines, setLines] = useState<InvoiceLine[]>([
-    {
-      productId: '',
-      description: '',
-      quantity: '1',
-      unitPrice: '0',
-      discountPercent: '0',
-      taxRate: '0',
-      isTaxExempt: false,
-    },
-  ]);
+  const [lines, setLines] = useState<InvoiceLine[]>(draft?.items.map(toInvoiceLine) ?? [EMPTY_LINE]);
 
   const customersQ = useQuery({
     queryKey: ['customers-billing', activeOrg?.organizationId],
     queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100&status=active'),
-  });
-
-  const productsQ = useQuery({
-    queryKey: ['products-billing', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
   const [termsOpen, setTermsOpen] = useState(false);
@@ -114,15 +215,17 @@ export function CreateInvoicePage() {
   });
   const savedTerms = termsQ.data?.items ?? [];
 
-  const productsList = mergeCreated(productsQ.data?.items, extraProducts);
   const customersList = mergeCreated(customersQ.data?.items, extraCustomers);
-  const warehousesList = mergeCreated(warehousesQ.data, extraWarehouses);
+  const company = customersList.find((c) => c.id === customerId);
 
   const canAddCustomer = hasPermission('customers:create');
   const canAddProduct = hasPermission('products:create');
   const canAddWarehouse = hasPermission('warehouses:create');
 
-  const gstEnabled = Boolean(activeOrg?.gstRegistered);
+  const isExportDoc = saved?.docType === 'export_tax' || saved?.docType === 'export_proforma';
+  // Mirrors the server: no GST without a GSTIN, and export bills are zero-rated unless chosen.
+  const gstEnabled = canChargeGst(activeOrg) && (!isExportDoc || Boolean(saved?.gstApplicable));
+  const takesPayment = !NON_RECEIVABLE_DOCS.includes(saved?.docType ?? '');
   const isInterState = Boolean(
     gstEnabled &&
       activeOrg?.state &&
@@ -138,118 +241,57 @@ export function CreateInvoicePage() {
     }
   };
 
-  const applyProductToLine = (index: number, prod: Product) => {
+  const newLine = (item: SellableItem): InvoiceLine => ({
+    ...EMPTY_LINE,
+    key: item.key,
+    productId: item.productId,
+    variantId: item.variantId,
+    name: item.name,
+    unit: item.unit,
+    description: item.description ?? '',
+    hsnSac: item.hsnSac,
+    unitPrice: hasSellingPrice(item.sellingPrice) ? String(Number(item.sellingPrice)) : '',
+    gst: toGstChoice(item),
+  });
+
+  const setLineItem = (index: number, item: SellableItem | undefined) =>
     setLines((prev) =>
       prev.map((l, idx) =>
         idx === index
-          ? {
-              ...l,
-              productId: prod.id,
-              description: prod.description || '',
-              unitPrice: hasSellingPrice(prod.sellingPrice) ? String(Number(prod.sellingPrice)) : '',
-              taxRate: String(Number(prod.taxRate)),
-              isTaxExempt: prod.isTaxExempt ?? false,
-            }
+          ? { ...(item ? newLine(item) : EMPTY_LINE), quantity: l.quantity }
           : l,
       ),
     );
-  };
 
-  const handleProductSelect = (index: number, productId: string) => {
-    const prod = productsList.find((p) => p.id === productId);
-    if (!prod) {
-      setLines((prev) =>
-        prev.map((l, idx) =>
-          idx === index
-            ? { ...l, productId: '', description: '', unitPrice: '', taxRate: '0', isTaxExempt: false }
-            : l,
-        ),
-      );
-      return;
-    }
-    applyProductToLine(index, prod);
-  };
-
-  const addMatchedItem = (item: {
-    productId: string;
-    variantId?: string | null;
-    description?: string | null;
-    hsnSac?: string | null;
-    sellingPrice: string | null;
-    taxRate: string;
-    isTaxExempt: boolean;
-  }) => {
+  /** Adds a scanned item: one more of a line that already has it, else a new line. */
+  const addMatchedItem = (item: SellableItem) => {
     setLines((prev) => {
-      const existingIdx = prev.findIndex(
-        (l) => l.productId === item.productId && (l.variantId ?? null) === (item.variantId ?? null),
-      );
+      const existingIdx = prev.findIndex((l) => l.key === item.key);
       if (existingIdx >= 0) {
         return prev.map((l, i) =>
           i === existingIdx ? { ...l, quantity: String(Number(l.quantity || 0) + 1) } : l,
         );
       }
       const emptyIdx = prev.findIndex((l) => !l.productId);
-      const newLine: InvoiceLine = {
-        productId: item.productId,
-        variantId: item.variantId ?? null,
-        description: item.description || '',
-        hsnSac: item.hsnSac ?? null,
-        quantity: '1',
-        unitPrice: hasSellingPrice(item.sellingPrice) ? String(Number(item.sellingPrice)) : '',
-        discountPercent: '0',
-        taxRate: String(Number(item.taxRate)),
-        isTaxExempt: item.isTaxExempt,
-      };
-      if (emptyIdx >= 0) {
-        return prev.map((l, i) => (i === emptyIdx ? newLine : l));
-      }
-      return [...prev, newLine];
+      if (emptyIdx >= 0) return prev.map((l, i) => (i === emptyIdx ? newLine(item) : l));
+      return [...prev, newLine(item)];
     });
   };
 
   const lookupCode = async (rawCode: string) => {
-    const trimmed = rawCode.trim();
-    if (!trimmed) return;
-    const local = productsList.find(
-      (p) =>
-        p.barcode?.toLowerCase() === trimmed.toLowerCase() ||
-        p.sku.toLowerCase() === trimmed.toLowerCase(),
-    );
-    if (local) {
-      addMatchedItem({
-        productId: local.id,
-        description: local.description,
-        hsnSac: local.hsnSac,
-        sellingPrice: local.sellingPrice,
-        taxRate: local.taxRate,
-        isTaxExempt: local.isTaxExempt,
-      });
-      setBarcodeInput('');
-      return;
-    }
+    if (!rawCode.trim()) return;
     try {
-      const remote = await apiClient.get<{
-        productId: string;
-        variantId: string | null;
-        name: string;
-        hsnSac: string | null;
-        sellingPrice: string | null;
-        taxRate: string;
-        isTaxExempt: boolean;
-      }>(`/products/lookup?code=${encodeURIComponent(trimmed)}`);
-      addMatchedItem({
-        productId: remote.productId,
-        variantId: remote.variantId,
-        description: remote.name,
-        hsnSac: remote.hsnSac,
-        sellingPrice: remote.sellingPrice,
-        taxRate: remote.taxRate,
-        isTaxExempt: remote.isTaxExempt,
-      });
+      addMatchedItem(await findSellableItem(rawCode, warehouseId, sellable));
       setBarcodeInput('');
-    } catch {
-      showToast('error', 'Product not found', `No active product or variant matches "${trimmed}"`);
+    } catch (err) {
+      showToast('error', 'Product not found', apiErrorMessage(err));
     }
+  };
+
+  const changeWarehouse = (id: string) => {
+    setWarehouseId(id);
+    // A batch belongs to one warehouse.
+    setLines((prev) => prev.map((l) => ({ ...l, batchId: null })));
   };
 
   const handleBarcodeScan = async (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -313,67 +355,65 @@ export function CreateInvoicePage() {
     setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
   };
 
+  const calcInvoiceLine = (line: InvoiceLine) =>
+    calcLine({ ...line, taxRate: line.gst.taxRate, gstEnabled });
+
+  /** Explains why a line cannot be billed as typed, or returns null. */
+  const lineProblem = (line: InvoiceLine): string | null => {
+    if (!line.productId) return null;
+    const problem =
+      quantityProblem(line.quantity, line.unit) ??
+      discountProblem(line.discountType, line.discount, calcInvoiceLine(line).gross.toNumber());
+    if (problem) return problem;
+    if (sellableLoading || !selectedWarehouse) return null;
+    const stocked = sellable.find((s) => s.key === line.key);
+    if (!stocked) return `Not stocked in ${selectedWarehouse.name}`;
+    return Number(line.quantity) > Number(stocked.stock)
+      ? `Only ${formatNumber(stocked.stock, 3)} ${line.unit} available`
+      : null;
+  };
+
   // Preview calculation matching backend decimal logic
-  const preview = lines.reduce(
-    (acc, line) => {
-      const qty = new Decimal(line.quantity || 0);
-      const price = new Decimal(line.unitPrice || 0);
-      const discPct = new Decimal(line.discountPercent || 0);
-      const effTax = !gstEnabled || line.isTaxExempt ? new Decimal(0) : new Decimal(line.taxRate || 0);
-
-      const gross = qty.mul(price);
-      const disc = gross.mul(discPct).div(100);
-      const net = gross.minus(disc);
-
-      let taxable = net;
-      let tax = new Decimal(0);
-      if (effTax.gt(0)) {
-        if (taxInclusive) {
-          taxable = net.div(new Decimal(1).plus(effTax.div(100)));
-          tax = net.minus(taxable);
-        } else {
-          tax = taxable.mul(effTax).div(100);
-        }
-      }
-
-      return {
-        subtotal: acc.subtotal.plus(gross),
-        lineDiscount: acc.lineDiscount.plus(disc),
-        taxable: acc.taxable.plus(taxable),
-        tax: acc.tax.plus(tax),
-        total: acc.total.plus(taxable).plus(tax),
-      };
-    },
+  const preview = lines.map(calcInvoiceLine).reduce(
+    (acc, line) => ({
+      subtotal: acc.subtotal.plus(line.gross),
+      lineDiscount: acc.lineDiscount.plus(line.discount),
+      tax: acc.tax.plus(line.tax),
+      total: acc.total.plus(line.total),
+    }),
     {
       subtotal: new Decimal(0),
       lineDiscount: new Decimal(0),
-      taxable: new Decimal(0),
       tax: new Decimal(0),
       total: new Decimal(0),
     },
   );
 
-  const extraDiscDec = new Decimal(extraDiscount || 0);
-  const chargesTotal = new Decimal(shippingCharges || 0)
-    .plus(new Decimal(packagingCharges || 0))
-    .plus(new Decimal(additionalCharges || 0));
-  const grandTotal = Decimal.max(0, preview.total.minus(extraDiscDec).plus(chargesTotal));
+  const chargesTotal = toDecimal(shippingCharges)
+    .plus(toDecimal(packagingCharges))
+    .plus(toDecimal(additionalCharges));
+  const grandTotal = Decimal.max(
+    0,
+    preview.total.minus(toDecimal(extraDiscount)).plus(chargesTotal),
+  );
   const amountPaidNum =
-    paymentMode === 'full'
-      ? Number(grandTotal.toFixed(2))
-      : paymentMode === 'partial'
-        ? Number(partialAmount || 0)
-        : 0;
-  const balanceDue = Decimal.max(0, grandTotal.minus(new Decimal(amountPaidNum || 0)));
+    !takesPayment || paymentMode === 'credit'
+      ? 0
+      : paymentMode === 'full'
+        ? Number(grandTotal.toFixed(2))
+        : toDecimal(partialAmount).toNumber();
+  const balanceDue = takesPayment ? Decimal.max(0, grandTotal.minus(amountPaidNum)) : new Decimal(0);
 
   const saveMutation = useMutation({
-    mutationFn: (finalizeImmediately: boolean) => {
-      const validLines = lines.filter((l) => l.productId && Number(l.quantity) > 0);
-      if (validLines.length === 0) {
-        throw new Error('Add at least one product to the invoice');
+    mutationFn: async (finalizeImmediately: boolean) => {
+      const validLines = lines.filter((l) => l.productId);
+      if (validLines.length === 0) throw new FormError('Add at least one product to the invoice');
+      assertQuantities(validLines);
+      if (dueDate && dueDate < invoiceDate) {
+        throw new FormError('Due date cannot be before the invoice date');
       }
 
-      return apiClient.post<{ invoice: { id: string } }>('/sales/invoices', {
+      const payload = {
         customerId: customerId || null,
         walkInCustomerName: !customerId ? walkInCustomerName : undefined,
         warehouseId: warehouseId || undefined,
@@ -382,7 +422,6 @@ export function CreateInvoicePage() {
         customerPoNumber: customerPoNumber || undefined,
         paymentTerms: paymentTerms || undefined,
         placeOfSupply: placeOfSupply || undefined,
-        taxInclusive,
         discountAmount: Number(extraDiscount || 0),
         shippingCharges: Number(shippingCharges || 0),
         packagingCharges: Number(packagingCharges || 0),
@@ -390,53 +429,59 @@ export function CreateInvoicePage() {
         notes: notes || undefined,
         termsAndConditions: termsAndConditions || undefined,
         internalRemarks: internalRemarks || undefined,
+        ...signature.payload,
         finalizeImmediately,
         initialPayment:
           finalizeImmediately && amountPaidNum > 0
             ? {
-                amount: amountPaidNum,
+                // Without an amount the server settles its own total in full.
+                amount: paymentMode === 'full' ? undefined : amountPaidNum,
                 paymentMethod,
                 referenceNumber: paymentRef || undefined,
               }
             : undefined,
         items: validLines.map((l) => ({
           productId: l.productId,
-          variantId: l.variantId ?? null,
-          hsnSac: l.hsnSac ?? null,
+          variantId: l.variantId,
+          batchId: l.batchId,
+          hsnSac: l.hsnSac,
           description: l.description || undefined,
           quantity: Number(l.quantity),
           unitPrice: Number(l.unitPrice || 0),
-          discountPercent: Number(l.discountPercent || 0),
-          taxRate: Number(l.taxRate || 0),
-          isTaxExempt: l.isTaxExempt,
+          discountType: l.discountType,
+          discountPercent: l.discountType === 'percent' ? Number(l.discount || 0) : 0,
+          discountAmount: l.discountType === 'amount' ? Number(l.discount || 0) : 0,
+          gstType: l.gst.gstType,
+          taxRate: Number(l.gst.taxRate),
         })),
-      });
+      };
+      return saved
+        ? apiClient.put<{ invoice: { id: string } }>(`/sales/invoices/${saved.id}`, payload)
+        : apiClient.post<{ invoice: { id: string } }>('/sales/invoices', payload);
     },
     onSuccess: (res, finalizeImmediately) => {
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
       showToast('success', finalizeImmediately ? 'Invoice finalized' : 'Draft invoice saved');
       navigate(`/sales/invoices/${res.invoice.id}`);
     },
-    onError: (err) => {
-      const msg = apiErrorMessage(err) ?? (err as Error).message;
-      showToast('error', 'Could not create invoice', msg);
-    },
+    onError: (err) => showToast('error', 'Could not save invoice', apiErrorMessage(err)),
   });
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Create Sales Invoice"
+        title={saved ? `Edit Draft ${saved.invoiceNumber}` : 'Create Sales Invoice'}
         subtitle="Fast billing with automatic GST calculation and atomic stock updates"
       />
 
       <Card className="p-5 space-y-5">
+        {!canChargeGst(activeOrg) && <BusinessGstinSetup />}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <Select
-            label="Customer"
+            label="Company"
             value={customerId}
             onChange={(e) => handleCustomerChange(e.target.value)}
-            addNewLabel="Add New Customer"
+            addNewLabel="Add New Company"
             onAddNew={
               canAddCustomer
                 ? (q) => {
@@ -446,7 +491,10 @@ export function CreateInvoicePage() {
                 : undefined
             }
           >
-            <option value="">Walk-in Customer</option>
+            <option value="">Select Company</option>
+            {saved?.customerId && !customersList.some((c) => c.id === saved.customerId) && (
+              <option value={saved.customerId}>{saved.customerNameSnapshot}</option>
+            )}
             {customersList.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name} {c.phone ? `(${c.phone})` : ''}
@@ -456,7 +504,7 @@ export function CreateInvoicePage() {
 
           {!customerId && (
             <Input
-              label="Walk-in Name"
+              label="Buyer Name (No Company)"
               value={walkInCustomerName}
               onChange={(e) => setWalkInCustomerName(e.target.value)}
             />
@@ -465,7 +513,7 @@ export function CreateInvoicePage() {
           <Select
             label="Dispatch Warehouse"
             value={warehouseId}
-            onChange={(e) => setWarehouseId(e.target.value)}
+            onChange={(e) => changeWarehouse(e.target.value)}
             addNewLabel="Add New Warehouse"
             onAddNew={
               canAddWarehouse
@@ -476,10 +524,9 @@ export function CreateInvoicePage() {
                 : undefined
             }
           >
-            <option value="">Default Warehouse</option>
-            {warehousesList.map((w) => (
+            {warehouses.map((w) => (
               <option key={w.id} value={w.id}>
-                {w.name} ({w.code}){w.isShared ? ' [Shared]' : ''}
+                {warehouseLabel(w)}
               </option>
             ))}
           </Select>
@@ -488,16 +535,21 @@ export function CreateInvoicePage() {
             label="Invoice Date"
             type="date"
             value={invoiceDate}
-            onChange={(e) => setInvoiceDate(e.target.value)}
+            onChange={(e) => {
+              setInvoiceDate(e.target.value);
+              setDueDate((due) => clampEndDate(due, e.target.value));
+            }}
           />
           <Input
             label="Due Date"
             type="date"
+            min={invoiceDate}
+            error={dueDate && dueDate < invoiceDate ? 'Before the invoice date' : undefined}
             value={dueDate}
             onChange={(e) => setDueDate(e.target.value)}
           />
           <Input
-            label="Customer PO / Ref #"
+            label="Company PO / Ref #"
             placeholder="Optional PO #"
             value={customerPoNumber}
             onChange={(e) => setCustomerPoNumber(e.target.value)}
@@ -516,10 +568,30 @@ export function CreateInvoicePage() {
                 ? isInterState
                   ? 'Inter-state supply: IGST applies'
                   : 'Intra-state supply: CGST + SGST applies'
-                : 'GST not enabled on business profile'
+                : 'Printed on the bill'
             }
           />
         </div>
+
+        {company && (
+          <div className="flex items-center gap-3 p-3 rounded-md border border-line">
+            {company.logoUrl && (
+              <img
+                src={resolveImageUrl(company.logoUrl)}
+                alt={`${company.name} logo`}
+                className="h-12 w-24 shrink-0 object-contain"
+              />
+            )}
+            <div className="min-w-0 text-xs text-ink-secondary">
+              <p className="text-sm font-semibold text-ink">{company.name}</p>
+              <p>
+                {[company.gstin && `GSTIN: ${company.gstin}`, company.phone, company.email, company.billingAddress]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-surface-bg p-3 rounded-md border border-line">
           <div className="flex items-center gap-2 flex-1 max-w-lg">
@@ -539,14 +611,6 @@ export function CreateInvoicePage() {
               Camera
             </Button>
           </div>
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-ink cursor-pointer">
-            <input
-              type="checkbox"
-              checked={taxInclusive}
-              onChange={(e) => setTaxInclusive(e.target.checked)}
-            />
-            Prices are tax-inclusive
-          </label>
         </div>
 
         <div className="overflow-x-auto border border-line rounded-md">
@@ -556,21 +620,17 @@ export function CreateInvoicePage() {
                 <th className="p-2.5 min-w-[230px]">Product</th>
                 <th className="p-2.5 w-24">Qty</th>
                 <th className="p-2.5 w-28">Rate</th>
-                <th className="p-2.5 w-24">Disc %</th>
-                <th className="p-2.5 w-24">Tax %</th>
+                <th className="p-2.5 w-32">Discount</th>
+                {gstEnabled && <th className="p-2.5 w-40">GST %</th>}
                 <th className="p-2.5 w-28 text-right">Amount</th>
                 <th className="p-2.5 w-10"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {lines.map((line, idx) => {
-                const prod = productsList.find((p) => p.id === line.productId);
-                const qty = new Decimal(line.quantity || 0);
-                const price = new Decimal(line.unitPrice || 0);
-                const discPct = new Decimal(line.discountPercent || 0);
-                const effTax = !gstEnabled || line.isTaxExempt ? new Decimal(0) : new Decimal(line.taxRate || 0);
-                const net = qty.mul(price).mul(new Decimal(1).minus(discPct.div(100)));
-                const lineTotal = taxInclusive ? net : net.plus(net.mul(effTax).div(100));
+                const stocked = sellable.find((s) => s.key === line.key);
+                const problem = lineProblem(line);
+                const itemLabel = line.name || `line ${idx + 1}`;
 
                 return (
                   <tr key={idx}>
@@ -578,8 +638,8 @@ export function CreateInvoicePage() {
                       <Select
                         searchable
                         aria-label={`Product line ${idx + 1}`}
-                        value={line.productId}
-                        onChange={(e) => handleProductSelect(idx, e.target.value)}
+                        value={line.key}
+                        onChange={(e) => setLineItem(idx, sellable.find((s) => s.key === e.target.value))}
                         addNewLabel="Add New Product"
                         onAddNew={
                           canAddProduct
@@ -592,26 +652,30 @@ export function CreateInvoicePage() {
                         }
                       >
                         <option value="">Select Product</option>
-                        {productsList.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} ({p.sku}) | Stock: {formatNumber(p.currentStock)} {p.unitShortName}
+                        {line.key && !stocked && <option value={line.key}>{line.name}</option>}
+                        {sellable.map((p) => (
+                          <option key={p.key} value={p.key}>
+                            {p.name} ({p.sku}) | Stock: {formatNumber(p.stock, 3)} {p.unit}
                           </option>
                         ))}
                       </Select>
-                      {prod && (
-                        <p className="text-[11px] text-ink-secondary mt-1">
-                          Available: {formatNumber(prod.currentStock)} {prod.unitShortName}
-                        </p>
+                      {problem ? (
+                        <p className="text-[11px] text-status-errorText mt-1">{problem}</p>
+                      ) : (
+                        stocked && (
+                          <p className="text-[11px] text-ink-secondary mt-1">
+                            Available: {formatNumber(stocked.stock, 3)} {stocked.unit}
+                          </p>
+                        )
                       )}
                     </td>
                     <td className="p-2 align-top">
                       <input
-                        type="number"
-                        min="0.01"
-                        step="0.01"
+                        {...quantityInputProps(line.unit)}
+                        aria-label={`Quantity for ${itemLabel}`}
                         value={line.quantity}
                         onChange={(e) => updateLine(idx, { quantity: e.target.value })}
-                        className="w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
+                        className={CELL_INPUT}
                       />
                     </td>
                     <td className="p-2 align-top">
@@ -619,42 +683,39 @@ export function CreateInvoicePage() {
                         type="number"
                         min="0"
                         step="0.01"
-                        placeholder="Enter rate"
+                        placeholder="Rate"
+                        aria-label={`Rate for ${itemLabel}`}
                         value={line.unitPrice}
                         onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
-                        className="w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
+                        className={CELL_INPUT}
                       />
                     </td>
                     <td className="p-2 align-top">
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.01"
-                        value={line.discountPercent}
-                        onChange={(e) => updateLine(idx, { discountPercent: e.target.value })}
-                        className="w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
+                      <DiscountInput
+                        type={line.discountType}
+                        value={line.discount}
+                        itemLabel={itemLabel}
+                        onChange={(patch) => updateLine(idx, patch)}
                       />
                     </td>
-                    <td className="p-2 align-top">
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.01"
-                        disabled={!gstEnabled || line.isTaxExempt}
-                        value={line.isTaxExempt ? '0' : line.taxRate}
-                        onChange={(e) => updateLine(idx, { taxRate: e.target.value })}
-                        className="w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand disabled:bg-surface-subtle disabled:text-ink-secondary disabled:cursor-not-allowed"
-                      />
-                    </td>
+                    {gstEnabled && (
+                      <td className="p-2 align-top">
+                        <GstSelect
+                          size="sm"
+                          aria-label={`GST for ${itemLabel}`}
+                          value={line.gst}
+                          onChange={(gst) => updateLine(idx, { gst })}
+                        />
+                      </td>
+                    )}
                     <td className="p-2 align-top text-right text-sm font-medium pt-3.5">
-                      {formatCurrency(lineTotal.toFixed(2), currency)}
+                      {formatCurrency(calcInvoiceLine(line).total.toFixed(2), currency)}
                     </td>
                     <td className="p-2 align-top text-center pt-3">
                       {lines.length > 1 && (
                         <button
                           type="button"
+                          aria-label={`Remove ${itemLabel}`}
                           onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
                           className="text-ink-muted hover:text-status-errorText"
                         >
@@ -673,20 +734,7 @@ export function CreateInvoicePage() {
           type="button"
           variant="secondary"
           size="sm"
-          onClick={() =>
-            setLines((prev) => [
-              ...prev,
-              {
-                productId: '',
-                description: '',
-                quantity: '1',
-                unitPrice: '0',
-                discountPercent: '0',
-                taxRate: '0',
-                isTaxExempt: false,
-              },
-            ])
-          }
+          onClick={() => setLines((prev) => [...prev, EMPTY_LINE])}
         >
           <Plus className="h-3.5 w-3.5" />
           Add Item
@@ -694,55 +742,59 @@ export function CreateInvoicePage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-3 border-t border-line">
           <div className="space-y-4">
-            <div className="p-4 bg-surface-bg border border-line rounded-md space-y-3">
-              <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
-                Payment Details (on Finalize)
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <Select
-                  label="Payment Status"
-                  value={paymentMode}
-                  onChange={(e) => setPaymentMode(e.target.value as typeof paymentMode)}
-                >
-                  <option value="full">Full Payment</option>
-                  <option value="partial">Partial Payment</option>
-                  <option value="credit">Credit / Unpaid</option>
-                </Select>
-
-                {paymentMode !== 'credit' && (
+            {takesPayment && (
+              <div className="p-4 bg-surface-bg border border-line rounded-md space-y-3">
+                <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
+                  Payment Details (on Finalize)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <Select
-                    label="Method"
-                    value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}
+                    label="Payment Status"
+                    value={paymentMode}
+                    onChange={(e) => setPaymentMode(e.target.value as typeof paymentMode)}
                   >
-                    <option value="cash">Cash</option>
-                    <option value="upi">UPI</option>
-                    <option value="card">Card</option>
-                    <option value="bank_transfer">Bank Transfer</option>
+                    <option value="full">Full Payment</option>
+                    <option value="partial">Partial Payment</option>
+                    <option value="credit">Credit / Unpaid</option>
                   </Select>
-                )}
 
-                {paymentMode === 'partial' && (
-                  <Input
-                    label="Amount Received"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={partialAmount}
-                    onChange={(e) => setPartialAmount(e.target.value)}
-                  />
-                )}
+                  {paymentMode !== 'credit' && (
+                    <Select
+                      label="Method"
+                      value={paymentMethod}
+                      onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}
+                    >
+                      <option value="cash">Cash</option>
+                      <option value="upi">UPI</option>
+                      <option value="card">Card</option>
+                      <option value="bank_transfer">Bank Transfer</option>
+                    </Select>
+                  )}
 
-                {paymentMode !== 'credit' && (
-                  <Input
-                    label="Reference #"
-                    value={paymentRef}
-                    onChange={(e) => setPaymentRef(e.target.value)}
-                    placeholder="UPI / Txn ID"
-                  />
-                )}
+                  {paymentMode === 'partial' && (
+                    <Input
+                      label="Amount Received"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={partialAmount}
+                      onChange={(e) => setPartialAmount(e.target.value)}
+                    />
+                  )}
+
+                  {paymentMode !== 'credit' && (
+                    <Input
+                      label="Reference #"
+                      value={paymentRef}
+                      onChange={(e) => setPaymentRef(e.target.value)}
+                      placeholder="UPI / Txn ID"
+                    />
+                  )}
+                </div>
               </div>
-            </div>
+            )}
+
+            <SignatureSection signature={signature} />
 
             <Textarea
               label="Invoice Notes"
@@ -869,7 +921,7 @@ export function CreateInvoicePage() {
                 onClick={() => saveMutation.mutate(false)}
                 isLoading={saveMutation.isPending}
               >
-                Save as Draft
+                {saved ? 'Save Draft' : 'Save as Draft'}
               </Button>
               <Button
                 onClick={() => saveMutation.mutate(true)}
@@ -919,6 +971,7 @@ export function CreateInvoicePage() {
       <QuickAddCustomerModal
         open={custQuickOpen}
         onClose={() => setCustQuickOpen(false)}
+        variant="company"
         initialName={custInitialName}
         onCreated={(cust) => {
           setExtraCustomers((p) => [...p, cust]);
@@ -929,10 +982,7 @@ export function CreateInvoicePage() {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setWarehouseId(wh.id);
-        }}
+        onCreated={addWarehouse}
       />
       <QuickAddProductModal
         open={prodQuickOpen}
@@ -942,19 +992,9 @@ export function CreateInvoicePage() {
         }}
         initialName={prodInitialName}
         onCreated={(prod) => {
-          setExtraProducts((p) => [...p, prod]);
-          if (pendingProdLineIdx !== null) {
-            applyProductToLine(pendingProdLineIdx, prod);
-          } else {
-            addMatchedItem({
-              productId: prod.id,
-              description: prod.description,
-              hsnSac: prod.hsnSac,
-              sellingPrice: prod.sellingPrice,
-              taxRate: prod.taxRate,
-              isTaxExempt: prod.isTaxExempt,
-            });
-          }
+          const [item] = toSellableItems(prod);
+          if (pendingProdLineIdx !== null) setLineItem(pendingProdLineIdx, item);
+          else addMatchedItem(item);
           setPendingProdLineIdx(null);
         }}
       />

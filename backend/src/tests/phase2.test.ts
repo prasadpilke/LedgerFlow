@@ -427,19 +427,25 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
     expect(whRep.status).toBe(200);
     expect(deadRep.status).toBe(200);
 
-    // Optional sellingPrice & preferredSupplierId support
-    const flexProdRes = await agent.post('/api/v1/products').send({
+    // Selling price is required, purchase price is optional
+    const flexProduct = {
       name: 'Flexible Rate Cable',
       sku: 'FLEX-CABLE-01',
       unitId,
       preferredSupplierId: supplierId,
-      purchasePrice: 120,
-      sellingPrice: '',
+      purchasePrice: '',
       taxRate: 18,
       openingStock: 10,
-    });
+    };
+    for (const sellingPrice of ['', 0, undefined]) {
+      const res = await agent.post('/api/v1/products').send({ ...flexProduct, sellingPrice });
+      expect(res.status).toBe(422);
+    }
+    const flexProdRes = await agent
+      .post('/api/v1/products')
+      .send({ ...flexProduct, sellingPrice: 175 });
     expect(flexProdRes.status).toBe(201);
-    expect(flexProdRes.body.data.sellingPrice).toBeNull();
+    expect(Number(flexProdRes.body.data.purchasePrice)).toBe(0);
     expect(flexProdRes.body.data.preferredSupplierId).toBe(supplierId);
 
     const flexInvRes = await agent.post('/api/v1/sales/invoices').send({

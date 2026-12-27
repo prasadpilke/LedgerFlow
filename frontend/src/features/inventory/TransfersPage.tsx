@@ -17,6 +17,7 @@ import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Product, Warehouse } from '../../types/api';
 import { formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertLineQuantities, quantityInputProps } from '../../utils/unitPrecision';
 
 interface TransferRow {
   id: string;
@@ -98,12 +99,15 @@ export function TransfersPage() {
   const productsQ = useQuery({
     queryKey: ['products-lookup-transfer'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=200&status=active'),
+    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
+  const products = mergeCreated(productsQ.data?.items, extraProducts);
+
   const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/transfers', {
+    mutationFn: async () => {
+      assertLineQuantities(lines, products);
+      return apiClient.post('/transfers', {
         fromWarehouseId,
         toWarehouseId,
         dispatchImmediately,
@@ -111,7 +115,8 @@ export function TransfersPage() {
         items: lines
           .filter((l) => l.productId && Number(l.quantity) > 0)
           .map((l) => ({ productId: l.productId, quantity: Number(l.quantity) })),
-      }),
+      });
+    },
     onSuccess: () => {
       syncEntity(qc, 'transfers', { businessId: activeOrg?.organizationId });
       setCreateOpen(false);
@@ -204,7 +209,6 @@ export function TransfersPage() {
   ];
 
   const warehouses = warehousesQ.data ?? [];
-  const products = productsQ.data?.items ?? [];
 
   return (
     <div className="space-y-5">
@@ -342,7 +346,7 @@ export function TransfersPage() {
                     }
                   >
                     <option value="">Select product...</option>
-                    {mergeCreated(products, extraProducts).map((prod) => (
+                    {products.map((prod) => (
                       <option key={prod.id} value={prod.id}>
                         {prod.name} ({prod.sku}) | Stock: {prod.currentStock}
                       </option>
@@ -351,9 +355,7 @@ export function TransfersPage() {
                 </div>
                 <div className="col-span-3">
                   <Input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
+                    {...quantityInputProps(products.find((p) => p.id === line.productId)?.unitShortName)}
                     value={line.quantity}
                     onChange={(e) =>
                       setLines((p) =>

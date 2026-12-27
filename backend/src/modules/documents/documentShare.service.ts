@@ -21,6 +21,11 @@ import {
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import type { PermissionCode } from '../organizations/constants.js';
 import { salesDocPermission } from '../sales/docTypeAccess.js';
+import { canChargeGst } from '../../utils/gst.js';
+import {
+  documentSignatory,
+  type DocumentSignatory,
+} from '../businessImages/businessImage.service.js';
 import { AppError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
 
 export const SHARE_DOCUMENT_TYPES = [
@@ -55,7 +60,6 @@ export interface PublicSharedDocument {
   currencyCode: string;
   gstApplicable: boolean;
   isInterState: boolean;
-  taxInclusive: boolean;
   business: {
     name: string;
     gstRegistered: boolean;
@@ -73,7 +77,11 @@ export interface PublicSharedDocument {
     gstin: string | null;
     address: string | null;
     placeOfSupply: string | null;
+    email?: string | null;
+    logoUrl?: string | null;
   };
+  signatory?: DocumentSignatory | null;
+  ewayBillNumber?: string | null;
   items: Array<{
     name: string;
     sku: string;
@@ -347,6 +355,10 @@ export class DocumentShareService {
           bankDetails: invoiceSettings.bankDetails,
           defaultPaymentTerms: invoiceSettings.defaultPaymentTerms,
           footerText: invoiceSettings.footerText,
+          showSignature: invoiceSettings.showSignature,
+          signatureLabel: invoiceSettings.signatureLabel,
+          signatureImageUrl: invoiceSettings.signatureImageUrl,
+          stampImageUrl: invoiceSettings.stampImageUrl,
         })
         .from(invoiceSettings)
         .where(eq(invoiceSettings.organizationId, tokenRow.organizationId))
@@ -359,7 +371,7 @@ export class DocumentShareService {
       const businessInfo = {
         name: org.name,
         gstRegistered: org.gstRegistered,
-        gstin: org.gstRegistered && settings?.showBusinessGstin !== false ? org.gstin : null,
+        gstin: canChargeGst(org) && settings?.showBusinessGstin !== false ? org.gstin : null,
         address: settings?.showBusinessAddress !== false ? addressParts || null : null,
         phone: org.phone,
         email: org.email,
@@ -405,9 +417,11 @@ export class DocumentShareService {
           currencyCode: inv.currencyCode || org.currency || 'INR',
           gstApplicable: inv.gstApplicable,
           isInterState: inv.isInterState,
-          taxInclusive: inv.taxInclusive,
           business: {
             ...businessInfo,
+            // A Non-GST bill carries no GSTIN. Export bills are zero-rated but still need it.
+            gstin:
+              inv.gstApplicable || inv.docType.startsWith('export') ? businessInfo.gstin : null,
             termsAndConditions: inv.termsAndConditions || businessInfo.termsAndConditions,
           },
           customer: {
@@ -416,7 +430,11 @@ export class DocumentShareService {
             gstin: inv.customerGstinSnapshot,
             address: inv.billingAddressSnapshot,
             placeOfSupply: inv.placeOfSupply || org.state,
+            email: inv.customerEmailSnapshot,
+            logoUrl: inv.customerLogoUrl,
           },
+          signatory: documentSignatory(inv, settings),
+          ewayBillNumber: inv.ewayBillNumber,
           items: lines.map((it) => ({
             name: it.productNameSnapshot,
             sku: it.skuSnapshot,
@@ -458,6 +476,8 @@ export class DocumentShareService {
             custPhone: customers.phone,
             custGstin: customers.gstin,
             custAddr: customers.billingAddress,
+            custEmail: customers.email,
+            custLogo: customers.logoUrl,
           })
           .from(quotations)
           .leftJoin(customers, eq(customers.id, quotations.customerId))
@@ -491,9 +511,9 @@ export class DocumentShareService {
           currencyCode: org.currency || 'INR',
           gstApplicable: qRow.q.gstApplicable,
           isInterState: qRow.q.isInterState,
-          taxInclusive: qRow.q.taxInclusive,
           business: {
             ...businessInfo,
+            gstin: qRow.q.gstApplicable ? businessInfo.gstin : null,
             termsAndConditions: qRow.q.termsAndConditions || businessInfo.termsAndConditions,
           },
           customer: {
@@ -502,7 +522,10 @@ export class DocumentShareService {
             gstin: qRow.custGstin,
             address: qRow.custAddr,
             placeOfSupply: qRow.q.placeOfSupply || org.state,
+            email: qRow.custEmail,
+            logoUrl: qRow.custLogo,
           },
+          signatory: documentSignatory(qRow.q, settings),
           items: lines.map((it) => ({
             name: it.productNameSnapshot,
             sku: it.skuSnapshot,
@@ -577,7 +600,6 @@ export class DocumentShareService {
           currencyCode: org.currency || 'INR',
           gstApplicable: Number(soRow.so.taxAmount) > 0,
           isInterState: false,
-          taxInclusive: false,
           business: businessInfo,
           customer: {
             name: soRow.so.customerNameSnapshot,
@@ -681,7 +703,6 @@ export class DocumentShareService {
           currencyCode: cnRow.currencyCode || org.currency || 'INR',
           gstApplicable: cnRow.gstApplicable,
           isInterState: cnRow.isInterState,
-          taxInclusive: false,
           business: businessInfo,
           customer: {
             name: cnRow.custName,
@@ -777,7 +798,6 @@ export class DocumentShareService {
           currencyCode: srRow.currencyCode || org.currency || 'INR',
           gstApplicable: srRow.gstApplicable,
           isInterState: srRow.isInterState,
-          taxInclusive: false,
           business: businessInfo,
           customer: {
             name: srRow.custName,
@@ -868,7 +888,6 @@ export class DocumentShareService {
         currencyCode: org.currency || 'INR',
         gstApplicable: false,
         isInterState: false,
-        taxInclusive: false,
         business: businessInfo,
         customer: {
           name: payRow.custName || 'Walk-in Customer',

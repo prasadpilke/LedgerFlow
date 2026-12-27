@@ -12,7 +12,17 @@ const createRecurringSchema = z.object({
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   autoFinalize: z.boolean().optional().default(true),
-  templatePayload: z.record(z.unknown()),
+  templatePayload: z
+    .object({
+      items: z
+        .array(
+          z
+            .object({ productId: z.string().uuid(), quantity: z.coerce.number().positive() })
+            .passthrough(),
+        )
+        .min(1),
+    })
+    .passthrough(),
 });
 
 const createJobWorkSchema = z.object({

@@ -7,13 +7,18 @@ import { ComplianceService } from './compliance.service.js';
 
 const createEwaySchema = z.object({
   salesInvoiceId: z.string().uuid(),
-  ewayBillNumber: z.string().trim().max(80).optional(),
+  ewayBillNumber: z
+    .string()
+    .trim()
+    .regex(/^\d{12}$/, 'E-way bill number must be 12 digits')
+    .optional(),
   transporterName: z.string().trim().max(160).optional(),
   transporterId: z.string().trim().max(40).optional(),
   vehicleNumber: z.string().trim().max(40).optional(),
   distanceKm: z.coerce.number().int().min(0).max(10000).default(50),
   transportMode: z.enum(['road', 'rail', 'air', 'ship']).default('road'),
-  supplyType: z.string().trim().max(30).optional(),
+  toPincode: z.string().trim().max(10).optional(),
+  toState: z.string().trim().max(100).optional(),
   validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
 

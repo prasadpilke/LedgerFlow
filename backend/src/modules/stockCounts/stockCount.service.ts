@@ -6,6 +6,7 @@ import {
   stockBalances,
   stockCountItems,
   stockCounts,
+  units,
   warehouses,
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
@@ -15,6 +16,7 @@ import { dec, getFinancialYear, round4, todayIsoDate } from '../../utils/money.j
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { assertProductQuantities } from '../products/productAccess.js';
 
 export class StockCountService {
   private readonly inventoryService: InventoryService;
@@ -86,6 +88,7 @@ export class StockCountService {
         productId: stockCountItems.productId,
         productName: products.name,
         sku: products.sku,
+        unitShortName: units.shortName,
         variantId: stockCountItems.variantId,
         variantName: productVariants.name,
         expectedQuantity: stockCountItems.expectedQuantity,
@@ -95,6 +98,7 @@ export class StockCountService {
       })
       .from(stockCountItems)
       .innerJoin(products, eq(products.id, stockCountItems.productId))
+      .innerJoin(units, eq(units.id, products.unitId))
       .leftJoin(productVariants, eq(productVariants.id, stockCountItems.variantId))
       .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.stockCountId, countId)));
 
@@ -225,6 +229,16 @@ export class StockCountService {
         .from(stockCountItems)
         .where(and(eq(stockCountItems.organizationId, organizationId), eq(stockCountItems.stockCountId, countId)));
       const itemMap = new Map(existingItems.map((i) => [i.id, i]));
+
+      await assertProductQuantities(
+        tx,
+        organizationId,
+        entries.flatMap((entry) => {
+          const item = itemMap.get(entry.itemId);
+          return item ? [{ productId: item.productId, quantity: entry.countedQuantity }] : [];
+        }),
+        { allowZero: true },
+      );
 
       for (const entry of entries) {
         const existing = itemMap.get(entry.itemId);

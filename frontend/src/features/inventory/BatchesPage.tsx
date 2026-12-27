@@ -9,12 +9,14 @@ import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, ProductBatch, Product, Warehouse } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertLineQuantities, quantityInputProps } from '../../utils/unitPrecision';
 
 export function BatchesPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -34,10 +36,14 @@ export function BatchesPage() {
   const [whQuickOpen, setWhQuickOpen] = useState(false);
   const [whInitialName, setWhInitialName] = useState('');
   const [extraProducts, setExtraProducts] = useState<Product[]>([]);
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
+  const {
+    warehouses: stockWarehouses,
+    warehouseId: batchWarehouseId,
+    setWarehouseId: setBatchWarehouseId,
+    addWarehouse,
+  } = useWarehouseChoice('stock', createOpen);
   const [form, setForm] = useState({
     productId: '',
-    warehouseId: '',
     batchNumber: '',
     manufacturingDate: '',
     expiryDate: '',
@@ -67,27 +73,30 @@ export function BatchesPage() {
   const productsQ = useQuery({
     queryKey: ['products-lookup-batches'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=200&status=active'),
+    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
+  const batchProducts = mergeCreated(productsQ.data?.items, extraProducts);
+
   const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/inventory/batches', {
+    mutationFn: async () => {
+      assertLineQuantities([form], batchProducts, { allowZero: true });
+      return apiClient.post('/inventory/batches', {
         productId: form.productId,
-        warehouseId: form.warehouseId || undefined,
+        warehouseId: batchWarehouseId || undefined,
         batchNumber: form.batchNumber,
         manufacturingDate: form.manufacturingDate || null,
         expiryDate: form.expiryDate || null,
         costPrice: form.costPrice ? Number(form.costPrice) : undefined,
         quantity: Number(form.quantity),
-      }),
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['batches'] });
       qc.invalidateQueries({ queryKey: ['products'] });
       setCreateOpen(false);
       setForm({
         productId: '',
-        warehouseId: '',
         batchNumber: '',
         manufacturingDate: '',
         expiryDate: '',
@@ -120,7 +129,7 @@ export function BatchesPage() {
         </div>
       ),
     },
-    { key: 'warehouseName', header: 'Warehouse', render: (b) => b.warehouseName || 'Default' },
+    { key: 'warehouseName', header: 'Warehouse', render: (b) => b.warehouseName },
     {
       key: 'expiryDate',
       header: 'Expiry Date',
@@ -239,7 +248,7 @@ export function BatchesPage() {
             }
           >
             <option value="">Select product...</option>
-            {mergeCreated(productsQ.data?.items, extraProducts).map((pr) => (
+            {batchProducts.map((pr) => (
               <option key={pr.id} value={pr.id}>
                 {pr.name} ({pr.sku})
               </option>
@@ -249,8 +258,8 @@ export function BatchesPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Select
               label="Warehouse"
-              value={form.warehouseId}
-              onChange={(e) => setForm((p) => ({ ...p, warehouseId: e.target.value }))}
+              value={batchWarehouseId}
+              onChange={(e) => setBatchWarehouseId(e.target.value)}
               addNewLabel="Add New Warehouse"
               onAddNew={
                 hasPermission('warehouses:create')
@@ -261,10 +270,9 @@ export function BatchesPage() {
                   : undefined
               }
             >
-              <option value="">Default Warehouse</option>
-              {mergeCreated(warehousesQ.data, extraWarehouses).map((w) => (
+              {stockWarehouses.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.name}
+                  {warehouseLabel(w)}
                 </option>
               ))}
             </Select>
@@ -294,9 +302,10 @@ export function BatchesPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Input
               label="Opening Qty"
-              type="number"
-              min="0"
-              step="0.01"
+              {...quantityInputProps(
+                batchProducts.find((p) => p.id === form.productId)?.unitShortName,
+                { allowZero: true },
+              )}
               required
               value={form.quantity}
               onChange={(e) => setForm((p) => ({ ...p, quantity: e.target.value }))}
@@ -336,10 +345,7 @@ export function BatchesPage() {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setForm((prev) => ({ ...prev, warehouseId: wh.id }));
-        }}
+        onCreated={addWarehouse}
       />
     </div>
   );

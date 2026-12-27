@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
 import { Decimal } from 'decimal.js';
 import {
   businessInventories,
@@ -20,7 +20,11 @@ import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
 import { dec, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
-import { accessibleProductFilter, assertProductsAccessible } from '../products/productAccess.js';
+import {
+  accessibleProductFilter,
+  assertProductQuantities,
+  assertProductsAccessible,
+} from '../products/productAccess.js';
 
 export type MovementType =
   | 'opening_stock'
@@ -158,6 +162,120 @@ export class InventoryService {
       throw new BadRequestError('Selected warehouse is inactive');
     }
     return { ...owned, accessMode: 'read_write' as const };
+  }
+
+  /**
+   * Warehouses a sale may draw from. The business's own warehouse stands alone; a shared one is
+   * backed by the Main Warehouse, so both linked inventories can be sold together.
+   */
+  async getSellableWarehouseIds(
+    tx: AppDb,
+    organizationId: string,
+    warehouseId: string,
+  ): Promise<string[]> {
+    const linked = await tx
+      .select({
+        id: warehouses.id,
+        ownerOrgId: warehouses.organizationId,
+        accessMode: businessInventories.accessMode,
+      })
+      .from(businessInventories)
+      .innerJoin(warehouses, eq(warehouses.id, businessInventories.inventoryId))
+      .where(and(eq(businessInventories.businessId, organizationId), eq(warehouses.isActive, true)))
+      .orderBy(desc(businessInventories.isDefault), asc(businessInventories.createdAt));
+
+    const selected = linked.find((w) => w.id === warehouseId);
+    if (!selected || selected.ownerOrgId === organizationId) return [warehouseId];
+    const main = linked.find(
+      (w) => w.ownerOrgId === organizationId && w.accessMode !== 'read_only',
+    );
+    return main ? [warehouseId, main.id] : [warehouseId];
+  }
+
+  /** Deducts a sold quantity from the given warehouses in order, splitting it when needed. */
+  async dispatchInTx(
+    tx: AppDb,
+    warehouseIds: string[],
+    input: Omit<StockChangeInput, 'warehouseId' | 'quantityDelta' | 'movementType'> & {
+      quantity: string | number | Decimal;
+    },
+  ): Promise<void> {
+    const { quantity, ...movement } = input;
+    const deduct = (warehouseId: string, qty: Decimal) =>
+      this.recordMovementInTx(tx, {
+        ...movement,
+        warehouseId,
+        movementType: 'sales_dispatched',
+        quantityDelta: qty.negated(),
+      });
+
+    if (warehouseIds.length === 1) {
+      await deduct(warehouseIds[0], dec(quantity));
+      return;
+    }
+
+    if (input.batchId) {
+      const [batch] = await tx
+        .select({ warehouseId: productBatches.warehouseId })
+        .from(productBatches)
+        .where(
+          and(eq(productBatches.id, input.batchId), inArray(productBatches.warehouseId, warehouseIds)),
+        )
+        .limit(1);
+      if (!batch) throw new NotFoundError('Selected product batch was not found');
+      await deduct(batch.warehouseId, dec(quantity));
+      return;
+    }
+
+    const balances = await tx
+      .select({ warehouseId: stockBalances.warehouseId, quantity: stockBalances.quantity })
+      .from(stockBalances)
+      .where(
+        and(
+          eq(stockBalances.productId, input.productId),
+          input.variantId
+            ? eq(stockBalances.variantId, input.variantId)
+            : isNull(stockBalances.variantId),
+          inArray(stockBalances.warehouseId, warehouseIds),
+        ),
+      )
+      .orderBy(asc(stockBalances.id))
+      .for('update');
+    const availableIn = (id: string) =>
+      Decimal.max(0, dec(balances.find((b) => b.warehouseId === id)?.quantity));
+
+    let remaining = dec(quantity);
+    const parts = warehouseIds.map((id) => {
+      const take = Decimal.min(availableIn(id), remaining);
+      remaining = remaining.minus(take);
+      return { id, take };
+    });
+
+    if (remaining.gt(0)) {
+      const [settings] = await tx
+        .select({ allowNegativeStock: organizationSettings.allowNegativeStock })
+        .from(organizationSettings)
+        .where(eq(organizationSettings.organizationId, input.organizationId))
+        .limit(1);
+      if (!settings?.allowNegativeStock) {
+        const [prod] = await tx
+          .select({ name: products.name, sku: products.sku })
+          .from(products)
+          .where(
+            and(eq(products.id, input.productId), accessibleProductFilter(input.organizationId)),
+          )
+          .limit(1);
+        const available = dec(quantity).minus(remaining);
+        throw new ConflictError(
+          `Insufficient stock for ${prod?.name ?? 'product'} (SKU: ${prod?.sku ?? 'N/A'}). Available: ${available.toFixed(2)} across the shared and main warehouses, Requested deduction: ${dec(quantity).toFixed(2)}`,
+        );
+      }
+      parts[0].take = parts[0].take.plus(remaining);
+    }
+
+    for (const part of parts) {
+      if (part.take.gt(0)) await deduct(part.id, part.take);
+    }
   }
 
   /**
@@ -597,6 +715,7 @@ export class InventoryService {
       if (!prod) {
         throw new NotFoundError('Product not found');
       }
+      await assertProductQuantities(tx, organizationId, [input]);
 
       const warehouseId = input.warehouseId || (await this.getDefaultWarehouseId(tx, organizationId));
       const delta =
@@ -796,6 +915,7 @@ export class InventoryService {
         .where(and(eq(products.id, input.productId), eq(products.organizationId, organizationId)))
         .limit(1);
       if (!prod) throw new NotFoundError('Product not found');
+      await assertProductQuantities(tx, organizationId, [input], { allowZero: true });
 
       const warehouseId = input.warehouseId || (await this.getDefaultWarehouseId(tx, organizationId));
       const costPrice = input.costPrice ?? Number(prod.purchasePrice);

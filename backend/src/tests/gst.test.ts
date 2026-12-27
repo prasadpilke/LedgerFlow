@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { calculateGstLine } from '../utils/gst.js';
+import { calculateGstLine, canChargeGst, gstStateCode } from '../utils/gst.js';
+import { quantityProblem } from '../utils/unitPrecision.js';
 import { validateAndSanitizeImage } from '../utils/imageValidation.js';
 import { getFinancialYear } from '../utils/money.js';
 
@@ -12,7 +13,6 @@ describe('GST & Decimal Financial Calculations', () => {
       taxRate: 18,
       isTaxExempt: false,
       gstApplicable: true,
-      taxInclusive: false,
       isInterState: false,
     });
 
@@ -34,7 +34,6 @@ describe('GST & Decimal Financial Calculations', () => {
       taxRate: 18,
       isTaxExempt: false,
       gstApplicable: true,
-      taxInclusive: false,
       isInterState: true,
     });
 
@@ -45,23 +44,21 @@ describe('GST & Decimal Financial Calculations', () => {
     expect(res.lineTotal).toBe('1180.00');
   });
 
-  it('extracts tax accurately when taxInclusive is true', () => {
+  it('uses an exact rupee discount instead of the percentage', () => {
     const res = calculateGstLine({
-      quantity: 1,
-      unitPrice: 118,
+      quantity: 3,
+      unitPrice: 33.33,
       discountPercent: 0,
-      taxRate: 18,
+      discountAmount: 9.99,
+      taxRate: 0.25,
       isTaxExempt: false,
       gstApplicable: true,
-      taxInclusive: true,
       isInterState: false,
     });
-
-    expect(res.taxableAmount).toBe('100.00');
-    expect(res.taxAmount).toBe('18.00');
-    expect(res.cgstAmount).toBe('9.00');
-    expect(res.sgstAmount).toBe('9.00');
-    expect(res.lineTotal).toBe('118.00');
+    expect(res.discountAmount).toBe('9.99');
+    expect(res.taxableAmount).toBe('90.00');
+    expect(res.taxAmount).toBe('0.23');
+    expect(res.lineTotal).toBe('90.23');
   });
 
   it('returns zero tax for tax-exempt items or non-GST businesses', () => {
@@ -72,7 +69,6 @@ describe('GST & Decimal Financial Calculations', () => {
       taxRate: 18,
       isTaxExempt: true,
       gstApplicable: true,
-      taxInclusive: false,
       isInterState: false,
     });
     expect(res.taxAmount).toBe('0.00');
@@ -83,6 +79,30 @@ describe('GST & Decimal Financial Calculations', () => {
     expect(getFinancialYear('2026-04-01', 4)).toBe('2026-27');
     expect(getFinancialYear('2027-03-31', 4)).toBe('2026-27');
     expect(getFinancialYear('2026-01-15', 4)).toBe('2025-26');
+  });
+});
+
+describe('Quantity and GST rules', () => {
+  it('allows only whole numbers for counted units and 3 decimals for measured ones', () => {
+    for (const unit of ['PCS', 'nos', 'BOX', 'DOZ', 'Carton']) {
+      expect(quantityProblem(1.5, unit)).toMatch(/whole number/);
+      expect(quantityProblem(2, unit)).toBeNull();
+    }
+    for (const unit of ['KG', 'LTR', 'MTR', 'sqft']) {
+      expect(quantityProblem(1.125, unit)).toBeNull();
+      expect(quantityProblem(1.1255, unit)).toMatch(/3 decimal/);
+    }
+    expect(quantityProblem(0, 'PCS')).toMatch(/greater than zero/);
+    expect(quantityProblem(0, 'PCS', { allowZero: true })).toBeNull();
+    expect(quantityProblem(-1, 'KG', { allowZero: true })).toMatch(/negative/);
+  });
+
+  it('charges GST only with a GSTIN and knows state codes', () => {
+    expect(canChargeGst({ gstRegistered: true, gstin: null })).toBe(false);
+    expect(canChargeGst({ gstRegistered: true, gstin: '29ABCDE1234F1Z5' })).toBe(true);
+    expect(gstStateCode({ gstin: '29ABCDE1234F1Z5' })).toBe(29);
+    expect(gstStateCode({ state: 'maharashtra' })).toBe(27);
+    expect(gstStateCode({ state: 'Atlantis' })).toBeNull();
   });
 });
 

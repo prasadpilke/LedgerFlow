@@ -61,6 +61,10 @@ const PurchaseOrdersPage = lazyNamed(() => import('../features/purchases/Purchas
 const PurchaseReturnsPage = lazyNamed(() => import('../features/purchases/PurchaseReturnsPage'), 'PurchaseReturnsPage');
 const PurchasesListPage = lazyNamed(() => import('../features/purchases/PurchasesListPage'), 'PurchasesListPage');
 const ReportsPage = lazyNamed(() => import('../features/reports/ReportsPage'), 'ReportsPage');
+const DigitalSignaturePage = lazyNamed(
+  () => import('../features/settings/DigitalSignaturePage'),
+  'DigitalSignaturePage',
+);
 const CreateInvoicePage = lazyNamed(() => import('../features/sales/CreateInvoicePage'), 'CreateInvoicePage');
 const InvoiceDetailPage = lazyNamed(() => import('../features/sales/InvoiceDetailPage'), 'InvoiceDetailPage');
 const InvoicesListPage = lazyNamed(() => import('../features/sales/InvoicesListPage'), 'InvoicesListPage');
@@ -266,6 +270,14 @@ export function AppRouter() {
             element={
               <ProtectedRoute permission={['invoices:view', 'pos:view', 'proforma:view', 'delivery_challans:view']}>
                 <InvoicesListPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="sales/invoices/:id/edit"
+            element={
+              <ProtectedRoute permission={['invoices:edit', 'pos:edit', 'proforma:edit', 'delivery_challans:edit']}>
+                <CreateInvoicePage />
               </ProtectedRoute>
             }
           />
@@ -784,6 +796,14 @@ export function AppRouter() {
             element={
               <ProtectedRoute permission="settings:edit">
                 <DocumentDesignerPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="digital-signature"
+            element={
+              <ProtectedRoute permission="settings:view">
+                <DigitalSignaturePage />
               </ProtectedRoute>
             }
           />

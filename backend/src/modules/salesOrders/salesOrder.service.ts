@@ -10,10 +10,13 @@ import {
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
+import { assertNotBefore } from '../../utils/dateRules.js';
+import { canChargeGst } from '../../utils/gst.js';
 import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { assertProductQuantities } from '../products/productAccess.js';
 import { SalesService, type SalesLineInput } from '../sales/sales.service.js';
 
 export interface CreateSalesOrderInput {
@@ -166,6 +169,14 @@ export class SalesOrderService {
       }
 
       const orderDate = input.orderDate || todayIsoDate();
+      assertNotBefore(
+        'expectedDeliveryDate',
+        'Expected delivery date',
+        input.expectedDeliveryDate,
+        orderDate,
+        'order date',
+      );
+      await assertProductQuantities(tx, organizationId, input.items);
       const orderNumber = await nextSequentialNumber(tx, {
         organizationId,
         sequenceType: 'sales_order',
@@ -176,7 +187,7 @@ export class SalesOrderService {
       const warehouseId =
         input.warehouseId || (await this.inventoryService.getDefaultWarehouseId(tx, organizationId));
       await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'sell');
-      const gstApplicable = Boolean(org.gstRegistered);
+      const gstApplicable = canChargeGst(org);
       const placeOfSupply = customerRow?.state || org.state || '';
       const isInterState = Boolean(
         gstApplicable &&
@@ -188,7 +199,6 @@ export class SalesOrderService {
       const calc = await this.salesService.computeInvoiceTotals(tx, organizationId, input.items, {
         warehouseId,
         gstApplicable,
-        taxInclusive: false,
         isInterState,
         extraDiscountAmount: input.discountAmount ?? 0,
         priceListId: activePriceListId,
@@ -330,6 +340,17 @@ export class SalesOrderService {
 
       if (fulfillLines.length === 0) {
         throw new BadRequestError('No remaining unfulfilled quantity on this sales order');
+      }
+
+      if (input?.items?.length) {
+        await assertProductQuantities(
+          tx,
+          organizationId,
+          input.items.flatMap((line) => {
+            const item = itemMap.get(line.orderItemId);
+            return item ? [{ productId: item.productId, quantity: line.quantity }] : [];
+          }),
+        );
       }
 
       const invoiceItemsInput: SalesLineInput[] = [];

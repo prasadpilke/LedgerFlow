@@ -2,11 +2,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Eye, FileCheck, FileSpreadsheet, Plus, Send, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { DiscountInput, discountProblem, type DiscountType } from '../../components/DiscountInput';
 import { QuickAddCustomerModal, QuickAddProductModal } from '../../components/quick-add';
+import { SignatureSection, useDocumentSignature } from '../../components/SignatureSection';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
@@ -18,8 +21,18 @@ import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product } from '../../types/api';
-import { formatCurrency, formatDate, formatSellingPrice, hasSellingPrice } from '../../utils/format';
+import { canChargeGst } from '../../utils/billing';
+import {
+  formatCurrency,
+  formatDate,
+  formatNumber,
+  formatSellingPrice,
+  hasSellingPrice,
+  todayIso,
+} from '../../utils/format';
+import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertLineQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface QuotationRow {
   id: string;
@@ -53,6 +66,24 @@ interface QuotationDetail {
   }>;
 }
 
+interface QuotationLine {
+  productId: string;
+  quantity: string;
+  unitPrice: string;
+  discountType: DiscountType;
+  discount: string;
+  gst: GstChoice;
+}
+
+const EMPTY_LINE: QuotationLine = {
+  productId: '',
+  quantity: '1',
+  unitPrice: '',
+  discountType: 'percent',
+  discount: '0',
+  gst: { gstType: 'NOT_APPLICABLE', taxRate: '0' },
+};
+
 export function QuotationsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -73,9 +104,9 @@ export function QuotationsPage() {
   const [customerId, setCustomerId] = useState('');
   const [validUntil, setValidUntil] = useState('');
   const [notes, setNotes] = useState('');
-  const [lines, setLines] = useState<Array<{ productId: string; quantity: string; unitPrice: string }>>([
-    { productId: '', quantity: '1', unitPrice: '' },
-  ]);
+  const [lines, setLines] = useState<QuotationLine[]>([EMPTY_LINE]);
+  const signature = useDocumentSignature();
+  const gstEnabled = canChargeGst(activeOrg);
   const [custQuickOpen, setCustQuickOpen] = useState(false);
   const [custInitialName, setCustInitialName] = useState('');
   const [prodQuickOpen, setProdQuickOpen] = useState(false);
@@ -85,7 +116,7 @@ export function QuotationsPage() {
   const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   const listQ = useQuery({
-    queryKey: ['quotations', page, search, statusFilter],
+    queryKey: ['quotations', activeOrg?.organizationId, page, search, statusFilter],
     queryFn: () => {
       const p = new URLSearchParams({ page: String(page), limit: '15' });
       if (search) p.set('search', search);
@@ -101,20 +132,33 @@ export function QuotationsPage() {
   });
 
   const customersQ = useQuery({
-    queryKey: ['customers-lookup-q'],
+    queryKey: ['customers-lookup-q', activeOrg?.organizationId],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=200'),
+    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
   });
 
   const productsQ = useQuery({
-    queryKey: ['products-lookup-q'],
+    queryKey: ['products-lookup-q', activeOrg?.organizationId],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=200&status=active'),
+    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
+  const products = mergeCreated(productsQ.data?.items, extraProducts);
+
+  const updateLine = (idx: number, patch: Partial<QuotationLine>) =>
+    setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
+
+  const setLineProduct = (idx: number, productId: string, prod: Product | undefined) =>
+    updateLine(idx, {
+      productId,
+      unitPrice: prod && hasSellingPrice(prod.sellingPrice) ? String(Number(prod.sellingPrice)) : '',
+      gst: prod ? toGstChoice(prod) : EMPTY_LINE.gst,
+    });
+
   const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/quotations', {
+    mutationFn: async () => {
+      assertLineQuantities(lines, products);
+      return apiClient.post('/quotations', {
         customerId: customerId || null,
         validUntil: validUntil || undefined,
         notes: notes || undefined,
@@ -124,15 +168,23 @@ export function QuotationsPage() {
             productId: l.productId,
             quantity: Number(l.quantity),
             unitPrice: l.unitPrice ? Number(l.unitPrice) : undefined,
+            discountType: l.discountType,
+            discountPercent: l.discountType === 'percent' ? Number(l.discount || 0) : 0,
+            discountAmount: l.discountType === 'amount' ? Number(l.discount || 0) : 0,
+            gstType: l.gst.gstType,
+            taxRate: Number(l.gst.taxRate),
           })),
-      }),
+        ...signature.payload,
+      });
+    },
     onSuccess: () => {
       syncEntity(qc, 'quotations', { businessId: activeOrg?.organizationId });
       setCreateOpen(false);
       setCustomerId('');
       setValidUntil('');
       setNotes('');
-      setLines([{ productId: '', quantity: '1', unitPrice: '' }]);
+      setLines([EMPTY_LINE]);
+      signature.setValue(null);
       showToast('success', 'Quotation created');
     },
     onError: (err) => {
@@ -163,14 +215,14 @@ export function QuotationsPage() {
 
   const convertToInvoiceMutation = useMutation({
     mutationFn: (id: string) =>
-      apiClient.post<{ id: string; invoiceNumber: string }>(`/quotations/${id}/convert-to-invoice`, {
+      apiClient.post<{ invoice: { id: string; invoiceNumber: string } }>(`/quotations/${id}/convert-to-invoice`, {
         finalizeImmediately: false,
       }),
-    onSuccess: (inv) => {
+    onSuccess: ({ invoice }) => {
       syncEntity(qc, 'quotations', { businessId: activeOrg?.organizationId });
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
-      showToast('success', `Draft invoice ${inv.invoiceNumber} created`);
-      navigate(`/sales/invoices/${inv.id}`);
+      showToast('success', `Draft invoice ${invoice.invoiceNumber} created`);
+      navigate(`/sales/invoices/${invoice.id}`);
     },
     onError: (err) => {
       showToast('error', 'Conversion failed', apiErrorMessage(err));
@@ -189,8 +241,6 @@ export function QuotationsPage() {
       showToast('error', 'Conversion failed', apiErrorMessage(err));
     },
   });
-
-  const products = productsQ.data?.items ?? [];
 
   useCreateParam(() => setCreateOpen(true));
 
@@ -316,7 +366,7 @@ export function QuotationsPage() {
         />
       </Card>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Quotation" maxWidth="max-w-3xl">
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Quotation" maxWidth="max-w-5xl">
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -349,6 +399,7 @@ export function QuotationsPage() {
             <Input
               label="Valid Until"
               type="date"
+              min={todayIso()}
               value={validUntil}
               onChange={(e) => setValidUntil(e.target.value)}
             />
@@ -361,94 +412,117 @@ export function QuotationsPage() {
                 type="button"
                 size="sm"
                 variant="secondary"
-                onClick={() => setLines((p) => [...p, { productId: '', quantity: '1', unitPrice: '' }])}
+                onClick={() => setLines((p) => [...p, EMPTY_LINE])}
               >
                 + Add Line
               </Button>
             </div>
-            {lines.map((line, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-end">
-                <div className="col-span-6">
-                  <Select
-                    value={line.productId}
-                    onChange={(e) => {
-                      const prod = mergeCreated(products, extraProducts).find((pr) => pr.id === e.target.value);
-                      setLines((p) =>
-                        p.map((x, i) =>
-                          i === idx
-                            ? {
-                                ...x,
-                                productId: e.target.value,
-                                unitPrice: prod && hasSellingPrice(prod.sellingPrice) ? String(prod.sellingPrice) : '',
-                              }
-                            : x,
-                        ),
-                      );
-                    }}
-                    addNewLabel="Add New Product"
-                    onAddNew={
-                      hasPermission('products:create')
-                        ? (q) => {
-                            setProdInitialName(q);
-                            setPendingProdLineIdx(idx);
-                            setProdQuickOpen(true);
-                          }
-                        : undefined
-                    }
-                  >
-                    <option value="">Select product...</option>
-                    {mergeCreated(products, extraProducts).map((pr) => (
-                      <option key={pr.id} value={pr.id}>
-                        {pr.name} ({pr.sku}) | {formatSellingPrice(pr.sellingPrice, currency)}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div className="col-span-2">
-                  <Input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    placeholder="Qty"
-                    value={line.quantity}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, quantity: e.target.value } : x)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="col-span-3">
-                  <Input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder="Rate"
-                    value={line.unitPrice}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, unitPrice: e.target.value } : x)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="col-span-1 flex justify-end">
-                  {lines.length > 1 && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+            <div className="hidden md:grid grid-cols-12 gap-2 text-xs font-semibold text-ink-secondary">
+              <span className={gstEnabled ? 'col-span-4' : 'col-span-6'}>Item</span>
+              <span className="col-span-1">Qty</span>
+              <span className="col-span-2">Rate</span>
+              <span className="col-span-2">Discount</span>
+              {gstEnabled && <span className="col-span-2">GST %</span>}
+            </div>
+            {lines.map((line, idx) => {
+              const prod = products.find((pr) => pr.id === line.productId);
+              const itemLabel = prod?.name ?? `line ${idx + 1}`;
+              const gross = Number(line.quantity || 0) * Number(line.unitPrice || 0);
+              const problem = line.productId
+                ? (quantityProblem(line.quantity, prod?.unitShortName) ??
+                  discountProblem(line.discountType, line.discount, gross))
+                : null;
+              return (
+                <div key={idx} className="grid grid-cols-2 md:grid-cols-12 gap-2 items-start">
+                  <div className={`col-span-2 ${gstEnabled ? 'md:col-span-4' : 'md:col-span-6'}`}>
+                    <Select
+                      aria-label={`Product line ${idx + 1}`}
+                      value={line.productId}
+                      onChange={(e) =>
+                        setLineProduct(
+                          idx,
+                          e.target.value,
+                          products.find((pr) => pr.id === e.target.value),
+                        )
+                      }
+                      addNewLabel="Add New Product"
+                      onAddNew={
+                        hasPermission('products:create')
+                          ? (q) => {
+                              setProdInitialName(q);
+                              setPendingProdLineIdx(idx);
+                              setProdQuickOpen(true);
+                            }
+                          : undefined
+                      }
                     >
-                      <Trash2 className="w-4 h-4 text-status-danger" />
-                    </Button>
+                      <option value="">Select product...</option>
+                      {products.map((pr) => (
+                        <option key={pr.id} value={pr.id}>
+                          {pr.name} ({pr.sku}) | {formatSellingPrice(pr.sellingPrice, currency)}
+                        </option>
+                      ))}
+                    </Select>
+                    {problem && <p className="text-[11px] text-status-errorText mt-1">{problem}</p>}
+                  </div>
+                  <div className="md:col-span-1">
+                    <Input
+                      {...quantityInputProps(prod?.unitShortName)}
+                      aria-label={`Quantity for ${itemLabel}`}
+                      placeholder="Qty"
+                      value={line.quantity}
+                      onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <Input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      aria-label={`Rate for ${itemLabel}`}
+                      placeholder="Rate"
+                      value={line.unitPrice}
+                      onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <DiscountInput
+                      type={line.discountType}
+                      value={line.discount}
+                      itemLabel={itemLabel}
+                      onChange={(patch) => updateLine(idx, patch)}
+                    />
+                  </div>
+                  {gstEnabled && (
+                    <div className="md:col-span-2">
+                      <GstSelect
+                        aria-label={`GST for ${itemLabel}`}
+                        value={line.gst}
+                        onChange={(gst) => updateLine(idx, { gst })}
+                      />
+                    </div>
                   )}
+                  <div className="md:col-span-1 flex justify-end">
+                    {lines.length > 1 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Remove ${itemLabel}`}
+                        onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 className="w-4 h-4 text-status-danger" />
+                      </Button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <Textarea label="Notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+
+          <SignatureSection signature={signature} />
 
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
@@ -500,7 +574,7 @@ export function QuotationsPage() {
                         {it.productNameSnapshot}
                         <span className="text-xs text-ink-muted font-mono ml-1.5">({it.skuSnapshot})</span>
                       </td>
-                      <td className="px-3 py-2 text-right">{it.quantity}</td>
+                      <td className="px-3 py-2 text-right">{formatNumber(it.quantity, 3)}</td>
                       <td className="px-3 py-2 text-right">{formatCurrency(it.unitPrice, currency)}</td>
                       <td className="px-3 py-2 text-right font-medium">{formatCurrency(it.lineTotal, currency)}</td>
                     </tr>
@@ -570,19 +644,7 @@ export function QuotationsPage() {
         initialName={prodInitialName}
         onCreated={(prod) => {
           setExtraProducts((p) => [...p, prod]);
-          if (pendingProdLineIdx !== null) {
-            setLines((prev) =>
-              prev.map((x, i) =>
-                i === pendingProdLineIdx
-                  ? {
-                      ...x,
-                      productId: prod.id,
-                      unitPrice: hasSellingPrice(prod.sellingPrice) ? String(prod.sellingPrice) : '',
-                    }
-                  : x,
-              ),
-            );
-          }
+          if (pendingProdLineIdx !== null) setLineProduct(pendingProdLineIdx, prod.id, prod);
           setPendingProdLineIdx(null);
         }}
       />

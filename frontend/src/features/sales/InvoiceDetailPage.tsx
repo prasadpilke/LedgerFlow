@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Ban, CheckCircle, CreditCard, Printer } from 'lucide-react';
+import { ArrowLeft, Ban, CheckCircle, CreditCard, Edit2, Printer } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { SignatoryBlock } from '../../components/SignatoryBlock';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
@@ -14,8 +15,9 @@ import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { SalesInvoice, SalesInvoiceItem } from '../../types/api';
+import type { DocumentSignatory, SalesInvoice, SalesInvoiceItem } from '../../types/api';
 import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
+import { resolveImageUrl } from '../../utils/imageUrl';
 
 interface InvoiceDetailResponse {
   invoice: SalesInvoice;
@@ -47,14 +49,58 @@ interface InvoiceDetailResponse {
     bankDetails: string | null;
     defaultPaymentTerms: string | null;
     footerText?: string | null;
-    signatureLabel?: string | null;
-    showSignature?: boolean;
     printTemplate?: string;
     paperSize?: string;
     visibleFields?: Record<string, boolean>;
-    signatureImageUrl?: string | null;
-    stampImageUrl?: string | null;
   } | null;
+  signatory: DocumentSignatory | null;
+}
+
+/** The number the e-way bill portal returned for this invoice. */
+function EwayBillNumberField({ invoice }: { invoice: SalesInvoice }) {
+  const { showToast } = useToast();
+  const qc = useQueryClient();
+  const [value, setValue] = useState(invoice.ewayBillNumber ?? '');
+
+  const saveMutation = useMutation({
+    mutationFn: () =>
+      apiClient.patch(`/sales/invoices/${invoice.id}/eway-bill-number`, { ewayBillNumber: value || null }),
+    onSuccess: () => {
+      syncEntity(qc, 'invoices');
+      qc.invalidateQueries({ queryKey: ['eway-bills'] });
+      showToast('success', value ? 'E-way bill number saved' : 'E-way bill number removed');
+    },
+    onError: (err) => showToast('error', 'Could not save the number', apiErrorMessage(err)),
+  });
+
+  return (
+    <form
+      className="no-print flex flex-wrap items-end gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        saveMutation.mutate();
+      }}
+    >
+      <div className="w-64">
+        <Input
+          label="E-Way Bill No. (EBN)"
+          inputMode="numeric"
+          maxLength={12}
+          placeholder="12 digits from ewaybillgst.gov.in"
+          value={value}
+          onChange={(e) => setValue(e.target.value.replace(/\D/g, ''))}
+        />
+      </div>
+      <Button
+        type="submit"
+        variant="secondary"
+        disabled={value === (invoice.ewayBillNumber ?? '') || (value !== '' && value.length !== 12)}
+        isLoading={saveMutation.isPending}
+      >
+        Save
+      </Button>
+    </form>
+  );
 }
 
 export function InvoiceDetailPage() {
@@ -124,6 +170,10 @@ export function InvoiceDetailPage() {
   const inv = d?.invoice;
   const org = d?.organization;
   const currency = org?.currency || 'INR';
+  // A bill made without GST carries no GSTIN; zero-rated export bills still do.
+  const showsGstin = Boolean(
+    org?.gstRegistered && org.gstin && (inv?.gstApplicable || inv?.docType?.startsWith('export')),
+  );
 
   return (
     <div className="space-y-5">
@@ -163,6 +213,15 @@ export function InvoiceDetailPage() {
                   businessName={org?.name}
                   currency={currency}
                 />
+                {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'edit')) && (
+                  <Link
+                    to={`/sales/invoices/${inv.id}/edit`}
+                    className="inline-flex items-center gap-1.5 h-[38px] px-4 rounded-md border border-line-strong bg-surface text-ink text-sm font-medium hover:bg-surface-subtle"
+                  >
+                    <Edit2 className="h-4 w-4" />
+                    Edit
+                  </Link>
+                )}
                 {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'create'), salesDocPermission(inv.docType, 'edit')) && (
                   <Button onClick={() => finalizeMutation.mutate()} isLoading={finalizeMutation.isPending}>
                     <CheckCircle className="h-4 w-4" />
@@ -202,6 +261,12 @@ export function InvoiceDetailPage() {
         />
       </div>
 
+      {inv &&
+        inv.status !== 'cancelled' &&
+        hasPermission(salesDocPermission(inv.docType, 'create'), salesDocPermission(inv.docType, 'edit')) && (
+          <EwayBillNumberField key={inv.id} invoice={inv} />
+        )}
+
       {inv && org && (
         <Card
           className={`p-6 sm:p-8 print-only-container space-y-6 mx-auto ${
@@ -224,7 +289,7 @@ export function InvoiceDetailPage() {
                   {[org.addressLine1, org.city, org.state, org.pinCode].filter(Boolean).join(', ')}
                 </p>
               )}
-              {org.gstRegistered && org.gstin && d.invoiceSettings?.showBusinessGstin !== false && (
+              {showsGstin && d.invoiceSettings?.showBusinessGstin !== false && (
                 <p className="text-xs font-medium text-ink mt-0.5">GSTIN: {org.gstin}</p>
               )}
             </div>
@@ -258,17 +323,23 @@ export function InvoiceDetailPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div>
               <p className="font-semibold uppercase text-ink-secondary mb-1">Bill To</p>
+              {inv.customerLogoUrl && (
+                <img
+                  src={resolveImageUrl(inv.customerLogoUrl)}
+                  alt={`${inv.customerNameSnapshot} logo`}
+                  className="h-12 max-w-[160px] object-contain mb-1"
+                />
+              )}
               <p className="text-sm font-semibold text-ink">{inv.customerNameSnapshot}</p>
               {inv.customerPhoneSnapshot && <p className="text-ink-secondary">Phone: {inv.customerPhoneSnapshot}</p>}
+              {inv.customerEmailSnapshot && <p className="text-ink-secondary">Email: {inv.customerEmailSnapshot}</p>}
               {inv.billingAddressSnapshot && <p className="text-ink-secondary">{inv.billingAddressSnapshot}</p>}
               {inv.customerGstinSnapshot && <p className="font-medium text-ink mt-0.5">GSTIN: {inv.customerGstinSnapshot}</p>}
             </div>
             <div className="sm:text-right">
               <p className="font-semibold uppercase text-ink-secondary mb-1">Supply Details</p>
               <p className="text-ink">Place of Supply: {inv.placeOfSupply || org.state || '-'}</p>
-              <p className="text-ink-secondary">
-                Tax Type: {inv.gstApplicable ? (inv.isInterState ? 'IGST' : 'CGST + SGST') : 'Non-GST'}
-              </p>
+              {inv.ewayBillNumber && <p className="text-ink">E-Way Bill No: {inv.ewayBillNumber}</p>}
             </div>
           </div>
 
@@ -295,7 +366,7 @@ export function InvoiceDetailPage() {
                       <p className="text-xs text-ink-secondary">{item.skuSnapshot}</p>
                     </td>
                     <td className="p-2.5 text-right">
-                      {formatNumber(item.quantity)} {item.unitNameSnapshot}
+                      {formatNumber(item.quantity, 3)} {item.unitNameSnapshot}
                     </td>
                     <td className="p-2.5 text-right">{formatCurrency(item.unitPrice, currency)}</td>
                     <td className="p-2.5 text-right">{formatCurrency(item.discountAmount, currency)}</td>
@@ -405,27 +476,7 @@ export function InvoiceDetailPage() {
               )}
               {d.invoiceSettings?.footerText && <p>{d.invoiceSettings.footerText}</p>}
             </div>
-            {d.invoiceSettings?.showSignature !== false && (
-              <div className="text-right pt-2 w-52 shrink-0 flex flex-col items-end gap-1">
-                {d.invoiceSettings?.signatureImageUrl && (
-                  <img
-                    src={d.invoiceSettings.signatureImageUrl}
-                    alt="Authorized Signature"
-                    className="h-14 object-contain"
-                  />
-                )}
-                {d.invoiceSettings?.stampImageUrl && (
-                  <img
-                    src={d.invoiceSettings.stampImageUrl}
-                    alt="Business Stamp"
-                    className="h-12 object-contain"
-                  />
-                )}
-                <p className="font-medium text-ink pt-1.5 border-t border-line w-full">
-                  {d.invoiceSettings?.signatureLabel || 'Authorized Signatory'}
-                </p>
-              </div>
-            )}
+            {d.signatory && <SignatoryBlock signatory={d.signatory} businessName={org.name} />}
           </div>
 
           {d.payments.length > 0 && (

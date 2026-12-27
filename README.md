@@ -35,7 +35,7 @@
 ### 2. Complete Indian Billing & Accounting Suite
 * **GST & Non-GST Invoicing:** Automatic CGST, SGST, and IGST calculations with clean printable layouts.
 * **Full Document Lifecycle:** Create and manage **Invoices**, **Quotations**, **Sales Orders**, **Credit Notes**, **Sales Returns**, **Purchases**, **Purchase Orders**, **Expenses**, and **Customer Payment Receipts**.
-* **Flexible Pricing:** Optional selling prices and quick adjustments at the counter without blocking workflows.
+* **Clear Pricing:** Every product has a selling price (before GST) that can be adjusted on the bill; the purchase price is optional.
 * **Party Ledgers:** Real-time receivables, payables, and balance tracking for customers and suppliers.
 
 ### 3. Zero-Refresh Real-Time Synchronization

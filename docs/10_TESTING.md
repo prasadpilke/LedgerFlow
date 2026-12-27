@@ -7,7 +7,7 @@
 - **Live E2E Verification**: Verified against running Vite (`:5173`) -> Express (`:5000`) -> Supabase Auth & live hosted Supabase PostgreSQL: live `/logo.svg`, `/public/config`, `/public/partner-inquiries`, Ravi Kumar (`ravi1123@gmail.com`) live login, `npm run db:seed:demo` / idempotency / `npm run db:clean:demo`, demo owner dashboard summary, and cashier RBAC cost/profit redaction + `403` reports block (`6/6` checks). Note: Interactive Chrome DevTools inspection could not attach (`DevToolsActivePort` not present on this machine).
 
 ## 2. Covered Scenarios
-- **GST & Financial Math**: Intra-state CGST/SGST, inter-state IGST, tax-inclusive extraction, tax-exempt products, financial year labels, JPEG/PNG validation & EXIF stripping.
+- **GST & Financial Math**: Intra-state CGST/SGST, inter-state IGST, tax-exempt products, financial year labels, JPEG/PNG validation & EXIF stripping.
 - **Auth & Onboarding**: 401 unauthenticated rejection, registration, invalid login rejection, `/auth/me` session restoration, multi-tenant onboarding.
 - **Tenant Isolation**: Cross-org product/customer/invoice access blocked, `X-Organization-Id` header spoofing returns 403, deactivated staff immediately loses access, Cashier role blocked from admin/product-creation endpoints.
 - **Phase 1 Inventory, Purchases & Billing**: Duplicate SKU blocked per org, negative stock guard, draft vs received purchases, draft vs finalized invoices, concurrent invoice numbering uniqueness, idempotent payments, invoice cancellation & stock reversal, live dashboard and reports synchronization.

@@ -121,9 +121,7 @@ const BILL_VALUE = 10000;
 export function GstPreview() {
   const [supply, setSupply] = useState<'same' | 'other'>('same');
   const [rate, setRate] = useState(18);
-  const [pricing, setPricing] = useState<'exclusive' | 'inclusive'>('exclusive');
-  const taxable = pricing === 'inclusive' ? BILL_VALUE / (1 + rate / 100) : BILL_VALUE;
-  const tax = (taxable * rate) / 100;
+  const tax = (BILL_VALUE * rate) / 100;
   const lines: Array<[string, number]> =
     supply === 'same'
       ? [
@@ -144,18 +142,9 @@ export function GstPreview() {
           ]}
         />
         <Choice label="GST rate" value={rate} onChange={setRate} options={[5, 18, 40].map((r) => ({ value: r, label: `${r}%` }))} />
-        <Choice
-          label={`${formatCurrency(BILL_VALUE)} is the price`}
-          value={pricing}
-          onChange={setPricing}
-          options={[
-            { value: 'exclusive', label: 'Before tax' },
-            { value: 'inclusive', label: 'Including tax' },
-          ]}
-        />
       </div>
       <dl aria-live="polite" className="self-start rounded-md border border-line bg-surface p-4 space-y-2.5 text-sm">
-        {[['Taxable value', taxable] as [string, number], ...lines].map(([label, amount]) => (
+        {[['Taxable value', BILL_VALUE] as [string, number], ...lines].map(([label, amount]) => (
           <div key={label} className="flex justify-between gap-3">
             <dt className="text-ink-secondary">{label}</dt>
             <dd className="font-medium text-ink">
@@ -166,7 +155,7 @@ export function GstPreview() {
         <div className="flex justify-between gap-3 pt-2.5 border-t border-line text-base font-semibold text-ink">
           <dt>Bill total</dt>
           <dd>
-            <AnimatedNumber value={taxable + tax} format={formatCurrency} />
+            <AnimatedNumber value={BILL_VALUE + tax} format={formatCurrency} />
           </dd>
         </div>
       </dl>

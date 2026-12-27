@@ -42,7 +42,9 @@ function RailFlyout({
   onLeave: () => void;
   onClose: () => void;
 }) {
-  const items = flyout.group.children ?? [];
+  const { group } = flyout;
+  // A group without children is a single link; its flyout only shows that link.
+  const items = group.children ?? [{ label: group.label, to: group.to!, icon: group.icon }];
   // Rendered in a portal, so the scrolling rail cannot clip it; kept inside the viewport.
   const estimatedHeight = Math.min(items.length * 36 + 56, window.innerHeight - 16);
   const top = Math.max(8, Math.min(flyout.anchor.top, window.innerHeight - estimatedHeight - 8));
@@ -57,12 +59,14 @@ function RailFlyout({
     >
       <div
         role="menu"
-        aria-label={flyout.group.label}
+        aria-label={group.label}
         className="w-60 max-h-[calc(100vh-16px)] overflow-y-auto rounded-lg border border-line bg-surface-elevated shadow-modal py-2"
       >
-        <p className="px-4 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-          {flyout.group.label}
-        </p>
+        {group.children && (
+          <p className="px-4 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+            {group.label}
+          </p>
+        )}
         {items.map((child) => (
           <Link
             key={child.to}
@@ -141,7 +145,7 @@ export const Sidebar = memo(function Sidebar({
   };
   const openFlyout = (group: NavGroup, el: HTMLElement) => {
     cancelClose();
-    setFlyout(group.children ? { group, anchor: el.getBoundingClientRect() } : null);
+    setFlyout({ group, anchor: el.getBoundingClientRect() });
   };
 
   const itemClass = (isActive: boolean) =>
@@ -191,10 +195,10 @@ export const Sidebar = memo(function Sidebar({
                 key={group.label}
                 to={group.to}
                 onClick={onNavigate}
-                onMouseEnter={() => !expanded && setFlyout(null)}
+                onMouseEnter={(e) => !expanded && openFlyout(group, e.currentTarget)}
+                onMouseLeave={() => !expanded && scheduleClose()}
                 aria-label={group.label}
                 aria-current={isActive ? 'page' : undefined}
-                title={expanded ? undefined : group.label}
                 className={itemClass(isActive)}
               >
                 {inner}

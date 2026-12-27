@@ -8,7 +8,8 @@ import { logger } from '../../config/logger.js';
 import { partnerInquiries } from '../../database/schema.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
-import { ConflictError } from '../../utils/errors.js';
+import { ConflictError, NotFoundError } from '../../utils/errors.js';
+import { BusinessImageService } from '../businessImages/businessImage.service.js';
 import { DocumentShareService } from '../documents/documentShare.service.js';
 
 const sanitizePlainText = (v: string) =>
@@ -49,6 +50,7 @@ const partnerInquirySchema = z.object({
 export function createPublicRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const documentShareService = new DocumentShareService(dbProvider);
+  const businessImageService = new BusinessImageService(dbProvider);
 
   const inquiryRateLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -146,6 +148,24 @@ export function createPublicRouter(dbProvider: DatabaseProvider): Router {
     try {
       const data = await documentShareService.getPublicDocumentByToken(String(req.params.token));
       res.json({ success: true, data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/images/:id', async (req: Request, res: Response, next) => {
+    try {
+      const id = z.string().uuid().safeParse(req.params.id);
+      if (!id.success) throw new NotFoundError('Image not found');
+      const image = await businessImageService.getContent(id.data);
+      res.set({
+        'Content-Type': image.mimeType,
+        // An image never changes under the same id.
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        // The web app runs on another origin than the API.
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      });
+      res.send(image.buffer);
     } catch (err) {
       next(err);
     }

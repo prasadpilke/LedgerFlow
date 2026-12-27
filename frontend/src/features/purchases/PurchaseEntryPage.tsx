@@ -10,24 +10,38 @@ import {
 } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader } from '../../components/ui/Card';
+import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { PaginatedData, Product, Supplier, Warehouse } from '../../types/api';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
+import type { PaginatedData, Product, Supplier } from '../../types/api';
+import { calcLine, toDecimal } from '../../utils/billing';
+import { clampEndDate } from '../../utils/dates';
 import { formatCurrency, todayIso } from '../../utils/format';
+import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertLineQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface PurchaseLine {
   productId: string;
   quantity: string;
   unitCost: string;
   discountAmount: string;
-  taxRate: string;
+  gst: GstChoice;
 }
+
+const EMPTY_LINE: PurchaseLine = {
+  productId: '',
+  quantity: '1',
+  unitCost: '0',
+  discountAmount: '0',
+  gst: { gstType: 'NOT_APPLICABLE', taxRate: '0' },
+};
 
 export function PurchaseEntryPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -45,7 +59,7 @@ export function PurchaseEntryPage() {
   const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   const [supplierId, setSupplierId] = useState('');
-  const [warehouseId, setWarehouseId] = useState('');
+  const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice('stock');
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(todayIso());
   const [dueDate, setDueDate] = useState('');
@@ -57,11 +71,8 @@ export function PurchaseEntryPage() {
   const [referenceNumber, setReferenceNumber] = useState('');
   const [whQuickOpen, setWhQuickOpen] = useState(false);
   const [whInitialName, setWhInitialName] = useState('');
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
 
-  const [lines, setLines] = useState<PurchaseLine[]>([
-    { productId: '', quantity: '1', unitCost: '0', discountAmount: '0', taxRate: '0' },
-  ]);
+  const [lines, setLines] = useState<PurchaseLine[]>([EMPTY_LINE]);
 
   const suppliersQ = useQuery({
     queryKey: ['suppliers-select', activeOrg?.organizationId],
@@ -71,11 +82,6 @@ export function PurchaseEntryPage() {
   const productsQ = useQuery({
     queryKey: ['products-select', activeOrg?.organizationId],
     queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
-  });
-
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-purchase', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
   });
 
   const productsList = mergeCreated(productsQ.data?.items, extraProducts);
@@ -88,8 +94,8 @@ export function PurchaseEntryPage() {
           ? {
               ...l,
               productId: prod.id,
-              unitCost: String(Number(prod.purchasePrice)),
-              taxRate: String(Number(prod.taxRate)),
+              unitCost: String(Number(prod.purchasePrice ?? 0)),
+              gst: toGstChoice(prod),
             }
           : l,
       ),
@@ -111,31 +117,36 @@ export function PurchaseEntryPage() {
     setLines((prev) => prev.map((l, idx) => (idx === index ? { ...l, ...patch } : l)));
   };
 
-  const previewTotals = lines.reduce(
-    (acc, line) => {
-      const qty = new Decimal(line.quantity || 0);
-      const cost = new Decimal(line.unitCost || 0);
-      const disc = new Decimal(line.discountAmount || 0);
-      const taxRate = new Decimal(line.taxRate || 0);
-      const gross = qty.mul(cost);
-      const taxable = Decimal.max(0, gross.minus(disc));
-      const tax = taxable.mul(taxRate).div(100);
-      return {
-        subtotal: acc.subtotal.plus(gross),
-        tax: acc.tax.plus(tax),
-        total: acc.total.plus(taxable).plus(tax),
-      };
-    },
+  const calcPurchaseLine = (l: PurchaseLine) =>
+    calcLine({
+      quantity: l.quantity,
+      unitPrice: l.unitCost,
+      discountType: 'amount',
+      discount: l.discountAmount,
+      taxRate: l.gst.taxRate,
+      gstEnabled: true,
+    });
+
+  const previewTotals = lines.map(calcPurchaseLine).reduce(
+    (acc, line) => ({
+      subtotal: acc.subtotal.plus(line.gross),
+      tax: acc.tax.plus(line.tax),
+      total: acc.total.plus(line.total),
+    }),
     { subtotal: new Decimal(0), tax: new Decimal(0), total: new Decimal(0) },
   );
 
-  const netGrandTotal = Decimal.max(0, previewTotals.total.minus(new Decimal(discountAmount || 0)));
+  const netGrandTotal = Decimal.max(0, previewTotals.total.minus(toDecimal(discountAmount)));
 
   const submitMutation = useMutation({
-    mutationFn: () => {
-      const validLines = lines.filter((l) => l.productId && Number(l.quantity) > 0);
-      if (!supplierId) throw new Error('Please select a supplier');
-      if (validLines.length === 0) throw new Error('Add at least one product');
+    mutationFn: async () => {
+      const validLines = lines.filter((l) => l.productId);
+      if (!supplierId) throw new FormError('Please select a supplier');
+      if (validLines.length === 0) throw new FormError('Add at least one product');
+      assertLineQuantities(validLines, productsList);
+      if (dueDate && dueDate < purchaseDate) {
+        throw new FormError('Due date cannot be before the purchase date');
+      }
 
       return apiClient.post<{ purchase: { id: string } }>('/purchases', {
         supplierId,
@@ -159,7 +170,8 @@ export function PurchaseEntryPage() {
           quantity: Number(l.quantity),
           unitCost: Number(l.unitCost),
           discountAmount: Number(l.discountAmount || 0),
-          taxRate: Number(l.taxRate || 0),
+          gstType: l.gst.gstType,
+          taxRate: Number(l.gst.taxRate),
         })),
       });
     },
@@ -168,10 +180,7 @@ export function PurchaseEntryPage() {
       showToast('success', receiveImmediately ? 'Purchase received and stock updated' : 'Purchase saved as draft');
       navigate(`/purchases/${res.purchase.id}`);
     },
-    onError: (err) => {
-      const msg = apiErrorMessage(err) ?? (err as Error).message;
-      showToast('error', 'Could not save purchase', msg);
-    },
+    onError: (err) => showToast('error', 'Could not save purchase', apiErrorMessage(err)),
   });
 
   return (
@@ -219,10 +228,9 @@ export function PurchaseEntryPage() {
                 : undefined
             }
           >
-            <option value="">Default Linked Inventory</option>
-            {mergeCreated(warehousesQ.data, extraWarehouses).map((w) => (
+            {warehouses.map((w) => (
               <option key={w.id} value={w.id}>
-                {w.name} ({w.code}){w.isShared ? ' [Shared]' : ''}
+                {warehouseLabel(w)}
               </option>
             ))}
           </Select>
@@ -232,8 +240,23 @@ export function PurchaseEntryPage() {
             onChange={(e) => setSupplierInvoiceNumber(e.target.value)}
             placeholder="SUP-2026-01"
           />
-          <Input label="Purchase Date" type="date" value={purchaseDate} onChange={(e) => setPurchaseDate(e.target.value)} />
-          <Input label="Due Date" type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+          <Input
+            label="Purchase Date"
+            type="date"
+            value={purchaseDate}
+            onChange={(e) => {
+              setPurchaseDate(e.target.value);
+              setDueDate((due) => clampEndDate(due, e.target.value));
+            }}
+          />
+          <Input
+            label="Due Date"
+            type="date"
+            min={purchaseDate}
+            error={dueDate && dueDate < purchaseDate ? 'Before the purchase date' : undefined}
+            value={dueDate}
+            onChange={(e) => setDueDate(e.target.value)}
+          />
         </div>
 
         <div className="overflow-x-auto border border-line rounded-md">
@@ -243,20 +266,16 @@ export function PurchaseEntryPage() {
                 <th className="p-2.5 min-w-[220px]">Product</th>
                 <th className="p-2.5 w-24">Qty</th>
                 <th className="p-2.5 w-28">Unit Cost</th>
-                <th className="p-2.5 w-24">Discount</th>
-                <th className="p-2.5 w-24">Tax %</th>
+                <th className="p-2.5 w-24">Discount (₹)</th>
+                <th className="p-2.5 w-40">GST %</th>
                 <th className="p-2.5 w-28 text-right">Line Total</th>
                 <th className="p-2.5 w-10"></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {lines.map((line, idx) => {
-                const qty = new Decimal(line.quantity || 0);
-                const cost = new Decimal(line.unitCost || 0);
-                const disc = new Decimal(line.discountAmount || 0);
-                const taxRate = new Decimal(line.taxRate || 0);
-                const taxable = Decimal.max(0, qty.mul(cost).minus(disc));
-                const lineTotal = taxable.plus(taxable.mul(taxRate).div(100));
+                const unit = productsList.find((p) => p.id === line.productId)?.unitShortName;
+                const problem = line.productId ? quantityProblem(line.quantity, unit) : null;
 
                 return (
                   <tr key={idx}>
@@ -284,12 +303,12 @@ export function PurchaseEntryPage() {
                           </option>
                         ))}
                       </Select>
+                      {problem && <p className="text-[11px] text-status-errorText mt-1">{problem}</p>}
                     </td>
                     <td className="p-2">
                       <input
-                        type="number"
-                        min="0.01"
-                        step="0.01"
+                        {...quantityInputProps(unit)}
+                        aria-label={`Quantity for line ${idx + 1}`}
                         value={line.quantity}
                         onChange={(e) => updateLine(idx, { quantity: e.target.value })}
                         className="w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
@@ -316,18 +335,15 @@ export function PurchaseEntryPage() {
                       />
                     </td>
                     <td className="p-2">
-                      <input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.01"
-                        value={line.taxRate}
-                        onChange={(e) => updateLine(idx, { taxRate: e.target.value })}
-                        className="w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
+                      <GstSelect
+                        size="sm"
+                        aria-label={`GST for line ${idx + 1}`}
+                        value={line.gst}
+                        onChange={(gst) => updateLine(idx, { gst })}
                       />
                     </td>
                     <td className="p-2 text-right text-sm font-medium">
-                      {formatCurrency(lineTotal.toFixed(2), currency)}
+                      {formatCurrency(calcPurchaseLine(line).total.toFixed(2), currency)}
                     </td>
                     <td className="p-2 text-center">
                       {lines.length > 1 && (
@@ -351,12 +367,7 @@ export function PurchaseEntryPage() {
           type="button"
           variant="secondary"
           size="sm"
-          onClick={() =>
-            setLines((prev) => [
-              ...prev,
-              { productId: '', quantity: '1', unitCost: '0', discountAmount: '0', taxRate: '0' },
-            ])
-          }
+          onClick={() => setLines((prev) => [...prev, EMPTY_LINE])}
         >
           <Plus className="h-3.5 w-3.5" />
           Add Line Item
@@ -453,10 +464,7 @@ export function PurchaseEntryPage() {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setWarehouseId(wh.id);
-        }}
+        onCreated={addWarehouse}
       />
       <QuickAddProductModal
         open={prodQuickOpen}

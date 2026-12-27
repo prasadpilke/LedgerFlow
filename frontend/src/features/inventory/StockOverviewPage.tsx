@@ -15,6 +15,7 @@ import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency, formatNumber } from '../../utils/format';
+import { quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface InventoryRow {
   productId: string;
@@ -229,9 +230,8 @@ export function StockOverviewPage() {
           </Select>
           <Input
             label="Quantity"
-            type="number"
-            min="0.01"
-            step="0.01"
+            {...quantityInputProps(adjustItem?.unitShortName)}
+            error={quantityProblem(adjQty, adjustItem?.unitShortName) ?? undefined}
             value={adjQty}
             onChange={(e) => setAdjQty(e.target.value)}
             required
@@ -248,7 +248,7 @@ export function StockOverviewPage() {
             </Button>
             <Button
               onClick={() => adjustMutation.mutate()}
-              disabled={!adjustItem || !(Number(adjQty) > 0)}
+              disabled={!adjustItem || Boolean(quantityProblem(adjQty, adjustItem.unitShortName))}
               isLoading={adjustMutation.isPending}>
               Confirm Adjustment
             </Button>

@@ -19,25 +19,37 @@ import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { useCreateParam } from '../../hooks/useCreateParam';
+import {
+  findSellableItem,
+  toSellableItems,
+  useSellableItems,
+  type SellableItem,
+} from '../../hooks/useSellableItems';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { salesDocPermission } from '../../lib/salesDocAccess';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Product, SalesInvoice, Warehouse } from '../../types/api';
+import type { Customer, PaginatedData, SalesInvoice } from '../../types/api';
+import { calcLine, canChargeGst } from '../../utils/billing';
 import {
   formatCurrency,
   formatDate,
+  formatNumber,
   formatSellingPrice,
   hasSellingPrice,
   todayIso,
 } from '../../utils/format';
+import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 export type SalesDocMode =
   | 'pos_bill'
@@ -94,12 +106,15 @@ const MODE_CONFIG: Record<
 };
 
 interface CartLine {
+  key: string;
   productId: string;
+  variantId: string | null;
   name: string;
   sku: string;
+  unit: string;
   quantity: string;
   unitPrice: string;
-  taxRate: string;
+  gst: GstChoice;
 }
 
 export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
@@ -117,8 +132,6 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
   const [prodQuickOpen, setProdQuickOpen] = useState(false);
   const [prodInitialName, setProdInitialName] = useState('');
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
-  const [extraProducts, setExtraProducts] = useState<Product[]>([]);
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
 
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
@@ -128,7 +141,6 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
   // Shared form state
   const [customerId, setCustomerId] = useState('');
   const [walkInName, setWalkInName] = useState('Walk-in Customer');
-  const [warehouseId, setWarehouseId] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(todayIso());
   const [posTender, setPosTender] = useState<'cash' | 'upi' | 'card'>('cash');
   const [posSearch, setPosSearch] = useState('');
@@ -163,19 +175,13 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
     },
   });
 
-  const productsQ = useQuery({
-    queryKey: ['products-doc-builder', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
-  });
+  const { warehouses, warehouseId, selectedWarehouse, setWarehouseId, addWarehouse } =
+    useWarehouseChoice('sell');
+  const { items: sellable, isLoading: sellableLoading } = useSellableItems(warehouseId);
 
   const customersQ = useQuery({
     queryKey: ['customers-doc-builder', activeOrg?.organizationId],
     queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100&status=active'),
-  });
-
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-doc-builder', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
   });
 
   const invoicesLookupQ = useQuery({
@@ -185,17 +191,15 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
     enabled: mode === 'sales_adjustment',
   });
 
-  const productsList = mergeCreated(productsQ.data?.items, extraProducts);
   const customersList = mergeCreated(customersQ.data?.items, extraCustomers);
-  const warehousesList = mergeCreated(warehousesQ.data, extraWarehouses);
 
   const canAddCustomer = hasPermission('customers:create');
   const canAddProduct = hasPermission('products:create');
   const canAddWarehouse = hasPermission('warehouses:create');
   const filteredPosProducts = useMemo(() => {
     const q = posSearch.trim().toLowerCase();
-    if (!q) return productsList.slice(0, 12);
-    return productsList
+    if (!q) return sellable.slice(0, 12);
+    return sellable
       .filter(
         (p) =>
           p.name.toLowerCase().includes(q) ||
@@ -203,11 +207,11 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
           (p.barcode && p.barcode.toLowerCase().includes(q)),
       )
       .slice(0, 12);
-  }, [productsList, posSearch]);
+  }, [sellable, posSearch]);
 
-  const addProductToCart = (prod: Product) => {
+  const addItemToCart = (item: SellableItem) => {
     setLines((prev) => {
-      const idx = prev.findIndex((l) => l.productId === prod.id);
+      const idx = prev.findIndex((l) => l.key === item.key);
       if (idx >= 0) {
         return prev.map((l, i) =>
           i === idx ? { ...l, quantity: String(Number(l.quantity) + 1) } : l,
@@ -216,29 +220,66 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       return [
         ...prev,
         {
-          productId: prod.id,
-          name: prod.name,
-          sku: prod.sku,
+          key: item.key,
+          productId: item.productId,
+          variantId: item.variantId,
+          name: item.name,
+          sku: item.sku,
+          unit: item.unit,
           quantity: '1',
-          unitPrice: hasSellingPrice(prod.sellingPrice) ? String(Number(prod.sellingPrice)) : '',
-          taxRate: String(Number(prod.taxRate)),
+          unitPrice: hasSellingPrice(item.sellingPrice) ? String(Number(item.sellingPrice)) : '',
+          gst: toGstChoice(item),
         },
       ];
     });
   };
 
+  const updateLine = (idx: number, patch: Partial<CartLine>) =>
+    setLines((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+
+  const scanCode = async () => {
+    const code = posSearch.trim();
+    if (!code) return;
+    try {
+      const item =
+        filteredPosProducts.length === 1
+          ? filteredPosProducts[0]
+          : await findSellableItem(code, warehouseId, sellable);
+      addItemToCart(item);
+      setPosSearch('');
+    } catch (err) {
+      showToast('error', 'Product not found', apiErrorMessage(err));
+    }
+  };
+
+  /** Explains why a cart line cannot be billed as typed, or returns null. */
+  const lineProblem = (l: CartLine): string | null => {
+    const problem = quantityProblem(l.quantity, l.unit);
+    if (problem) return problem;
+    const stocked = sellable.find((s) => s.key === l.key);
+    if (sellableLoading || !selectedWarehouse) return null;
+    if (!stocked) return `Not stocked in ${selectedWarehouse.name}`;
+    return Number(l.quantity) > Number(stocked.stock)
+      ? `Only ${formatNumber(stocked.stock, 3)} ${l.unit} available`
+      : null;
+  };
+
+  // Mirrors the server: no GST without a GSTIN, and export bills are zero-rated.
+  const gstEnabled = canChargeGst(activeOrg) && mode !== 'export';
+
   const cartEstimatedTotal = useMemo(() => {
-    return lines.reduce((sum, l) => {
-      const base = Number(l.quantity || 0) * Number(l.unitPrice || 0);
-      const gst = mode === 'proforma' || (mode === 'export' && exportType === 'export_proforma') ? 0 : base * (Number(l.taxRate || 0) / 100);
-      return sum + base + gst;
-    }, 0);
-  }, [lines, mode, exportType]);
+    return lines.reduce(
+      (sum, l) =>
+        sum + calcLine({ ...l, taxRate: l.gst.taxRate, gstEnabled }).total.toNumber(),
+      0,
+    );
+  }, [lines, gstEnabled]);
 
   useCreateParam(() => setCreateOpen(true));
 
   const createMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
+      assertQuantities(lines);
       const targetDocType =
         mode === 'export' ? exportType : (cfg.docTypeQuery as SalesInvoice['docType']);
       const shouldFinalize =
@@ -266,15 +307,17 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
         initialPayment:
           mode === 'pos_bill' && cartEstimatedTotal > 0
             ? {
-                amount: Number(cartEstimatedTotal.toFixed(2)),
+                // No amount: the server settles its own total in full.
                 paymentMethod: posTender,
               }
             : undefined,
         items: lines.map((l) => ({
           productId: l.productId,
+          variantId: l.variantId,
           quantity: Number(l.quantity),
           unitPrice: Number(l.unitPrice || 0),
-          taxRate: Number(l.taxRate),
+          gstType: l.gst.gstType,
+          taxRate: Number(l.gst.taxRate),
         })),
         idempotencyKey: `sales-${mode}-${Date.now()}`,
       });
@@ -434,10 +477,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                   value={posSearch}
                   onChange={(e) => setPosSearch(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && filteredPosProducts.length === 1) {
-                      addProductToCart(filteredPosProducts[0]);
-                      setPosSearch('');
-                    }
+                    if (e.key === 'Enter') void scanCode();
                   }}
                   placeholder="Scan barcode or search product / SKU..."
                   className="w-full h-10 pl-9 pr-3 text-sm rounded-md border border-line bg-surface text-ink"
@@ -459,10 +499,9 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                     : undefined
                 }
               >
-                <option value="">Default Store / Warehouse</option>
-                {warehousesList.map((w) => (
+                {warehouses.map((w) => (
                   <option key={w.id} value={w.id}>
-                    {w.name}{w.isShared ? ' [Shared]' : ''}
+                    {warehouseLabel(w)}
                   </option>
                 ))}
               </Select>
@@ -485,7 +524,11 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
             {filteredPosProducts.length === 0 ? (
               <div className="py-8 text-center border border-dashed border-line rounded-lg space-y-2">
                 <p className="text-xs text-ink-secondary">
-                  No products found{posSearch.trim() ? ` matching "${posSearch.trim()}"` : ''}.
+                  {sellableLoading
+                    ? 'Loading products...'
+                    : posSearch.trim()
+                      ? `No products in ${selectedWarehouse?.name ?? 'this warehouse'} match "${posSearch.trim()}".`
+                      : `No products are stocked in ${selectedWarehouse?.name ?? 'this warehouse'} yet.`}
                 </p>
                 {canAddProduct && (
                   <Button
@@ -507,16 +550,18 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {filteredPosProducts.map((p) => (
                   <button
-                    key={p.id}
+                    key={p.key}
                     type="button"
-                    onClick={() => addProductToCart(p)}
+                    onClick={() => addItemToCart(p)}
                     className="text-left p-3 rounded-lg border border-line bg-surface hover:border-brand hover:bg-surface-subtle transition-colors"
                   >
                     <div className="font-medium text-sm text-ink truncate">{p.name}</div>
                     <div className="text-xs text-ink-secondary">{p.sku}</div>
                     <div className="mt-1.5 flex items-center justify-between text-xs font-semibold text-brand">
                       <span>{formatSellingPrice(p.sellingPrice, orgCurrency)}</span>
-                      <Badge variant="neutral">Stock: {Number(p.currentStock ?? 0)}</Badge>
+                      <Badge variant="neutral">
+                        Stock: {formatNumber(p.stock, 3)} {p.unit}
+                      </Badge>
                     </div>
                   </button>
                 ))}
@@ -541,11 +586,11 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <Select
-                  label="Customer (Optional)"
+                  label="Buyer (Optional)"
                   size="sm"
                   value={customerId}
                   onChange={(e) => setCustomerId(e.target.value)}
-                  addNewLabel="Add New Customer"
+                  addNewLabel="Add New Buyer"
                   onAddNew={
                     canAddCustomer
                       ? (q) => {
@@ -569,53 +614,62 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                 )}
               </div>
 
+              {lines.length > 0 && (
+                <div className="flex items-center gap-2 text-[11px] font-semibold text-ink-secondary border-b border-line pb-1.5">
+                  <span className="flex-1">Item</span>
+                  <span className="w-16 text-right">Qty</span>
+                  <span className="w-24 text-right">Rate (₹)</span>
+                  <span className="w-[22px]" />
+                </div>
+              )}
               <div className="divide-y divide-line max-h-60 overflow-y-auto">
                 {lines.length === 0 ? (
                   <p className="text-xs text-ink-secondary py-6 text-center">
                     Click products on the left or scan a barcode to add items.
                   </p>
                 ) : (
-                  lines.map((l, idx) => (
-                    <div key={l.productId} className="py-2 flex items-center gap-2 text-xs">
-                      <div className="flex-1 min-w-0">
-                        <div className="font-medium text-ink truncate">{l.name}</div>
-                        <div className="text-[11px] text-ink-muted">{l.sku}</div>
+                  lines.map((l, idx) => {
+                    const problem = lineProblem(l);
+                    return (
+                      <div key={l.key} className="py-2 flex items-center gap-2 text-xs">
+                        <div className="flex-1 min-w-0">
+                          <div className="font-medium text-ink truncate">{l.name}</div>
+                          {problem ? (
+                            <div className="text-[11px] text-status-errorText">{problem}</div>
+                          ) : (
+                            <div className="text-[11px] text-ink-muted">
+                              {l.sku} · {l.unit}
+                            </div>
+                          )}
+                        </div>
+                        <input
+                          {...quantityInputProps(l.unit)}
+                          aria-label={`Quantity for ${l.name}`}
+                          value={l.quantity}
+                          onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+                          className="w-16 h-8 px-2 rounded border border-line bg-surface text-ink text-right"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          placeholder="Rate"
+                          aria-label={`Rate for ${l.name}`}
+                          value={l.unitPrice}
+                          onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+                          className="w-24 h-8 px-2 rounded border border-line bg-surface text-ink text-right"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Remove ${l.name}`}
+                          onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                          className="p-1 text-ink-muted hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        placeholder="Rate"
-                        aria-label={`Rate for ${l.name}`}
-                        value={l.unitPrice}
-                        onChange={(e) =>
-                          setLines((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, unitPrice: e.target.value } : row)),
-                          )
-                        }
-                        className="w-20 h-8 px-2 rounded border border-line bg-surface text-ink text-right"
-                      />
-                      <input
-                        type="number"
-                        min="1"
-                        aria-label={`Quantity for ${l.name}`}
-                        value={l.quantity}
-                        onChange={(e) =>
-                          setLines((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, quantity: e.target.value } : row)),
-                          )
-                        }
-                        className="w-16 h-8 px-2 rounded border border-line bg-surface text-ink text-right"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                        className="p-1 text-ink-muted hover:text-red-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -731,10 +785,9 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                     : undefined
                 }
               >
-                <option value="">Default Warehouse</option>
-                {warehousesList.map((w) => (
+                {warehouses.map((w) => (
                   <option key={w.id} value={w.id}>
-                    {w.name}{w.isShared ? ' [Shared]' : ''}
+                    {warehouseLabel(w)}
                   </option>
                 ))}
               </Select>
@@ -792,8 +845,8 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                   size="sm"
                   value=""
                   onChange={(e) => {
-                    const p = productsList.find((x) => x.id === e.target.value);
-                    if (p) addProductToCart(p);
+                    const item = sellable.find((x) => x.key === e.target.value);
+                    if (item) addItemToCart(item);
                   }}
                   addNewLabel="Add New Product"
                   onAddNew={
@@ -806,66 +859,72 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
                   }
                 >
                   <option value="">+ Add Product...</option>
-                  {productsList.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name} ({p.sku})</option>
+                  {sellable.map((p) => (
+                    <option key={p.key} value={p.key}>
+                      {p.name} ({p.sku}) | Stock: {formatNumber(p.stock, 3)} {p.unit}
+                    </option>
                   ))}
                 </Select>
               </div>
-              {lines.map((l, idx) => (
-                <div key={l.productId} className="grid grid-cols-12 gap-2 items-center text-xs">
-                  <div className="col-span-5 font-medium text-ink truncate">{l.name}</div>
-                  <div className="col-span-2">
-                    <input
-                      type="number"
-                      min="1"
-                      value={l.quantity}
-                      onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, quantity: e.target.value } : r)),
-                        )
-                      }
-                      className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
-                    />
-                  </div>
-                  <div className="col-span-2">
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      placeholder="Enter rate"
-                      value={l.unitPrice}
-                      onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, unitPrice: e.target.value } : r)),
-                        )
-                      }
-                      className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
-                    />
-                  </div>
-                  <div className="col-span-2">
-                    <input
-                      type="number"
-                      min="0"
-                      value={l.taxRate}
-                      onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, taxRate: e.target.value } : r)),
-                        )
-                      }
-                      className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
-                    />
-                  </div>
-                  <div className="col-span-1 text-right">
-                    <button
-                      type="button"
-                      onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-1.5 text-ink-muted hover:text-red-600"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+              {lines.length > 0 && (
+                <div className="grid grid-cols-12 gap-2 text-xs font-semibold text-ink-secondary">
+                  <span className="col-span-4">Item</span>
+                  <span className="col-span-2">Qty</span>
+                  <span className="col-span-2">Rate</span>
+                  <span className="col-span-3">GST %</span>
                 </div>
-              ))}
+              )}
+              {lines.map((l, idx) => {
+                const problem = quantityProblem(l.quantity, l.unit);
+                return (
+                  <div key={l.key} className="grid grid-cols-12 gap-2 items-center text-xs">
+                    <div className="col-span-4 min-w-0">
+                      <div className="font-medium text-ink truncate">{l.name}</div>
+                      {problem && <div className="text-[11px] text-status-errorText">{problem}</div>}
+                    </div>
+                    <div className="col-span-2">
+                      <input
+                        {...quantityInputProps(l.unit)}
+                        aria-label={`Quantity for ${l.name}`}
+                        value={l.quantity}
+                        onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+                        className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="Enter rate"
+                        aria-label={`Rate for ${l.name}`}
+                        value={l.unitPrice}
+                        onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+                        className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <GstSelect
+                        size="sm"
+                        aria-label={`GST for ${l.name}`}
+                        disabled={!gstEnabled}
+                        value={l.gst}
+                        onChange={(gst) => updateLine(idx, { gst })}
+                      />
+                    </div>
+                    <div className="col-span-1 text-right">
+                      <button
+                        type="button"
+                        aria-label={`Remove ${l.name}`}
+                        onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1.5 text-ink-muted hover:text-red-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
             <Input label="Notes / Remarks" value={notes} onChange={(e) => setNotes(e.target.value)} />
@@ -891,6 +950,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       <QuickAddCustomerModal
         open={custQuickOpen}
         onClose={() => setCustQuickOpen(false)}
+        variant={mode === 'pos_bill' ? 'pos' : 'customer'}
         initialName={custInitialName}
         onCreated={(cust) => {
           setExtraCustomers((p) => [...p, cust]);
@@ -901,18 +961,14 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setWarehouseId(wh.id);
-        }}
+        onCreated={addWarehouse}
       />
       <QuickAddProductModal
         open={prodQuickOpen}
         onClose={() => setProdQuickOpen(false)}
         initialName={prodInitialName}
         onCreated={(prod) => {
-          setExtraProducts((p) => [...p, prod]);
-          addProductToCart(prod);
+          toSellableItems(prod).forEach(addItemToCart);
           setPosSearch('');
         }}
       />

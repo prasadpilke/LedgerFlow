@@ -15,6 +15,7 @@ import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product } from '../../types/api';
 import { formatSellingPrice } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { quantityInputProps } from '../../utils/unitPrecision';
 
 interface PriceListSummary {
   id: string;
@@ -76,13 +77,13 @@ export function PriceListsPage() {
   const customersQ = useQuery({
     queryKey: ['customers-lookup-pl'],
     enabled: modalOpen,
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=200'),
+    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
   });
 
   const productsQ = useQuery({
     queryKey: ['products-lookup-pl'],
     enabled: modalOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=200&status=active'),
+    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
   const saveMutation = useMutation({
@@ -299,9 +300,9 @@ export function PriceListsPage() {
                 <div className="col-span-2">
                   <Input
                     label={idx === 0 ? 'Min Qty' : undefined}
-                    type="number"
-                    min="1"
-                    step="0.01"
+                    {...quantityInputProps(
+                      mergeCreated(products, extraProducts).find((pr) => pr.id === r.productId)?.unitShortName,
+                    )}
                     value={r.minQuantity}
                     onChange={(e) =>
                       setRules((p) =>

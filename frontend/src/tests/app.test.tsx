@@ -431,7 +431,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     expect(onAddNew).toHaveBeenCalledWith('Mahavir Traders');
   });
 
-  it('renders QuickAddProductModal with optional Selling Price label and placeholder', () => {
+  it('renders QuickAddProductModal with a required Selling Price and an optional Purchase Price', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -450,8 +450,8 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     );
 
     expect(screen.getByDisplayValue('Tata Salt 1kg')).toBeInTheDocument();
-    expect(screen.getByText(/Selling Price \(Optional\)/i)).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('Leave blank to set during billing')).toBeInTheDocument();
+    expect(screen.getByLabelText('Selling Price*')).toBeInTheDocument();
+    expect(screen.getByText('Purchase Price (Optional)')).toBeInTheDocument();
   });
 
   it('normalizes Indian WhatsApp numbers, builds device-aware share URLs, and handles missing phone fallback', async () => {

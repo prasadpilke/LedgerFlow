@@ -5,6 +5,7 @@ import { requirePermission } from '../../middleware/requirePermission.js';
 import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider, FileStorageProvider } from '../../providers/interfaces.js';
+import { GST_TYPES, isStandardGstRate } from '../../utils/gstOptions.js';
 import { validateAndSanitizeImage } from '../../utils/imageValidation.js';
 import { ForbiddenError } from '../../utils/errors.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
@@ -18,6 +19,10 @@ const nullableOptionalPrice = z.preprocess(
   },
   z.coerce.number().min(0).nullable().optional(),
 );
+
+const requiredSellingPrice = z.coerce
+  .number({ invalid_type_error: 'Selling price is required' })
+  .positive('Selling price must be more than 0');
 
 const nullableOptionalUuid = z.preprocess(
   (val) => {
@@ -37,9 +42,13 @@ const createProductSchema = z.object({
   categoryId: nullableOptionalUuid,
   preferredSupplierId: nullableOptionalUuid,
   unitId: z.string().uuid(),
-  purchasePrice: z.coerce.number().min(0),
-  sellingPrice: nullableOptionalPrice,
-  taxRate: z.coerce.number().min(0).max(100).default(0),
+  purchasePrice: nullableOptionalPrice,
+  sellingPrice: requiredSellingPrice,
+  gstType: z.enum(GST_TYPES).nullable().optional(),
+  taxRate: z.coerce
+    .number()
+    .refine(isStandardGstRate, 'Choose a GST rate from the list')
+    .default(0),
   isTaxExempt: z.boolean().optional().default(false),
   openingStock: z.coerce.number().min(0).optional().default(0),
   minStockLevel: z.coerce.number().min(0).optional().default(0),
@@ -123,6 +132,7 @@ export function createProductRouter(
       const q = paginationQuerySchema
         .extend({
           categoryId: z.string().uuid().optional(),
+          warehouseId: z.string().uuid().optional(),
           status: z.enum(['active', 'archived', 'all']).optional(),
           lowStockOnly: z
             .string()
@@ -150,7 +160,8 @@ export function createProductRouter(
     async (req: Request, res: Response, next) => {
       try {
         const code = String(req.query.code || '');
-        const match = await service.lookupByCode(req.tenant!.organizationId, code);
+        const warehouseId = z.string().uuid().optional().parse(req.query.warehouseId);
+        const match = await service.lookupByCode(req.tenant!.organizationId, code, warehouseId);
         res.json({
           success: true,
           data: match ? redactProductCost(match, canViewProductCosts(req)) : null,

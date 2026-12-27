@@ -26,6 +26,7 @@ import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData, Product, SalesInvoice, Supplier } from '../../types/api';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertLineQuantities, quantityInputProps } from '../../utils/unitPrecision';
 
 export type SalesExtensionSection = 'auto-billing' | 'job-work' | 'e-invoice';
 
@@ -133,9 +134,13 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
     enabled: modalOpen && section === 'auto-billing',
   });
 
+  const schedProducts = mergeCreated(productsQ.data?.items, extraProducts);
+  const schedUnit = schedProducts.find((p) => p.id === schedProdId)?.unitShortName;
+
   const createSchedMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/sales-ext/recurring', {
+    mutationFn: async () => {
+      assertLineQuantities([{ productId: schedProdId, quantity: schedQty }], schedProducts);
+      return apiClient.post('/sales-ext/recurring', {
         scheduleName: schedName,
         customerId: schedCustId || null,
         frequency: schedFreq,
@@ -144,7 +149,8 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
         templatePayload: {
           items: [{ productId: schedProdId, quantity: Number(schedQty) }],
         },
-      }),
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['sales-recurring'] });
       showToast('success', 'Recurring schedule created');
@@ -341,12 +347,12 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                     }
                   >
                     <option value="">Select Product...</option>
-                    {mergeCreated(productsQ.data?.items, extraProducts).map((p) => (
+                    {schedProducts.map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </Select>
                 </div>
-                <Input label="Qty" type="number" min="1" value={schedQty} onChange={(e) => setSchedQty(e.target.value)} />
+                <Input label="Qty" {...quantityInputProps(schedUnit)} value={schedQty} onChange={(e) => setSchedQty(e.target.value)} />
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
@@ -477,7 +483,7 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                 <div className="col-span-1">
                   <Input label="Material / Item" value={jwItemName} onChange={(e) => setJwItemName(e.target.value)} />
                 </div>
-                <Input label="Qty" type="number" min="1" value={jwQty} onChange={(e) => setJwQty(e.target.value)} />
+                <Input label="Qty" {...quantityInputProps(null)} value={jwQty} onChange={(e) => setJwQty(e.target.value)} />
                 <Input label="Unit Value" type="number" min="0" value={jwCost} onChange={(e) => setJwCost(e.target.value)} />
               </div>
               <div className="flex justify-end gap-2 pt-2">

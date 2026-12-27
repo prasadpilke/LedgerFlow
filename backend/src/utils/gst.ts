@@ -40,6 +40,23 @@ const GST_STATE_NAMES: Record<string, string> = {
   '38': 'Ladakh',
 };
 
+export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+
+/** A business without a GSTIN cannot charge GST, so all its bills are Non-GST. */
+export function canChargeGst(org: { gstRegistered: boolean; gstin: string | null }): boolean {
+  return org.gstRegistered && Boolean(org.gstin?.trim());
+}
+
+/** Numeric state code used on GST documents, from a GSTIN or a state name. */
+export function gstStateCode(source: { gstin?: string | null; state?: string | null }): number | null {
+  const fromGstin = source.gstin?.trim().slice(0, 2) ?? '';
+  if (GST_STATE_NAMES[fromGstin]) return Number(fromGstin);
+  const normalize = (name: string) => name.toLowerCase().replace(/&/g, 'and').replace(/[^a-z]/g, '');
+  const wanted = normalize(source.state ?? '');
+  const match = Object.entries(GST_STATE_NAMES).find(([, name]) => normalize(name) === wanted);
+  return match ? Number(match[0]) : null;
+}
+
 /** The first two digits of a GSTIN are the state code. */
 export function stateFromGstin(gstin: string | null | undefined): string | null {
   return GST_STATE_NAMES[gstin?.trim().slice(0, 2) ?? ''] ?? null;
@@ -49,10 +66,11 @@ export interface GstLineInput {
   quantity: string | number;
   unitPrice: string | number;
   discountPercent?: string | number;
+  /** Rupee discount on the line. Used instead of the percentage when given. */
+  discountAmount?: string | number;
   taxRate: string | number;
   isTaxExempt: boolean;
   gstApplicable: boolean;
-  taxInclusive: boolean;
   isInterState: boolean;
 }
 
@@ -72,34 +90,21 @@ export interface GstLineResult {
 
 /**
  * Computes line-item discount, taxable value, CGST/SGST or IGST split, and line total
- * using exact decimal arithmetic (ROUND_HALF_UP).
+ * using exact decimal arithmetic (ROUND_HALF_UP). Prices are base rates; GST is added on top.
  */
 export function calculateGstLine(input: GstLineInput): GstLineResult {
   const qty = dec(input.quantity);
   const price = dec(input.unitPrice);
-  const discPct = dec(input.discountPercent ?? 0);
   const effectiveTaxRate =
     !input.gstApplicable || input.isTaxExempt ? new Decimal(0) : dec(input.taxRate);
 
   const gross = qty.mul(price);
-  const discount = gross.mul(discPct).div(100);
-  const netAfterDiscount = gross.minus(discount);
-
-  let taxable: Decimal;
-  let taxTotal: Decimal;
-
-  if (effectiveTaxRate.isZero()) {
-    taxable = netAfterDiscount;
-    taxTotal = new Decimal(0);
-  } else if (input.taxInclusive) {
-    // Price already includes tax: taxable = net / (1 + rate/100)
-    const divisor = new Decimal(1).plus(effectiveTaxRate.div(100));
-    taxable = netAfterDiscount.div(divisor);
-    taxTotal = netAfterDiscount.minus(taxable);
-  } else {
-    taxable = netAfterDiscount;
-    taxTotal = taxable.mul(effectiveTaxRate).div(100);
-  }
+  const discount =
+    input.discountAmount !== undefined
+      ? dec(input.discountAmount)
+      : gross.mul(dec(input.discountPercent ?? 0)).div(100);
+  const taxable = gross.minus(discount);
+  const taxTotal = taxable.mul(effectiveTaxRate).div(100);
 
   const roundedTaxable = new Decimal(round2(taxable));
   const roundedTax = new Decimal(round2(taxTotal));

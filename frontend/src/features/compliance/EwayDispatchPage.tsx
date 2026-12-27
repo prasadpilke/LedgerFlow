@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Plus, Truck } from 'lucide-react';
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Button } from '../../components/ui/Button';
 import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
@@ -11,10 +12,12 @@ import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { SalesInvoice } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
+import { INDIAN_STATES } from '../../utils/indianStates';
 
 interface EwayRow {
   eway: {
     id: string;
+    salesInvoiceId: string;
     ewayBillNumber: string | null;
     transporterName: string | null;
     transporterId: string | null;
@@ -23,7 +26,7 @@ interface EwayRow {
     transportMode: string;
     validUntil: string | null;
     status: string;
-    nicPayload: Record<string, unknown>;
+    nicPayload: { billLists?: Array<{ itemList?: unknown[] }> } | null;
   };
   invoiceNumber: string;
   invoiceDate: string;
@@ -31,6 +34,9 @@ interface EwayRow {
   customerName: string;
   grandTotal: string;
 }
+
+/** Files made before the export was corrected have no item list and are refused by the portal. */
+const isUploadable = (row: EwayRow) => Boolean(row.eway.nicPayload?.billLists?.[0]?.itemList?.length);
 
 export function EwayDispatchPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -43,7 +49,9 @@ export function EwayDispatchPage() {
   const [transporterName, setTransporterName] = useState('');
   const [transporterId, setTransporterId] = useState('');
   const [vehicleNumber, setVehicleNumber] = useState('');
-  const [distanceKm, setDistanceKm] = useState('50');
+  const [distanceKm, setDistanceKm] = useState('');
+  const [toPincode, setToPincode] = useState('');
+  const [toState, setToState] = useState('');
   const [transportMode, setTransportMode] = useState<'road' | 'rail' | 'air' | 'ship'>('road');
 
   const ewayQ = useQuery({
@@ -61,13 +69,18 @@ export function EwayDispatchPage() {
         vehicleNumber,
         distanceKm: Number(distanceKm),
         transportMode,
+        toPincode: toPincode || undefined,
+        toState: toState || undefined,
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['eway-bills'] });
-      showToast('success', 'E-Waybill generated');
+      showToast('success', 'E-way bill file ready', 'Download the JSON and upload it on ewaybillgst.gov.in.');
       setModalOpen(false);
+      setSalesInvoiceId('');
+      setToPincode('');
+      setToState('');
     },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'E-way bill not created', apiErrorMessage(e)),
   });
 
   const downloadEwbJson = (row: EwayRow) => {
@@ -84,12 +97,12 @@ export function EwayDispatchPage() {
     <div className="space-y-5">
       <PageHeader
         title="E-Way Dispatch"
-        subtitle="Generate NIC E-Waybill records from finalized Invoices or Dispatch Challans with transporter & vehicle logs"
+        subtitle="Make the JSON file for ewaybillgst.gov.in from a finalized invoice or dispatch challan, then save the number the portal returns"
         actions={
           hasPermission('invoices:edit', 'delivery_challans:edit') && (
             <Button onClick={() => setModalOpen(true)}>
               <Plus className="h-4 w-4" />
-              Generate E-Waybill
+              New E-Way Bill
             </Button>
           )
         }
@@ -112,7 +125,16 @@ export function EwayDispatchPage() {
           <tbody className="divide-y divide-line">
             {(ewayQ.data?.items ?? []).map((r) => (
               <tr key={r.eway.id}>
-                <td className="px-4 py-3 font-mono text-xs font-semibold text-brand">{r.eway.ewayBillNumber}</td>
+                <td className="px-4 py-3 text-xs">
+                  {isUploadable(r) && r.eway.ewayBillNumber && (
+                    <div className="font-mono font-semibold text-ink">{r.eway.ewayBillNumber}</div>
+                  )}
+                  {isUploadable(r) && (
+                    <Link to={`/sales/invoices/${r.eway.salesInvoiceId}`} className="text-brand hover:underline">
+                      {r.eway.ewayBillNumber ? 'Change' : 'Add number from portal'}
+                    </Link>
+                  )}
+                </td>
                 <td className="px-4 py-3">
                   <div className="font-medium">{r.invoiceNumber}</div>
                   <div className="text-xs text-ink-secondary">{formatCurrency(r.grandTotal, currency)}</div>
@@ -126,17 +148,21 @@ export function EwayDispatchPage() {
                 <td className="px-4 py-3">{r.eway.validUntil ? formatDate(r.eway.validUntil) : '-'}</td>
                 <td className="px-4 py-3"><StatusBadge status={r.eway.status} /></td>
                 <td className="px-4 py-3 text-right">
-                  <Button size="sm" variant="secondary" onClick={() => downloadEwbJson(r)}>
-                    <Download className="h-3.5 w-3.5" />
-                    NIC JSON
-                  </Button>
+                  {isUploadable(r) ? (
+                    <Button size="sm" variant="secondary" onClick={() => downloadEwbJson(r)}>
+                      <Download className="h-3.5 w-3.5" />
+                      NIC JSON
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-ink-secondary">Old format, create it again</span>
+                  )}
                 </td>
               </tr>
             ))}
             {(ewayQ.data?.items ?? []).length === 0 && (
               <tr>
                 <td colSpan={8} className="px-4 py-8 text-center text-ink-secondary">
-                  No E-Waybills generated yet. Click "Generate E-Waybill" for any finalized invoice or challan.
+                  No e-way bills yet. Click "New E-Way Bill" for any finalized invoice or challan.
                 </td>
               </tr>
             )}
@@ -144,7 +170,7 @@ export function EwayDispatchPage() {
         </table>
       </Card>
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Generate E-Waybill">
+      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="New E-Way Bill">
         <div className="space-y-3">
           <Select label="Sales Invoice / Dispatch Challan" value={salesInvoiceId} onChange={(e) => setSalesInvoiceId(e.target.value)}>
             <option value="">Select Document...</option>
@@ -155,24 +181,48 @@ export function EwayDispatchPage() {
             ))}
           </Select>
           <div className="grid grid-cols-2 gap-3">
+            <Input
+              label="Delivery Pincode"
+              inputMode="numeric"
+              maxLength={6}
+              description="Leave blank to use the saved pincode of the buyer"
+              value={toPincode}
+              onChange={(e) => setToPincode(e.target.value.replace(/\D/g, ''))}
+            />
+            <Select label="Delivery State" value={toState} onChange={(e) => setToState(e.target.value)}>
+              <option value="">Same as buyer</option>
+              {INDIAN_STATES.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
             <Input label="Transporter Name" value={transporterName} onChange={(e) => setTransporterName(e.target.value)} />
-            <Input label="Transporter ID / GSTIN" value={transporterId} onChange={(e) => setTransporterId(e.target.value.toUpperCase())} />
+            <Input label="Transporter ID / GSTIN" maxLength={15} placeholder="15 characters" value={transporterId} onChange={(e) => setTransporterId(e.target.value.toUpperCase())} />
           </div>
           <div className="grid grid-cols-3 gap-3">
-            <Input label="Vehicle Number" placeholder="KA01AB1234" value={vehicleNumber} onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())} />
+            <Input label="Vehicle Number" placeholder="KA01AB1234" disabled={transportMode !== 'road'} value={vehicleNumber} onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())} />
             <Input label="Distance (km)" type="number" min="1" value={distanceKm} onChange={(e) => setDistanceKm(e.target.value)} />
-            <Select label="Transport Mode" value={transportMode} onChange={(e) => setTransportMode(e.target.value as 'road' | 'rail' | 'air' | 'ship')}>
+            <Select label="Transport Mode" value={transportMode} onChange={(e) => {
+              setTransportMode(e.target.value as 'road' | 'rail' | 'air' | 'ship');
+              if (e.target.value !== 'road') setVehicleNumber('');
+            }}>
               <option value="road">Road</option>
               <option value="rail">Rail</option>
               <option value="air">Air</option>
               <option value="ship">Ship</option>
             </Select>
           </div>
+          <p className="text-xs text-ink-secondary">
+            Enter a vehicle number, or a transporter ID if the transporter will add the vehicle.
+          </p>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button disabled={!salesInvoiceId} isLoading={createMutation.isPending} onClick={() => createMutation.mutate()}>
+            <Button disabled={!salesInvoiceId || !distanceKm || !(vehicleNumber || transporterId)} isLoading={createMutation.isPending} onClick={() => createMutation.mutate()}>
               <Truck className="h-4 w-4" />
-              Generate EWB &amp; NIC JSON
+              Create NIC JSON
             </Button>
           </div>
         </div>

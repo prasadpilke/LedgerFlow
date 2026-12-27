@@ -30,6 +30,7 @@ import { createOrganizationRouter } from './modules/organizations/organization.r
 import { createPaymentRouter } from './modules/payments/payment.routes.js';
 import { createPublicRouter } from './modules/public/public.routes.js';
 import { createPriceListRouter } from './modules/priceLists/priceList.routes.js';
+import { createBusinessImageRouter } from './modules/businessImages/businessImage.routes.js';
 import { createCategoryRouter } from './modules/products/category.routes.js';
 import { createProductRouter } from './modules/products/product.routes.js';
 import { createUnitRouter } from './modules/products/unit.routes.js';
@@ -220,7 +221,7 @@ export function createApp(deps: AppDependencies): Express {
       if (path.startsWith('/payments')) return { entity: 'payments', action };
       if (path.startsWith('/expenses')) return { entity: 'expenses', action };
       if (path.startsWith('/organizations/businesses')) return { entity: 'businesses', action };
-      if (path.startsWith('/organizations') || path.startsWith('/terms-templates')) {
+      if (path.startsWith('/organizations') || path.startsWith('/terms-templates') || path.startsWith('/business-images')) {
         return { entity: 'settings', action };
       }
       if (path.startsWith('/approvals')) return { entity: 'expenses', action };
@@ -267,6 +268,7 @@ export function createApp(deps: AppDependencies): Express {
     requireBusinessContext,
     createOrganizationRouter(deps.dbProvider, deps.storageProvider),
   );
+  v1.use('/business-images', authenticate, requireBusinessContext, createBusinessImageRouter(deps.dbProvider));
   v1.use('/products', authenticate, requireBusinessContext, createProductRouter(deps.dbProvider, deps.storageProvider));
   v1.use('/categories', authenticate, requireBusinessContext, createCategoryRouter(deps.dbProvider));
   v1.use('/units', authenticate, requireBusinessContext, createUnitRouter(deps.dbProvider));

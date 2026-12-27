@@ -19,7 +19,7 @@ import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { PurchaseService } from '../purchases/purchase.service.js';
-import { assertProductsAccessible } from '../products/productAccess.js';
+import { assertProductQuantities, assertProductsAccessible } from '../products/productAccess.js';
 
 export interface CreateGoodsReceiptInput {
   supplierId: string;
@@ -212,6 +212,15 @@ export class GoodsReceiptService {
         (await this.inventoryService.getDefaultWarehouseId(tx, organizationId));
       await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'write');
       await assertProductsAccessible(tx, organizationId, input.items);
+      await assertProductQuantities(
+        tx,
+        organizationId,
+        input.items.flatMap((i) => [
+          { productId: i.productId, quantity: i.receivedQuantity },
+          { productId: i.productId, quantity: i.damagedQuantity ?? 0 },
+        ]),
+        { allowZero: true },
+      );
 
       const receiptDate = input.receiptDate || todayIsoDate();
       const grnNumber = await nextSequentialNumber(tx, {

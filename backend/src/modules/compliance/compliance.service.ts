@@ -1,16 +1,19 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import {
+  customers,
   ewayBills,
   gstPortalRecords,
   organizations,
   paymentFollowupRules,
   purchases,
+  salesInvoiceItems,
   salesInvoices,
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { NotFoundError } from '../../utils/errors.js';
 import { dec, round2, todayIsoDate } from '../../utils/money.js';
+import { buildEwayPayload, type EwayTransportInput } from './ewayPayload.js';
 
 const DEFAULT_FOLLOWUP_RULES = [
   {
@@ -97,15 +100,9 @@ export class ComplianceService {
   async createEwayBill(
     organizationId: string,
     userId: string,
-    input: {
+    input: EwayTransportInput & {
       salesInvoiceId: string;
       ewayBillNumber?: string;
-      transporterName?: string;
-      transporterId?: string;
-      vehicleNumber?: string;
-      distanceKm: number;
-      transportMode: 'road' | 'rail' | 'air' | 'ship';
-      supplyType?: string;
       validUntil?: string;
     },
   ) {
@@ -127,60 +124,54 @@ export class ComplianceService {
           ),
         )
         .limit(1);
-      if (!inv) throw new NotFoundError('Sales document not found');
+      if (!org || !inv) throw new NotFoundError('Sales document not found');
 
-      const ewbNo =
-        input.ewayBillNumber?.trim() ||
-        `EWB${String(Math.floor(1000000000 + Math.random() * 8999999999))}`;
+      const items = await tx
+        .select()
+        .from(salesInvoiceItems)
+        .where(
+          and(
+            eq(salesInvoiceItems.invoiceId, inv.id),
+            eq(salesInvoiceItems.organizationId, organizationId),
+          ),
+        );
+      const [buyer] = inv.customerId
+        ? await tx
+            .select({ pinCode: customers.pinCode })
+            .from(customers)
+            .where(
+              and(eq(customers.id, inv.customerId), eq(customers.organizationId, organizationId)),
+            )
+            .limit(1)
+        : [];
+      const nicPayload = buildEwayPayload(org, inv, items, buyer?.pinCode ?? null, input);
+      const [bill] = nicPayload.billLists;
+
+      // The portal issues the number after the file is uploaded, so it is saved later.
+      const ewayBillNumber = input.ewayBillNumber || inv.ewayBillNumber || null;
+      if (input.ewayBillNumber) {
+        await tx
+          .update(salesInvoices)
+          .set({ ewayBillNumber, updatedAt: new Date() })
+          .where(eq(salesInvoices.id, inv.id));
+      }
       const validDays = Math.max(1, Math.ceil((input.distanceKm || 100) / 200));
       const d = new Date();
       d.setUTCDate(d.getUTCDate() + validDays);
       const validUntil = input.validUntil || d.toISOString().slice(0, 10);
-
-      const nicPayload = {
-        version: '1.0.0421',
-        billLists: [
-          {
-            supplyType: input.supplyType || 'O',
-            subSupplyType: inv.docType === 'dispatch_challan' ? '5' : '1',
-            docType: inv.docType === 'dispatch_challan' ? 'CHL' : 'INV',
-            docNo: inv.invoiceNumber,
-            docDate: inv.invoiceDate.split('-').reverse().join('/'),
-            fromGstin: org?.gstin || 'URP',
-            fromTrdName: org?.name || '',
-            fromAddr1: org?.addressLine1 || '',
-            fromPlace: org?.city || '',
-            fromPincode: Number(org?.pinCode || 100001),
-            toGstin: inv.customerGstinSnapshot || 'URP',
-            toTrdName: inv.customerNameSnapshot,
-            toAddr1: inv.shippingAddressSnapshot || inv.billingAddressSnapshot || '',
-            toPlace: inv.placeOfSupply || '',
-            transMode: input.transportMode === 'road' ? '1' : input.transportMode === 'rail' ? '2' : input.transportMode === 'air' ? '3' : '4',
-            transDistance: input.distanceKm,
-            transporterName: input.transporterName || '',
-            transporterId: input.transporterId || '',
-            vehicleNo: input.vehicleNumber?.toUpperCase() || '',
-            totInvValue: Number(inv.grandTotal),
-            taxableValue: Number(inv.taxableAmount),
-            cgstValue: Number(inv.cgstAmount),
-            sgstValue: Number(inv.sgstAmount),
-            igstValue: Number(inv.igstAmount),
-          },
-        ],
-      };
 
       const [created] = await tx
         .insert(ewayBills)
         .values({
           organizationId,
           salesInvoiceId: inv.id,
-          ewayBillNumber: ewbNo,
+          ewayBillNumber,
           transporterName: input.transporterName || null,
-          transporterId: input.transporterId || null,
-          vehicleNumber: input.vehicleNumber?.toUpperCase() || null,
+          transporterId: bill.transporterId || null,
+          vehicleNumber: bill.vehicleNo || null,
           distanceKm: input.distanceKm,
           transportMode: input.transportMode,
-          supplyType: input.supplyType || 'outward',
+          supplyType: 'outward',
           validUntil,
           status: 'generated',
           nicPayload,
@@ -194,7 +185,7 @@ export class ComplianceService {
         action: 'eway_bill.created',
         entityType: 'eway_bill',
         entityId: created.id,
-        metadata: { ewayBillNumber: ewbNo, invoiceNumber: inv.invoiceNumber },
+        metadata: { ewayBillNumber, invoiceNumber: inv.invoiceNumber },
       });
 
       return created;

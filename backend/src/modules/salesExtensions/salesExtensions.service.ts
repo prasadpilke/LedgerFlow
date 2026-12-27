@@ -17,7 +17,7 @@ import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { SalesService } from '../sales/sales.service.js';
 import { InventoryService } from '../inventory/inventory.service.js';
-import { assertProductsAccessible } from '../products/productAccess.js';
+import { assertProductQuantities, assertProductsAccessible } from '../products/productAccess.js';
 
 function addFrequencyInterval(isoDate: string, frequency: string): string {
   const d = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`);
@@ -68,10 +68,13 @@ export class SalesExtensionsService {
       startDate: string;
       endDate?: string | null;
       autoFinalize?: boolean;
-      templatePayload: Record<string, unknown>;
+      templatePayload: Record<string, unknown> & {
+        items: Array<{ productId: string; quantity: number }>;
+      };
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      await assertProductQuantities(tx, organizationId, input.templatePayload.items);
       const [created] = await tx
         .insert(recurringSchedules)
         .values({
@@ -254,6 +257,13 @@ export class SalesExtensionsService {
         tx,
         organizationId,
         input.items.flatMap((i) => (i.productId ? [{ productId: i.productId }] : [])),
+      );
+      await assertProductQuantities(
+        tx,
+        organizationId,
+        input.items.flatMap((i) =>
+          i.productId ? [{ productId: i.productId, quantity: i.quantity }] : [],
+        ),
       );
 
       let partyName = 'External Job Worker';

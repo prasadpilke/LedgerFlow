@@ -46,7 +46,6 @@ const updateOrgSchema = z
 
 const updateSettingsSchema = z.object({
   allowNegativeStock: z.boolean().optional(),
-  taxInclusivePricing: z.boolean().optional(),
   defaultTaxRate: z.coerce.number().min(0).max(100).transform((v) => v.toFixed(4)).optional(),
   dateFormat: z.string().trim().max(30).optional(),
   language: z.string().trim().max(20).optional(),
@@ -83,8 +82,6 @@ const updateSettingsSchema = z.object({
   printTemplate: z.enum(['classic', 'compact', 'modern', 'detailed']).optional(),
   paperSize: z.enum(['A4', 'A5', 'thermal_80mm']).optional(),
   visibleFields: z.record(z.boolean()).optional(),
-  signatureImageUrl: z.string().max(500_000).nullable().optional(),
-  stampImageUrl: z.string().max(500_000).nullable().optional(),
   seriesConfig: z.record(z.unknown()).optional(),
 });
 

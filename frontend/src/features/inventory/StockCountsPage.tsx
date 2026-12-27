@@ -15,6 +15,7 @@ import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Warehouse } from '../../types/api';
 import { formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { quantityInputProps } from '../../utils/unitPrecision';
 
 interface StockCountSummary {
   id: string;
@@ -35,6 +36,7 @@ interface StockCountDetail extends StockCountSummary {
     productName: string;
     sku: string;
     variantName: string | null;
+    unitShortName: string;
     expectedQuantity: string;
     physicalQuantity: string | null;
     varianceQuantity: string | null;
@@ -350,9 +352,7 @@ export function StockCountsPage() {
                         <td className="px-3 py-2 text-right">
                           {session.status === 'draft' && canAdjust ? (
                             <input
-                              type="number"
-                              min="0"
-                              step="0.01"
+                              {...quantityInputProps(it.unitShortName, { allowZero: true })}
                               className="w-24 h-8 px-2 text-right rounded border border-line-strong bg-surface text-ink text-xs"
                               value={draft.qty}
                               onChange={(e) =>

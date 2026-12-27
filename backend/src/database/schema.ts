@@ -364,6 +364,7 @@ export const products = pgTable('products', {
   purchasePrice: numeric('purchase_price', { precision: 14, scale: 4 }).notNull().default('0'),
   sellingPrice: numeric('selling_price', { precision: 14, scale: 4 }),
   taxRate: numeric('tax_rate', { precision: 7, scale: 4 }).notNull().default('0'),
+  gstType: varchar('gst_type', { length: 20 }),
   isTaxExempt: boolean('is_tax_exempt').notNull().default(false),
   openingStock: numeric('opening_stock', { precision: 14, scale: 4 }).notNull().default('0'),
   minStockLevel: numeric('min_stock_level', { precision: 14, scale: 4 }).notNull().default('0'),
@@ -489,6 +490,7 @@ export const customers = pgTable('customers', {
   openingBalance: numeric('opening_balance', { precision: 14, scale: 2 }).notNull().default('0'),
   creditLimit: numeric('credit_limit', { precision: 14, scale: 2 }).notNull().default('0'),
   paymentTerms: varchar('payment_terms', { length: 100 }).default('Due on Receipt'),
+  logoUrl: text('logo_url'),
   notes: text('notes'),
   status: varchar('status', { length: 30 }).notNull().default('active'),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
@@ -588,6 +590,7 @@ export const purchaseItems = pgTable('purchase_items', {
   quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
   unitCost: numeric('unit_cost', { precision: 14, scale: 4 }).notNull(),
   discountAmount: numeric('discount_amount', { precision: 14, scale: 2 }).notNull().default('0'),
+  gstType: varchar('gst_type', { length: 20 }),
   taxRate: numeric('tax_rate', { precision: 7, scale: 4 }).notNull().default('0'),
   taxAmount: numeric('tax_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   lineTotal: numeric('line_total', { precision: 14, scale: 2 }).notNull().default('0'),
@@ -637,6 +640,8 @@ export const salesInvoices = pgTable(
     dueDate: date('due_date'),
     customerNameSnapshot: varchar('customer_name_snapshot', { length: 200 }).notNull(),
     customerPhoneSnapshot: varchar('customer_phone_snapshot', { length: 30 }),
+    customerEmailSnapshot: varchar('customer_email_snapshot', { length: 255 }),
+    customerLogoUrl: text('customer_logo_url'),
     customerGstinSnapshot: varchar('customer_gstin_snapshot', { length: 20 }),
     customerStateSnapshot: varchar('customer_state_snapshot', { length: 100 }),
     billingAddressSnapshot: text('billing_address_snapshot'),
@@ -682,6 +687,10 @@ export const salesInvoices = pgTable(
     signedQr: text('signed_qr'),
     eInvoiceStatus: varchar('e_invoice_status', { length: 30 }).notNull().default('not_applicable'),
     bankAccountId: uuid('bank_account_id'),
+    showSignature: boolean('show_signature').notNull().default(true),
+    signatureUrl: text('signature_url'),
+    stampUrl: text('stamp_url'),
+    ewayBillNumber: varchar('eway_bill_number', { length: 12 }),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     cancellationReason: text('cancellation_reason'),
     finalizedAt: timestamp('finalized_at', { withTimezone: true }),
@@ -720,9 +729,11 @@ export const salesInvoiceItems = pgTable('sales_invoice_items', {
   costPriceSnapshot: numeric('cost_price_snapshot', { precision: 14, scale: 4 })
     .notNull()
     .default('0'),
+  discountType: varchar('discount_type', { length: 10 }).notNull().default('percent'),
   discountPercent: numeric('discount_percent', { precision: 7, scale: 4 }).notNull().default('0'),
   discountAmount: numeric('discount_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   taxRate: numeric('tax_rate', { precision: 7, scale: 4 }).notNull().default('0'),
+  gstType: varchar('gst_type', { length: 20 }),
   isTaxExempt: boolean('is_tax_exempt').notNull().default(false),
   taxableAmount: numeric('taxable_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   cgstRate: numeric('cgst_rate', { precision: 7, scale: 4 }).notNull().default('0'),
@@ -948,6 +959,9 @@ export const quotations = pgTable(
     grandTotal: numeric('grand_total', { precision: 14, scale: 2 }).notNull().default('0'),
     notes: text('notes'),
     termsAndConditions: text('terms_and_conditions'),
+    showSignature: boolean('show_signature').notNull().default(false),
+    signatureUrl: text('signature_url'),
+    stampUrl: text('stamp_url'),
     convertedInvoiceId: uuid('converted_invoice_id').references(() => salesInvoices.id),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdBy: uuid('created_by')
@@ -977,8 +991,10 @@ export const quotationItems = pgTable('quotation_items', {
   hsnSacSnapshot: varchar('hsn_sac_snapshot', { length: 30 }),
   quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
   unitPrice: numeric('unit_price', { precision: 14, scale: 4 }).notNull(),
+  discountType: varchar('discount_type', { length: 10 }).notNull().default('percent'),
   discountPercent: numeric('discount_percent', { precision: 7, scale: 4 }).notNull().default('0'),
   discountAmount: numeric('discount_amount', { precision: 14, scale: 2 }).notNull().default('0'),
+  gstType: varchar('gst_type', { length: 20 }),
   taxRate: numeric('tax_rate', { precision: 7, scale: 4 }).notNull().default('0'),
   taxAmount: numeric('tax_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   lineTotal: numeric('line_total', { precision: 14, scale: 2 }).notNull().default('0'),
@@ -1679,3 +1695,19 @@ export const termsTemplates = pgTable(
   },
   (t) => [unique().on(t.organizationId, t.title)],
 );
+
+/** Signatures, stamps and buyer logos. Served at /public/images/:id, see migration 0017. */
+export const businessImages = pgTable('business_images', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  kind: varchar('kind', { length: 20 }).notNull(),
+  name: varchar('name', { length: 120 }).notNull(),
+  mimeType: varchar('mime_type', { length: 30 }).notNull(),
+  dataBase64: text('data_base64').notNull(),
+  isDefault: boolean('is_default').notNull().default(false),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+});

@@ -11,6 +11,7 @@ import { writeAuditLog } from '../../utils/audit.js';
 import { NotFoundError } from '../../utils/errors.js';
 import { dec, round2, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
+import { assertOwnImage } from '../businessImages/businessImage.service.js';
 
 export interface CustomerInput {
   name: string;
@@ -25,6 +26,7 @@ export interface CustomerInput {
   openingBalance?: number;
   creditLimit?: number;
   paymentTerms?: string | null;
+  logoUrl?: string | null;
   priceListId?: string | null;
   defaultDiscountPercent?: number;
   notes?: string | null;
@@ -92,6 +94,7 @@ export class CustomerService {
           openingBalance: customers.openingBalance,
           creditLimit: customers.creditLimit,
           paymentTerms: customers.paymentTerms,
+          logoUrl: customers.logoUrl,
           notes: customers.notes,
           status: customers.status,
           createdAt: customers.createdAt,
@@ -337,6 +340,7 @@ export class CustomerService {
           openingBalance: round2(input.openingBalance ?? 0),
           creditLimit: round2(input.creditLimit ?? 0),
           paymentTerms: input.paymentTerms || 'Due on Receipt',
+          logoUrl: await assertOwnImage(tx, organizationId, 'company_logo', input.logoUrl),
           notes: input.notes || null,
         })
         .returning();
@@ -367,6 +371,9 @@ export class CustomerService {
       if (input.email !== undefined) patch.email = input.email || null;
       if (input.billingAddress !== undefined) patch.billingAddress = input.billingAddress || null;
       if (input.shippingAddress !== undefined) patch.shippingAddress = input.shippingAddress || null;
+      if (input.logoUrl !== undefined) {
+        patch.logoUrl = await assertOwnImage(tx, organizationId, 'company_logo', input.logoUrl);
+      }
       if (input.gstin !== undefined) patch.gstin = input.gstin ? input.gstin.toUpperCase() : null;
       if (input.state !== undefined) patch.state = input.state || null;
       if (input.pinCode !== undefined) patch.pinCode = input.pinCode || null;

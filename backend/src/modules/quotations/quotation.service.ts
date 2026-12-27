@@ -11,13 +11,17 @@ import {
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
+import { assertNotBefore } from '../../utils/dateRules.js';
+import { canChargeGst } from '../../utils/gst.js';
 import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { resolveSignature, type SignatureInput } from '../businessImages/businessImage.service.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { assertProductQuantities } from '../products/productAccess.js';
 import { SalesService, type SalesLineInput } from '../sales/sales.service.js';
 
-export interface CreateQuotationInput {
+export interface CreateQuotationInput extends SignatureInput {
   customerId?: string | null;
   customerName?: string;
   quotationDate?: string;
@@ -27,6 +31,15 @@ export interface CreateQuotationInput {
   notes?: string;
   termsAndConditions?: string;
   items: SalesLineInput[];
+}
+
+/** The stored discount includes the item discounts; this is the part given on the whole quote. */
+function headerDiscount(
+  quotation: { discountAmount: string },
+  items: Array<{ discountAmount: string }>,
+): number {
+  const onItems = items.reduce((sum, item) => sum.plus(dec(item.discountAmount)), dec(0));
+  return Math.max(0, Number(dec(quotation.discountAmount).minus(onItems)));
 }
 
 export class QuotationService {
@@ -134,6 +147,14 @@ export class QuotationService {
       }
 
       const quotationDate = input.quotationDate || todayIsoDate();
+      assertNotBefore(
+        'validUntil',
+        'Valid until date',
+        input.validUntil,
+        quotationDate,
+        'quotation date',
+      );
+      await assertProductQuantities(tx, organizationId, input.items);
       const fy = getFinancialYear(quotationDate, org.financialYearStartMonth);
       const quotationNumber = await nextSequentialNumber(tx, {
         organizationId,
@@ -143,7 +164,7 @@ export class QuotationService {
       });
 
       const placeOfSupply = input.placeOfSupply || customerRow?.state || org.state || '';
-      const gstApplicable = Boolean(org.gstRegistered);
+      const gstApplicable = canChargeGst(org);
       const isInterState = Boolean(
         gstApplicable &&
           org.state &&
@@ -155,7 +176,6 @@ export class QuotationService {
       const calc = await this.salesService.computeInvoiceTotals(tx, organizationId, input.items, {
         warehouseId,
         gstApplicable,
-        taxInclusive: false,
         isInterState,
         extraDiscountAmount: input.discountAmount ?? 0,
         priceListId: activePriceListId,
@@ -182,6 +202,7 @@ export class QuotationService {
           grandTotal: calc.grandTotal,
           notes: input.notes || null,
           termsAndConditions: input.termsAndConditions || null,
+          ...(await resolveSignature(tx, organizationId, input, false)),
           createdBy: userId,
         })
         .returning();
@@ -200,8 +221,10 @@ export class QuotationService {
             hsnSacSnapshot: item.hsnSacSnapshot,
             quantity: item.quantity,
             unitPrice: item.unitPrice,
+            discountType: item.discountType,
             discountPercent: item.discountPercent,
             discountAmount: item.discountAmount,
+            gstType: item.gstType,
             taxRate: item.taxRate,
             taxAmount: item.taxAmount,
             lineTotal: item.lineTotal,
@@ -266,13 +289,20 @@ export class QuotationService {
       placeOfSupply: existing.quotation.placeOfSupply ?? undefined,
       notes: existing.quotation.notes ?? undefined,
       termsAndConditions: existing.quotation.termsAndConditions ?? undefined,
+      discountAmount: headerDiscount(existing.quotation, existing.items),
+      showSignature: existing.quotation.showSignature,
+      signatureUrl: existing.quotation.signatureUrl,
+      stampUrl: existing.quotation.stampUrl,
       items: existing.items.map((item) => ({
         productId: item.productId,
         variantId: item.variantId,
         hsnSac: item.hsnSacSnapshot,
         quantity: Number(item.quantity),
         unitPrice: Number(item.unitPrice),
+        discountType: item.discountType as 'percent' | 'amount',
         discountPercent: Number(item.discountPercent),
+        discountAmount: Number(item.discountAmount),
+        gstType: item.gstType,
         taxRate: Number(item.taxRate),
       })),
     });
@@ -317,6 +347,7 @@ export class QuotationService {
         notes: qtn.notes ?? `Converted from ${qtn.quotationNumber}`,
         termsAndConditions: qtn.termsAndConditions ?? undefined,
         quotationId: qtn.id,
+        discountAmount: headerDiscount(qtn, qItems),
         finalizeImmediately: Boolean(options?.finalizeImmediately),
         items: qItems.map((i) => ({
           productId: i.productId,
@@ -324,7 +355,10 @@ export class QuotationService {
           hsnSac: i.hsnSacSnapshot,
           quantity: Number(i.quantity),
           unitPrice: Number(i.unitPrice),
+          discountType: i.discountType as 'percent' | 'amount',
           discountPercent: Number(i.discountPercent),
+          discountAmount: Number(i.discountAmount),
+          gstType: i.gstType,
           taxRate: Number(i.taxRate),
         })),
       });

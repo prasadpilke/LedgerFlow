@@ -15,6 +15,7 @@ import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Category, PaginatedData, Product } from '../../types/api';
 import { formatCurrency, formatNumber, formatSellingPrice } from '../../utils/format';
+import { gstLabel } from '../../utils/gstOptions';
 
 export function ProductsPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -145,7 +146,7 @@ export function ProductsPage() {
       key: 'taxRate',
       header: 'Tax',
       align: 'right',
-      render: (p) => (p.isTaxExempt ? 'Exempt' : `${formatNumber(p.taxRate)}%`),
+      render: (p) => gstLabel(p),
     },
     {
       key: 'currentStock',

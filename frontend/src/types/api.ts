@@ -87,15 +87,21 @@ export interface Product {
   unitId: string;
   unitName: string;
   unitShortName: string;
-  purchasePrice: string;
+  /** Null when the user may not see costs. */
+  purchasePrice: string | null;
   sellingPrice: string | null;
   taxRate: string;
+  gstType?: string | null;
   isTaxExempt: boolean;
   openingStock: string;
   currentStock: string;
   minStockLevel: string;
   hsnSac?: string | null;
   hasVariants?: boolean;
+  /** Sent when the list is limited to one warehouse. */
+  variants?: Array<
+    Pick<ProductVariant, 'id' | 'variantName' | 'sku' | 'barcode' | 'sellingPrice' | 'currentStock'>
+  >;
   trackBatches?: boolean;
   imageUrl: string | null;
   status: 'active' | 'archived';
@@ -133,6 +139,7 @@ export interface Customer {
   creditLimit?: string;
   paymentTerms?: string | null;
   outstandingAmount?: string;
+  logoUrl?: string | null;
   notes: string | null;
   status: 'active' | 'archived';
 }
@@ -183,7 +190,20 @@ export interface SalesInvoice {
   placeOfSupply: string | null;
   isInterState: boolean;
   gstApplicable: boolean;
-  taxInclusive: boolean;
+  customerEmailSnapshot?: string | null;
+  customerLogoUrl?: string | null;
+  showSignature?: boolean;
+  signatureUrl?: string | null;
+  stampUrl?: string | null;
+  ewayBillNumber?: string | null;
+  warehouseId?: string | null;
+  customerPoNumber?: string | null;
+  paymentTerms?: string | null;
+  shippingCharges?: string;
+  packagingCharges?: string;
+  additionalCharges?: string;
+  termsAndConditions?: string | null;
+  internalRemarks?: string | null;
   status: 'draft' | 'finalized' | 'partially_paid' | 'paid' | 'cancelled' | 'converted' | 'dispatched';
   subtotal: string;
   discountAmount: string;
@@ -203,15 +223,20 @@ export interface SalesInvoice {
 export interface SalesInvoiceItem {
   id: string;
   productId: string;
+  variantId?: string | null;
+  batchId?: string | null;
+  hsnSacSnapshot?: string | null;
   productNameSnapshot: string;
   skuSnapshot: string;
   unitNameSnapshot: string;
   descriptionSnapshot: string | null;
   quantity: string;
   unitPrice: string;
+  discountType?: 'percent' | 'amount';
   discountPercent: string;
   discountAmount: string;
   taxRate: string;
+  gstType?: string | null;
   isTaxExempt: boolean;
   taxableAmount: string;
   cgstAmount: string;
@@ -347,3 +372,19 @@ export interface ApprovalRequest {
   createdAt: string;
 }
 
+
+/** What the Authorized Signatory block of a document shows. */
+export interface DocumentSignatory {
+  label: string;
+  signatureUrl: string | null;
+  stampUrl: string | null;
+}
+
+export interface BusinessImage {
+  id: string;
+  kind: 'signature' | 'stamp';
+  name: string;
+  isDefault: boolean;
+  createdAt: string;
+  url: string;
+}

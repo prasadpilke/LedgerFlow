@@ -10,13 +10,15 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
 import { Select } from '../../components/ui/Select';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { PaginatedData, Product, ProductBatch, ProductVariant, Warehouse } from '../../types/api';
+import type { PaginatedData, Product, ProductBatch, ProductVariant } from '../../types/api';
 import { formatCurrency, formatDate, formatNumber, formatSellingPrice } from '../../utils/format';
-import { mergeCreated } from '../../utils/queryInvalidation';
+import { gstLabel } from '../../utils/gstOptions';
+import { quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface WarehouseStockRow {
   id: string;
@@ -30,7 +32,7 @@ interface WarehouseStockRow {
   avgCost: string;
 }
 
-interface ProductDetail extends Product {
+interface ProductDetail extends Omit<Product, 'variants'> {
   variants?: Array<{
     id: string;
     name: string;
@@ -66,13 +68,12 @@ export function ProductDetailPage() {
 
   const [tab, setTab] = useState<'overview' | 'variants' | 'batches'>('overview');
   const [adjOpen, setAdjOpen] = useState(false);
-  const [adjWhId, setAdjWhId] = useState('');
   const [adjType, setAdjType] = useState<'positive' | 'negative'>('positive');
   const [adjQty, setAdjQty] = useState('1');
   const [adjRemarks, setAdjRemarks] = useState('');
   const [whQuickOpen, setWhQuickOpen] = useState(false);
   const [whInitialName, setWhInitialName] = useState('');
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
+  const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice('stock');
 
   const [varOpen, setVarOpen] = useState(false);
   const [varName, setVarName] = useState('');
@@ -103,11 +104,6 @@ export function ProductDetailPage() {
     enabled: Boolean(id),
   });
 
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-select', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
-  });
-
   const movementsQ = useQuery({
     queryKey: ['product-movements', id],
     queryFn: () =>
@@ -119,7 +115,7 @@ export function ProductDetailPage() {
     mutationFn: () =>
       apiClient.post('/inventory/adjustments', {
         productId: id,
-        warehouseId: adjWhId || undefined,
+        warehouseId: warehouseId || undefined,
         adjustmentType: adjType,
         quantity: Number(adjQty),
         remarks: adjRemarks,
@@ -274,7 +270,7 @@ export function ProductDetailPage() {
           <Card className="p-4">
             <p className="text-xs text-ink-secondary">GST Rate</p>
             <p className="text-xl font-semibold text-ink mt-1">
-              {p.isTaxExempt ? 'Exempt' : `${formatNumber(p.taxRate)}%`}
+              {gstLabel(p)}
             </p>
           </Card>
         </div>
@@ -461,8 +457,8 @@ export function ProductDetailPage() {
         <div className="space-y-4">
           <Select
             label="Warehouse"
-            value={adjWhId}
-            onChange={(e) => setAdjWhId(e.target.value)}
+            value={warehouseId}
+            onChange={(e) => setWarehouseId(e.target.value)}
             addNewLabel="Add New Warehouse"
             onAddNew={
               hasPermission('warehouses:create')
@@ -473,10 +469,9 @@ export function ProductDetailPage() {
                 : undefined
             }
           >
-            <option value="">Default Warehouse</option>
-            {mergeCreated(warehousesQ.data, extraWarehouses).map((w) => (
+            {warehouses.map((w) => (
               <option key={w.id} value={w.id}>
-                {w.name} ({w.code})
+                {warehouseLabel(w)}
               </option>
             ))}
           </Select>
@@ -490,9 +485,8 @@ export function ProductDetailPage() {
           </Select>
           <Input
             label="Quantity"
-            type="number"
-            min="0.01"
-            step="0.01"
+            {...quantityInputProps(p?.unitShortName)}
+            error={quantityProblem(adjQty, p?.unitShortName) ?? undefined}
             value={adjQty}
             onChange={(e) => setAdjQty(e.target.value)}
             required
@@ -507,7 +501,11 @@ export function ProductDetailPage() {
             <Button variant="secondary" onClick={() => setAdjOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={() => adjustMutation.mutate()} isLoading={adjustMutation.isPending}>
+            <Button
+              onClick={() => adjustMutation.mutate()}
+              disabled={Boolean(quantityProblem(adjQty, p?.unitShortName))}
+              isLoading={adjustMutation.isPending}
+            >
               Save Adjustment
             </Button>
           </DrawerFooter>
@@ -537,27 +535,29 @@ export function ProductDetailPage() {
           />
           <div className="grid grid-cols-2 gap-3">
             <Input
-              label="Purchase Price"
+              label="Purchase Price (Optional)"
               type="number"
+              min="0"
               step="0.01"
-              placeholder={p?.purchasePrice}
+              placeholder={p?.purchasePrice ?? undefined}
               value={varCost}
               onChange={(e) => setVarCost(e.target.value)}
             />
             <Input
-              label="Selling Price (Optional)"
+              label="Selling Price"
               type="number"
+              min="0"
               step="0.01"
-              placeholder={p?.sellingPrice || 'Leave blank to set during billing'}
+              description="Uses the product price when left blank"
+              placeholder={p?.sellingPrice ?? undefined}
               value={varPrice}
               onChange={(e) => setVarPrice(e.target.value)}
             />
           </div>
           <Input
             label="Opening Stock"
-            type="number"
-            min="0"
-            step="0.01"
+            {...quantityInputProps(p?.unitShortName, { allowZero: true })}
+            error={quantityProblem(varStock, p?.unitShortName, { allowZero: true }) ?? undefined}
             value={varStock}
             onChange={(e) => setVarStock(e.target.value)}
           />
@@ -568,7 +568,11 @@ export function ProductDetailPage() {
             <Button
               onClick={() => createVariantMutation.mutate()}
               isLoading={createVariantMutation.isPending}
-              disabled={!varName.trim() || !varSku.trim()}
+              disabled={
+                !varName.trim() ||
+                !varSku.trim() ||
+                Boolean(quantityProblem(varStock, p?.unitShortName, { allowZero: true }))
+              }
             >
               Create Variant
             </Button>
@@ -580,10 +584,7 @@ export function ProductDetailPage() {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setAdjWhId(wh.id);
-        }}
+        onCreated={addWarehouse}
       />
     </div>
   );

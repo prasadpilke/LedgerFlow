@@ -4,6 +4,7 @@ import {
   customerPriceListItems,
   customerPriceLists,
   customers,
+  ewayBills,
   invoiceSettings,
   organizations,
   organizationSettings,
@@ -14,18 +15,26 @@ import {
   salesInvoiceItems,
   salesInvoices,
   stockBalances,
+  stockMovements,
   units,
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
-import { calculateGstLine } from '../../utils/gst.js';
+import { assertNotBefore } from '../../utils/dateRules.js';
+import { calculateGstLine, canChargeGst } from '../../utils/gst.js';
+import { resolveGst } from '../../utils/gstOptions.js';
 import { findIdempotentResponse, saveIdempotentResponse } from '../../utils/idempotency.js';
 import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
-import { accessibleProductFilter } from '../products/productAccess.js';
+import {
+  documentSignatory,
+  resolveSignature,
+  type SignatureInput,
+} from '../businessImages/businessImage.service.js';
+import { accessibleProductFilter, assertProductQuantities } from '../products/productAccess.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { PaymentService, type PaymentMethod } from '../payments/payment.service.js';
 
@@ -66,12 +75,22 @@ export interface SalesLineInput {
   hsnSac?: string | null;
   quantity: number;
   unitPrice?: number;
+  discountType?: 'percent' | 'amount';
   discountPercent?: number;
+  discountAmount?: number;
+  gstType?: string | null;
   taxRate?: number;
   isTaxExempt?: boolean;
 }
 
-export interface CreateInvoiceInput {
+export interface InitialPaymentInput {
+  /** Omitted means the full invoice total, as computed by the server. */
+  amount?: number;
+  paymentMethod: PaymentMethod;
+  referenceNumber?: string;
+}
+
+export interface CreateInvoiceInput extends SignatureInput {
   customerId?: string | null;
   walkInCustomerName?: string;
   warehouseId?: string;
@@ -80,7 +99,6 @@ export interface CreateInvoiceInput {
   placeOfSupply?: string;
   customerPoNumber?: string;
   paymentTerms?: string;
-  taxInclusive?: boolean;
   discountAmount?: number;
   shippingCharges?: number;
   packagingCharges?: number;
@@ -104,12 +122,18 @@ export interface CreateInvoiceInput {
   finalizeImmediately?: boolean;
   overrideCreditLimit?: boolean;
   gstApplicableOverride?: boolean;
-  initialPayment?: {
-    amount: number;
-    paymentMethod: PaymentMethod;
-    referenceNumber?: string;
-  };
+  initialPayment?: InitialPaymentInput;
   idempotencyKey?: string;
+}
+
+/** Counter bills are always settled in full, so the server total decides what is recorded. */
+function resolvePaymentAmount(
+  docType: string,
+  payment: InitialPaymentInput | undefined,
+  grandTotal: string,
+): number {
+  if (!payment) return 0;
+  return docType === 'pos_bill' ? Number(grandTotal) : (payment.amount ?? Number(grandTotal));
 }
 
 export class SalesService {
@@ -255,6 +279,7 @@ export class SalesService {
         payments: allocations,
         organization,
         invoiceSettings: invSettings,
+        signatory: documentSignatory(invoice, invSettings),
       };
     });
   }
@@ -266,7 +291,6 @@ export class SalesService {
     options: {
       warehouseId: string;
       gstApplicable: boolean;
-      taxInclusive: boolean;
       isInterState: boolean;
       extraDiscountAmount: number;
       shippingCharges?: number;
@@ -292,6 +316,7 @@ export class SalesService {
         purchasePrice: products.purchasePrice,
         sellingPrice: products.sellingPrice,
         taxRate: products.taxRate,
+        gstType: products.gstType,
         isTaxExempt: products.isTaxExempt,
         unitShortName: units.shortName,
       })
@@ -381,12 +406,26 @@ export class SalesService {
 
       const qty = dec(line.quantity);
       const unitPrice = dec(line.unitPrice ?? defaultSellPrice);
-      const discPct = dec(line.discountPercent ?? options.customerDefaultDiscountPercent ?? 0);
-      const isTaxExempt = line.isTaxExempt ?? prod.isTaxExempt;
-      const taxRate = isTaxExempt ? dec(0) : dec(line.taxRate ?? prod.taxRate);
+      const { gstType, taxRate, isTaxExempt } = resolveGst({
+        gstType: line.gstType ?? (line.isTaxExempt === undefined ? prod.gstType : null),
+        taxRate: line.taxRate ?? prod.taxRate,
+        isTaxExempt: line.isTaxExempt ?? prod.isTaxExempt,
+      });
 
       if (qty.lte(0)) throw new BadRequestError('Quantity must be greater than zero');
       if (unitPrice.lt(0)) throw new BadRequestError('Unit price cannot be negative');
+
+      const gross = qty.mul(unitPrice);
+      const discountType = line.discountType ?? 'percent';
+      const discountAmount = discountType === 'amount' ? dec(line.discountAmount) : undefined;
+      if (discountAmount && (discountAmount.lt(0) || discountAmount.gt(gross))) {
+        throw new BadRequestError(`Discount on ${prod.name} cannot be more than the item amount`);
+      }
+      const discPct = discountAmount
+        ? gross.isZero()
+          ? dec(0)
+          : discountAmount.div(gross).mul(100)
+        : dec(line.discountPercent ?? options.customerDefaultDiscountPercent ?? 0);
       if (discPct.lt(0) || discPct.gt(100)) {
         throw new BadRequestError('Discount percentage must be between 0 and 100');
       }
@@ -395,10 +434,10 @@ export class SalesService {
         quantity: qty.toString(),
         unitPrice: unitPrice.toString(),
         discountPercent: discPct.toString(),
+        discountAmount: discountAmount?.toString(),
         taxRate: taxRate.toString(),
         isTaxExempt,
         gstApplicable: options.gstApplicable,
-        taxInclusive: options.taxInclusive,
         isInterState: options.isInterState,
       });
 
@@ -426,8 +465,10 @@ export class SalesService {
         quantity: round4(qty),
         unitPrice: round4(unitPrice),
         costPriceSnapshot: round4(effectiveCost),
+        discountType,
         discountPercent: round4(discPct),
         discountAmount: gstLine.discountAmount,
+        gstType,
         taxRate: round4(taxRate),
         isTaxExempt,
         taxableAmount: gstLine.taxableAmount,
@@ -477,24 +518,16 @@ export class SalesService {
     };
   }
 
-  async createInvoiceInTx(
+  /**
+   * Validates the input and computes everything stored on an invoice except its number and
+   * status. Shared by new invoices and draft edits so both follow the same rules.
+   */
+  private async prepareInvoice(
     tx: AppDb,
     organizationId: string,
-    userId: string,
     input: CreateInvoiceInput,
+    existing?: typeof salesInvoices.$inferSelect,
   ) {
-    if (input.idempotencyKey) {
-      const cached = await findIdempotentResponse(
-        tx,
-        organizationId,
-        'sales:create',
-        input.idempotencyKey,
-      );
-      if (cached) {
-        return cached.body as { invoice: typeof salesInvoices.$inferSelect; items: unknown[] };
-      }
-    }
-
     const [org] = await tx
       .select()
       .from(organizations)
@@ -527,39 +560,29 @@ export class SalesService {
       customerRow = found;
     }
 
-    const invoiceDate = input.invoiceDate || todayIsoDate();
+    const invoiceDate = input.invoiceDate || existing?.invoiceDate || todayIsoDate();
     await assertNotPeriodLocked(tx, organizationId, invoiceDate);
+    assertNotBefore('dueDate', 'Due date', input.dueDate, invoiceDate, 'invoice date');
 
-    const docType: SalesDocType = input.docType || 'tax_invoice';
-    const fy = getFinancialYear(invoiceDate, org.financialYearStartMonth);
-    const seriesCfg = (invSettings?.seriesConfig as Record<string, { prefix?: string; fyReset?: boolean }>) || {};
-    const docSeries = seriesCfg[docType];
-    const resolvedPrefix =
-      docSeries?.prefix?.trim() ||
-      (docType === 'tax_invoice' ? invSettings?.invoicePrefix : undefined) ||
-      DOC_DEFAULT_PREFIX[docType];
-
-    const invoiceNumber = await nextSequentialNumber(tx, {
-      organizationId,
-      sequenceType: DOC_SEQUENCE_TYPE[docType],
-      financialYear: fy,
-      prefix: resolvedPrefix,
-      fyReset: docSeries?.fyReset ?? true,
-    });
+    const docType = (existing?.docType as SalesDocType) ?? input.docType ?? 'tax_invoice';
+    const financialYear = getFinancialYear(invoiceDate, org.financialYearStartMonth);
 
     const placeOfSupply = input.placeOfSupply || customerRow?.state || org.state || '';
     const isExportDoc = docType === 'export_tax' || docType === 'export_proforma';
-    const gstApplicable = isExportDoc ? Boolean(input.gstApplicableOverride ?? false) : Boolean(org.gstRegistered);
+    const gstApplicable =
+      canChargeGst(org) &&
+      (!isExportDoc || Boolean(input.gstApplicableOverride ?? existing?.gstApplicable));
     const isInterState = Boolean(
       gstApplicable &&
         org.state &&
         placeOfSupply &&
         org.state.trim().toLowerCase() !== placeOfSupply.trim().toLowerCase(),
     );
-    const taxInclusive = input.taxInclusive ?? Boolean(orgSettings?.taxInclusivePricing);
 
     const warehouseId =
-      input.warehouseId || (await this.inventoryService.getDefaultWarehouseId(tx, organizationId));
+      input.warehouseId ||
+      existing?.warehouseId ||
+      (await this.inventoryService.getDefaultWarehouseId(tx, organizationId));
     await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'sell');
 
     let activePriceListId: string | null = null;
@@ -581,7 +604,6 @@ export class SalesService {
     const calc = await this.computeInvoiceTotals(tx, organizationId, input.items, {
       warehouseId,
       gstApplicable,
-      taxInclusive,
       isInterState,
       extraDiscountAmount: input.discountAmount ?? 0,
       shippingCharges: input.shippingCharges,
@@ -615,7 +637,7 @@ export class SalesService {
           ),
         );
 
-      const paidNow = dec(input.initialPayment?.amount ?? 0);
+      const paidNow = dec(resolvePaymentAmount(docType, input.initialPayment, calc.grandTotal));
       const newExposure = dec(unpaidSum)
         .plus(dec(customerRow.openingBalance || 0))
         .plus(dec(calc.grandTotal).minus(paidNow));
@@ -629,27 +651,24 @@ export class SalesService {
 
     const isNonReceivableDoc =
       docType === 'proforma' || docType === 'export_proforma' || docType === 'dispatch_challan';
+    const signature = await resolveSignature(
+      tx,
+      organizationId,
+      input,
+      invSettings?.showSignature ?? true,
+    );
 
-    const [created] = await tx
-      .insert(salesInvoices)
-      .values({
-        organizationId,
+    return {
+      org,
+      invSettings,
+      calc,
+      docType,
+      discountApprovalThreshold: Number(orgSettings?.discountApprovalThreshold || 0),
+      values: {
         customerId: customerRow?.id ?? null,
         warehouseId,
-        quotationId: input.quotationId ?? null,
-        salesOrderId: input.salesOrderId ?? null,
-        docType,
-        currencyCode: input.currencyCode || org.currency || 'INR',
-        exchangeRate: String(input.exchangeRate ?? 1),
-        lutBondNumber: input.lutBondNumber || null,
-        portCode: input.portCode || null,
-        shippingBillNumber: input.shippingBillNumber || null,
-        shippingBillDate: input.shippingBillDate || null,
-        parentInvoiceId: input.parentInvoiceId ?? null,
-        bankAccountId: input.bankAccountId ?? null,
         eInvoiceStatus: gstApplicable && !isNonReceivableDoc ? 'pending' : 'not_applicable',
-        invoiceNumber,
-        financialYear: fy,
+        financialYear,
         invoiceDate,
         dueDate: input.dueDate || null,
         customerPoNumber: input.customerPoNumber || null,
@@ -657,6 +676,8 @@ export class SalesService {
         customerNameSnapshot:
           customerRow?.name || input.walkInCustomerName?.trim() || 'Walk-in Customer',
         customerPhoneSnapshot: customerRow?.phone ?? null,
+        customerEmailSnapshot: customerRow?.email ?? null,
+        customerLogoUrl: customerRow?.logoUrl ?? null,
         customerGstinSnapshot: customerRow?.gstin ?? null,
         customerStateSnapshot: customerRow?.state ?? null,
         billingAddressSnapshot: customerRow?.billingAddress ?? null,
@@ -664,8 +685,8 @@ export class SalesService {
         placeOfSupply: placeOfSupply || null,
         isInterState,
         gstApplicable,
-        taxInclusive,
-        status: 'draft',
+        taxInclusive: false,
+        ...signature,
         subtotal: calc.subtotal,
         discountAmount: calc.discountAmount,
         taxableAmount: calc.taxableAmount,
@@ -677,46 +698,121 @@ export class SalesService {
         packagingCharges: calc.packagingCharges,
         additionalCharges: calc.additionalCharges,
         grandTotal: calc.grandTotal,
-        paidAmount: '0.00',
         balanceDue: isNonReceivableDoc ? '0.00' : calc.grandTotal,
         costTotal: calc.costTotal,
-        notes: input.notes || invSettings?.defaultNotes || null,
         termsAndConditions: input.termsAndConditions || null,
         internalRemarks: input.internalRemarks || null,
-        createdBy: userId,
-      })
+      },
+    };
+  }
+
+  private async nextInvoiceNumber(
+    tx: AppDb,
+    organizationId: string,
+    prepared: Awaited<ReturnType<SalesService['prepareInvoice']>>,
+  ): Promise<string> {
+    const { docType, invSettings, values } = prepared;
+    const seriesCfg =
+      (invSettings?.seriesConfig as Record<string, { prefix?: string; fyReset?: boolean }>) || {};
+    const docSeries = seriesCfg[docType];
+    return nextSequentialNumber(tx, {
+      organizationId,
+      sequenceType: DOC_SEQUENCE_TYPE[docType],
+      financialYear: values.financialYear,
+      prefix:
+        docSeries?.prefix?.trim() ||
+        (docType === 'tax_invoice' ? invSettings?.invoicePrefix : undefined) ||
+        DOC_DEFAULT_PREFIX[docType],
+      fyReset: docSeries?.fyReset ?? true,
+    });
+  }
+
+  /** Stores the lines and asks for approval when the discount is above the configured limit. */
+  private async insertInvoiceLines(
+    tx: AppDb,
+    organizationId: string,
+    userId: string,
+    invoice: typeof salesInvoices.$inferSelect,
+    prepared: Awaited<ReturnType<SalesService['prepareInvoice']>>,
+  ) {
+    const { calc, discountApprovalThreshold: thresholdPct } = prepared;
+    const items = await tx
+      .insert(salesInvoiceItems)
+      .values(
+        calc.computedItems.map((item) => ({ organizationId, invoiceId: invoice.id, ...item })),
+      )
       .returning();
 
-    await tx.insert(salesInvoiceItems).values(
-      calc.computedItems.map((item) => ({
-        organizationId,
-        invoiceId: created.id,
-        ...item,
-      })),
-    );
-
-    // Emit approval request notification if discount threshold configured & exceeded
-    const thresholdPct = Number(orgSettings?.discountApprovalThreshold || 0);
     if (thresholdPct > 0 && Number(calc.subtotal) > 0) {
       const effectiveDiscPct = (Number(calc.discountAmount) / Number(calc.subtotal)) * 100;
       if (effectiveDiscPct > thresholdPct) {
         await tx.insert(approvalRequests).values({
           organizationId,
           entityType: 'sales_invoice',
-          entityId: created.id,
-          referenceNumber: created.invoiceNumber,
+          entityId: invoice.id,
+          referenceNumber: invoice.invoiceNumber,
           requestedAction: 'large_discount',
           requestedBy: userId,
           status: 'pending',
           reason: `Invoice discount ${effectiveDiscPct.toFixed(1)}% exceeds threshold ${thresholdPct}%`,
           metadata: {
-            invoiceId: created.id,
-            invoiceNumber: created.invoiceNumber,
+            invoiceId: invoice.id,
+            invoiceNumber: invoice.invoiceNumber,
             discountAmount: calc.discountAmount,
           },
         });
       }
     }
+    return items;
+  }
+
+  async createInvoiceInTx(
+    tx: AppDb,
+    organizationId: string,
+    userId: string,
+    input: CreateInvoiceInput,
+  ) {
+    if (input.idempotencyKey) {
+      const cached = await findIdempotentResponse(
+        tx,
+        organizationId,
+        'sales:create',
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return cached.body as { invoice: typeof salesInvoices.$inferSelect; items: unknown[] };
+      }
+    }
+
+    const prepared = await this.prepareInvoice(tx, organizationId, input);
+    const { org, invSettings, docType, values } = prepared;
+    const invoiceNumber = await this.nextInvoiceNumber(tx, organizationId, prepared);
+
+    const [created] = await tx
+      .insert(salesInvoices)
+      .values({
+        ...values,
+        organizationId,
+        quotationId: input.quotationId ?? null,
+        salesOrderId: input.salesOrderId ?? null,
+        docType,
+        currencyCode: input.currencyCode || org.currency || 'INR',
+        exchangeRate: String(input.exchangeRate ?? 1),
+        lutBondNumber: input.lutBondNumber || null,
+        portCode: input.portCode || null,
+        shippingBillNumber: input.shippingBillNumber || null,
+        shippingBillDate: input.shippingBillDate || null,
+        parentInvoiceId: input.parentInvoiceId ?? null,
+        bankAccountId: input.bankAccountId ?? null,
+        invoiceNumber,
+        status: 'draft',
+        paidAmount: '0.00',
+        notes: input.notes || invSettings?.defaultNotes || null,
+        createdBy: userId,
+      })
+      .returning();
+
+    const items = await this.insertInvoiceLines(tx, organizationId, userId, created, prepared);
 
     await writeAuditLog(tx, {
       organizationId,
@@ -724,25 +820,13 @@ export class SalesService {
       action: 'invoice.created_draft',
       entityType: 'sales_invoice',
       entityId: created.id,
-      metadata: { invoiceNumber, grandTotal: calc.grandTotal },
+      metadata: { invoiceNumber, grandTotal: values.grandTotal },
     });
 
-    let result: { invoice: typeof salesInvoices.$inferSelect; items: unknown[] };
-    if (input.finalizeImmediately) {
-      result = await this.finalizeInvoiceInTx(
-        tx,
-        organizationId,
-        userId,
-        created.id,
-        input.initialPayment,
-      );
-    } else {
-      const items = await tx
-        .select()
-        .from(salesInvoiceItems)
-        .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, created.id)));
-      result = { invoice: created, items };
-    }
+    const result: { invoice: typeof salesInvoices.$inferSelect; items: unknown[] } =
+      input.finalizeImmediately
+        ? await this.finalizeInvoiceInTx(tx, organizationId, userId, created.id, input.initialPayment)
+        : { invoice: created, items };
 
     if (input.idempotencyKey) {
       await saveIdempotentResponse(
@@ -758,10 +842,132 @@ export class SalesService {
     return result;
   }
 
+  /**
+   * Replaces the contents of a draft. The document keeps its id, number and links (quotation,
+   * order, export details); only a move to another financial year needs a new number.
+   */
+  async updateDraftInvoice(
+    organizationId: string,
+    userId: string,
+    invoiceId: string,
+    input: CreateInvoiceInput,
+  ) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(salesInvoices)
+        .where(
+          and(
+            eq(salesInvoices.id, invoiceId),
+            eq(salesInvoices.organizationId, organizationId),
+            isNull(salesInvoices.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for('update');
+      if (!existing) throw new NotFoundError('Sales invoice not found');
+      if (existing.status !== 'draft') {
+        throw new ConflictError(`Only draft invoices can be edited. This one is ${existing.status}`);
+      }
+      await assertNotPeriodLocked(tx, organizationId, existing.invoiceDate);
+      await assertProductQuantities(tx, organizationId, input.items);
+
+      const prepared = await this.prepareInvoice(tx, organizationId, input, existing);
+      const invoiceNumber =
+        prepared.values.financialYear === existing.financialYear
+          ? existing.invoiceNumber
+          : await this.nextInvoiceNumber(tx, organizationId, prepared);
+
+      const [updated] = await tx
+        .update(salesInvoices)
+        .set({
+          ...prepared.values,
+          invoiceNumber,
+          notes: input.notes || null,
+          updatedAt: new Date(),
+        })
+        .where(eq(salesInvoices.id, existing.id))
+        .returning();
+
+      await tx
+        .delete(salesInvoiceItems)
+        .where(
+          and(
+            eq(salesInvoiceItems.invoiceId, existing.id),
+            eq(salesInvoiceItems.organizationId, organizationId),
+          ),
+        );
+      await tx
+        .delete(approvalRequests)
+        .where(
+          and(
+            eq(approvalRequests.organizationId, organizationId),
+            eq(approvalRequests.entityId, existing.id),
+            eq(approvalRequests.requestedAction, 'large_discount'),
+            eq(approvalRequests.status, 'pending'),
+          ),
+        );
+      const items = await this.insertInvoiceLines(tx, organizationId, userId, updated, prepared);
+
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'invoice.draft_updated',
+        entityType: 'sales_invoice',
+        entityId: updated.id,
+        metadata: { invoiceNumber, grandTotal: updated.grandTotal },
+      });
+
+      return input.finalizeImmediately
+        ? this.finalizeInvoiceInTx(tx, organizationId, userId, updated.id, input.initialPayment)
+        : { invoice: updated, items };
+    });
+  }
+
+  /** Saves the 12-digit number issued by the e-way bill portal. */
+  async setEwayBillNumber(
+    organizationId: string,
+    userId: string,
+    invoiceId: string,
+    ewayBillNumber: string | null,
+  ) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [updated] = await tx
+        .update(salesInvoices)
+        .set({ ewayBillNumber, updatedAt: new Date() })
+        .where(
+          and(
+            eq(salesInvoices.id, invoiceId),
+            eq(salesInvoices.organizationId, organizationId),
+            isNull(salesInvoices.deletedAt),
+          ),
+        )
+        .returning();
+      if (!updated) throw new NotFoundError('Sales invoice not found');
+
+      await tx
+        .update(ewayBills)
+        .set({ ewayBillNumber, updatedAt: new Date() })
+        .where(
+          and(eq(ewayBills.salesInvoiceId, invoiceId), eq(ewayBills.organizationId, organizationId)),
+        );
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'invoice.eway_bill_number_saved',
+        entityType: 'sales_invoice',
+        entityId: invoiceId,
+        metadata: { ewayBillNumber },
+      });
+      return updated;
+    });
+  }
+
   async createInvoice(organizationId: string, userId: string, input: CreateInvoiceInput) {
-    return this.dbProvider.withTenant(organizationId, (tx) =>
-      this.createInvoiceInTx(tx, organizationId, userId, input),
-    );
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      await assertProductQuantities(tx, organizationId, input.items);
+      return this.createInvoiceInTx(tx, organizationId, userId, input);
+    });
   }
 
   private async finalizeInvoiceInTx(
@@ -769,7 +975,7 @@ export class SalesService {
     organizationId: string,
     userId: string,
     invoiceId: string,
-    initialPayment?: { amount: number; paymentMethod: PaymentMethod; referenceNumber?: string },
+    initialPayment?: InitialPaymentInput,
     options?: { skipStockMovement?: boolean },
   ) {
     const lockedRes = await tx.execute(sql`
@@ -819,15 +1025,18 @@ export class SalesService {
       inv.doc_type !== 'sales_adjustment';
 
     if (shouldDeductStock) {
+      const warehouseIds = await this.inventoryService.getSellableWarehouseIds(
+        tx,
+        organizationId,
+        inv.warehouse_id,
+      );
       for (const item of items) {
-        await this.inventoryService.recordMovementInTx(tx, {
+        await this.inventoryService.dispatchInTx(tx, warehouseIds, {
           organizationId,
           productId: item.productId,
           variantId: item.variantId,
           batchId: item.batchId,
-          warehouseId: inv.warehouse_id,
-          movementType: 'sales_dispatched',
-          quantityDelta: dec(item.quantity).negated(),
+          quantity: item.quantity,
           unitCost: item.costPriceSnapshot,
           referenceType: inv.doc_type === 'dispatch_challan' ? 'dispatch_challan' : 'sales_invoice',
           referenceId: inv.id,
@@ -859,9 +1068,10 @@ export class SalesService {
       metadata: { invoiceNumber: inv.invoice_number, docType: inv.doc_type, grandTotal: inv.grand_total },
     });
 
+    const paymentAmount = resolvePaymentAmount(inv.doc_type, initialPayment, inv.grand_total);
     if (
       initialPayment &&
-      initialPayment.amount > 0 &&
+      paymentAmount > 0 &&
       inv.doc_type !== 'proforma' &&
       inv.doc_type !== 'export_proforma' &&
       inv.doc_type !== 'dispatch_challan'
@@ -871,7 +1081,7 @@ export class SalesService {
         customerId: inv.customer_id ?? undefined,
         salesInvoiceId: inv.id,
         paymentDate: inv.invoice_date,
-        amount: initialPayment.amount,
+        amount: paymentAmount,
         paymentMethod: initialPayment.paymentMethod,
         referenceNumber: initialPayment.referenceNumber,
         notes: `Payment on ${inv.invoice_number}`,
@@ -928,11 +1138,11 @@ export class SalesService {
         walkInCustomerName: source.customerNameSnapshot,
         warehouseId: source.warehouseId,
         invoiceDate: todayIsoDate(),
-        dueDate: source.dueDate ?? undefined,
+        // The new invoice is dated today, so an older due date no longer applies.
+        dueDate: source.dueDate && source.dueDate >= todayIsoDate() ? source.dueDate : undefined,
         placeOfSupply: source.placeOfSupply ?? undefined,
         customerPoNumber: source.customerPoNumber ?? undefined,
         paymentTerms: source.paymentTerms ?? undefined,
-        taxInclusive: source.taxInclusive,
         shippingCharges: Number(source.shippingCharges),
         packagingCharges: Number(source.packagingCharges),
         additionalCharges: Number(source.additionalCharges),
@@ -954,7 +1164,10 @@ export class SalesService {
           hsnSac: it.hsnSacSnapshot,
           quantity: Number(it.quantity),
           unitPrice: Number(it.unitPrice),
+          discountType: it.discountType as 'percent' | 'amount',
           discountPercent: Number(it.discountPercent),
+          discountAmount: Number(it.discountAmount),
+          gstType: it.gstType,
           taxRate: Number(it.taxRate),
           isTaxExempt: it.isTaxExempt,
         })),
@@ -991,7 +1204,7 @@ export class SalesService {
     organizationId: string,
     userId: string,
     invoiceId: string,
-    initialPayment?: { amount: number; paymentMethod: PaymentMethod; referenceNumber?: string },
+    initialPayment?: InitialPaymentInput,
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       return this.finalizeInvoiceInTx(tx, organizationId, userId, invoiceId, initialPayment);
@@ -1021,6 +1234,7 @@ export class SalesService {
             warehouse_id: string;
             invoice_number: string;
             invoice_date: string;
+            parent_invoice_id: string | null;
           }
         | undefined;
 
@@ -1036,26 +1250,41 @@ export class SalesService {
         inv.doc_type !== 'export_proforma' &&
         inv.doc_type !== 'sales_adjustment'
       ) {
-        const items = await tx
-          .select()
-          .from(salesInvoiceItems)
-          .where(
-            and(
-              eq(salesInvoiceItems.invoiceId, invoiceId),
-              eq(salesInvoiceItems.organizationId, organizationId),
-            ),
-          );
+        // Put stock back where it was taken from: a shared sale can span two warehouses, and an
+        // invoice made from a dispatch challan was deducted by that challan.
+        const dispatchedFor = (referenceId: string) =>
+          tx
+            .select({
+              productId: stockMovements.productId,
+              variantId: stockMovements.variantId,
+              batchId: stockMovements.batchId,
+              warehouseId: stockMovements.warehouseId,
+              quantity: sql<string>`-${stockMovements.quantityChange}`,
+              unitCost: stockMovements.unitCostSnapshot,
+            })
+            .from(stockMovements)
+            .where(
+              and(
+                eq(stockMovements.organizationId, organizationId),
+                eq(stockMovements.movementType, 'sales_dispatched'),
+                eq(stockMovements.referenceId, referenceId),
+              ),
+            );
+        let dispatched = await dispatchedFor(inv.id);
+        if (dispatched.length === 0 && inv.parent_invoice_id) {
+          dispatched = await dispatchedFor(inv.parent_invoice_id);
+        }
 
-        for (const item of items) {
+        for (const item of dispatched) {
           await this.inventoryService.recordMovementInTx(tx, {
             organizationId,
             productId: item.productId,
             variantId: item.variantId,
             batchId: item.batchId,
-            warehouseId: inv.warehouse_id,
+            warehouseId: item.warehouseId,
             movementType: 'sale_cancelled',
-            quantityDelta: dec(item.quantity),
-            unitCost: item.costPriceSnapshot,
+            quantityDelta: item.quantity,
+            unitCost: item.unitCost,
             referenceType: 'sales_invoice_cancellation',
             referenceId: inv.id,
             referenceNumber: inv.invoice_number,

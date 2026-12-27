@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { GST_TYPES } from '../../utils/gstOptions.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import { signatureFieldsSchema } from '../businessImages/businessImage.service.js';
 import {
   assertSalesDocAccess,
   canAccessSalesDoc,
@@ -20,13 +22,17 @@ const salesLineSchema = z.object({
   hsnSac: z.string().trim().max(30).nullable().optional(),
   quantity: z.coerce.number().positive(),
   unitPrice: z.coerce.number().min(0).optional(),
+  discountType: z.enum(['percent', 'amount']).optional().default('percent'),
   discountPercent: z.coerce.number().min(0).max(100).optional().default(0),
+  discountAmount: z.coerce.number().min(0).optional().default(0),
+  gstType: z.enum(GST_TYPES).nullable().optional(),
   taxRate: z.coerce.number().min(0).max(100).optional(),
   isTaxExempt: z.boolean().optional(),
 });
 
 const initialPaymentSchema = z.object({
-  amount: z.coerce.number().positive(),
+  /** Leave out to settle the full total computed by the server. */
+  amount: z.coerce.number().positive().optional(),
   paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer', 'other']),
   referenceNumber: z.string().trim().max(120).optional(),
 });
@@ -40,7 +46,6 @@ const createInvoiceSchema = z.object({
   placeOfSupply: z.string().trim().max(100).optional(),
   customerPoNumber: z.string().trim().max(100).optional(),
   paymentTerms: z.string().trim().max(100).optional(),
-  taxInclusive: z.boolean().optional(),
   discountAmount: z.coerce.number().min(0).optional().default(0),
   shippingCharges: z.coerce.number().min(0).optional().default(0),
   packagingCharges: z.coerce.number().min(0).optional().default(0),
@@ -61,11 +66,29 @@ const createInvoiceSchema = z.object({
   parentInvoiceId: z.string().uuid().nullable().optional(),
   bankAccountId: z.string().uuid().nullable().optional(),
   gstApplicableOverride: z.boolean().optional(),
+  ...signatureFieldsSchema.shape,
   items: z.array(salesLineSchema).min(1),
   finalizeImmediately: z.boolean().optional().default(false),
   overrideCreditLimit: z.boolean().optional().default(false),
   initialPayment: initialPaymentSchema.optional(),
   idempotencyKey: z.string().trim().max(160).optional(),
+});
+
+/** Links and export details are set when a document is created and stay as they are. */
+const updateDraftSchema = createInvoiceSchema.omit({
+  docType: true,
+  quotationId: true,
+  salesOrderId: true,
+  parentInvoiceId: true,
+  idempotencyKey: true,
+});
+
+const ewayBillNumberSchema = z.object({
+  ewayBillNumber: z
+    .string()
+    .trim()
+    .regex(/^\d{12}$/, 'E-way bill number must be 12 digits')
+    .nullable(),
 });
 
 const finalizeInvoiceSchema = z.object({
@@ -138,6 +161,55 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           String(req.params.id),
         );
         assertSalesDocAccess(req, data.invoice.docType, 'view');
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.put(
+    '/invoices/:id',
+    requirePermission(...salesDocPermissions('edit')),
+    validateBody(updateDraftSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const organizationId = req.tenant!.organizationId;
+        const invoiceId = String(req.params.id);
+        assertSalesDocAccess(req, await service.getDocType(organizationId, invoiceId), 'edit');
+        const data = await service.updateDraftInvoice(
+          organizationId,
+          req.auth!.userId,
+          invoiceId,
+          req.body,
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.patch(
+    '/invoices/:id/eway-bill-number',
+    requirePermission(...salesDocPermissions('create'), ...salesDocPermissions('edit')),
+    validateBody(ewayBillNumberSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const organizationId = req.tenant!.organizationId;
+        const invoiceId = String(req.params.id);
+        assertSalesDocAccess(
+          req,
+          await service.getDocType(organizationId, invoiceId),
+          'create',
+          'edit',
+        );
+        const data = await service.setEwayBillNumber(
+          organizationId,
+          req.auth!.userId,
+          invoiceId,
+          req.body.ewayBillNumber,
+        );
         res.json({ success: true, data });
       } catch (err) {
         next(err);

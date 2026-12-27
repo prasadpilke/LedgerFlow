@@ -22,7 +22,7 @@
 - Supply type is determined by comparing `organizations.state` with `place_of_supply` (from invoice input, customer state, or org state):
   - Same state -> **CGST (rate/2) + SGST (rate/2)**
   - Different state -> **IGST (full rate)**
-- Supports both tax-exclusive and tax-inclusive unit pricing.
+- Prices are before tax; GST is added on top of the taxable value. A business without a GSTIN bills without GST.
 - GSTIN validation verifies the 15-character syntactic pattern only and does not represent official GSTN portal verification.
 
 ## 3. Security & Tenant Isolation Rules

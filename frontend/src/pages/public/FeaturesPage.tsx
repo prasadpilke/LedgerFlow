@@ -23,7 +23,7 @@ const SECTIONS = [
     summary: 'Generate draft or finalized invoices with accurate intra-state CGST/SGST and inter-state IGST calculation.',
     bullets: [
       'Quotations and Sales Orders with one-click conversion into finalized invoices',
-      'Decimal-precision line totals, per-line discounts, tax-inclusive or exclusive rates',
+      'Decimal-precision line totals and per-line discounts in % or ₹',
       'Customer-specific price lists, sales returns, and credit note allocations',
       'Payment receipt recording with idempotent transaction safety',
     ],

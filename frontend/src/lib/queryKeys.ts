@@ -215,7 +215,7 @@ const LEGACY_PREFIXES_BY_ENTITY: Record<EntityRootKey, readonly string[]> = {
   transfers: ['transfers', 'transfer'],
   businesses: ['businesses', 'warehouses-owner-pool', 'org-current'],
   payments: ['payments', 'customer-payments-list', 'supplier-payments-list', 'tds-receivable', 'bank-tx', 'bank-accounts', 'party-ledger'],
-  settings: ['org-current', 'org-doc-designer', 'org-signatory', 'org-series', 'org-mod-prefs', 'org-period-lock', 'payment-followups', 'staff', 'roles', 'roles-perms'],
+  settings: ['business-images', 'org-current', 'org-doc-designer', 'org-signatory', 'org-series', 'org-mod-prefs', 'org-period-lock', 'payment-followups', 'staff', 'roles', 'roles-perms'],
   dashboard: ['dashboard', 'dashboard-summary', 'dashboard-activity', 'dashboard-charts', 'notifications-bell', 'notifications-page'],
   reports: ['reports', 'report', 'business-analytics', 'financial-statements', 'ageing-receivables', 'ageing-payables'],
   admin: ['admin', 'admin-overview', 'admin-owners', 'admin-owner-detail', 'admin-activity', 'admin-profit-share'],

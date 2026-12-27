@@ -79,7 +79,7 @@ export function CustomerDetailPage() {
         title={d?.customer.name || 'Customer Details'}
         subtitle={
           d?.customer
-            ? `${d.customer.phone || d.customer.email || 'No contact'} • Terms: ${d.customer.paymentTerms || 'Due on Receipt'}`
+            ? d.customer.phone || d.customer.email || 'No contact'
             : undefined
         }
         actions={

@@ -37,7 +37,6 @@ interface OrgDetailResponse {
     blockExpiredSales?: boolean;
     discountApprovalThreshold?: string;
     valuationMethod?: string;
-    taxInclusivePricing: boolean;
     defaultTaxRate: string;
     dateFormat: string;
     language: string;
@@ -220,16 +219,6 @@ export function SettingsPage({ activeTab = 'profile' }: { activeTab?: SettingsTa
                   onChange={(e) => setSettingsForm((p) => ({ ...p, defaultTaxRate: e.target.value }))}
                 />
               </div>
-              <label className="inline-flex items-center gap-2 text-sm text-ink cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(settingsForm.taxInclusivePricing)}
-                  onChange={(e) =>
-                    setSettingsForm((p) => ({ ...p, taxInclusivePricing: e.target.checked }))
-                  }
-                />
-                <span>Default to tax-inclusive product pricing</span>
-              </label>
               <div className="flex justify-end gap-2">
                 <Button
                   onClick={async () => {

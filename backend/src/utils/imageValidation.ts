@@ -5,8 +5,8 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
 
 export interface ValidatedImage {
   buffer: Buffer;
-  mimeType: 'image/jpeg' | 'image/png';
-  extension: 'jpg' | 'png';
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  extension: 'jpg' | 'png' | 'webp';
   filename: string;
 }
 
@@ -18,6 +18,37 @@ function isPng(buf: Buffer): boolean {
   const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   if (buf.length < sig.length) return false;
   return sig.every((byte, idx) => buf[idx] === byte);
+}
+
+function isWebp(buf: Buffer): boolean {
+  return (
+    buf.length >= 16 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  );
+}
+
+/** Drops EXIF and XMP chunks from a WebP buffer and rewrites the RIFF size. */
+function stripWebpMetadata(buf: Buffer): Buffer {
+  const chunks: Buffer[] = [];
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const type = buf.toString('ascii', offset, offset + 4);
+    const length = buf.readUInt32LE(offset + 4);
+    const end = offset + 8 + length + (length % 2);
+    if (end > buf.length) throw new BadRequestError('Corrupted WebP image data');
+    if (type !== 'EXIF' && type !== 'XMP ') {
+      const chunk = Buffer.from(buf.subarray(offset, end));
+      // The extended header flags which metadata chunks follow: bit 3 is EXIF, bit 2 is XMP.
+      if (type === 'VP8X') chunk[8] &= ~0x0c;
+      chunks.push(chunk);
+    }
+    offset = end;
+  }
+  const body = Buffer.concat(chunks);
+  const header = Buffer.from(buf.subarray(0, 12));
+  header.writeUInt32LE(body.length + 4, 4);
+  return Buffer.concat([header, body]);
 }
 
 /**
@@ -94,13 +125,19 @@ function stripPngMetadata(buf: Buffer): Buffer {
   return Buffer.concat(chunks);
 }
 
-export function validateAndSanitizeImage(rawBuffer: Buffer): ValidatedImage {
+export function validateAndSanitizeImage(
+  rawBuffer: Buffer,
+  options: { allowWebp?: boolean; maxBytes?: number } = {},
+): ValidatedImage {
+  const maxBytes = options.maxBytes ?? MAX_IMAGE_BYTES;
   if (!rawBuffer || rawBuffer.length === 0) {
     throw new BadRequestError('Image file is empty');
   }
 
-  if (rawBuffer.length > MAX_IMAGE_BYTES) {
-    throw new BadRequestError('Image exceeds maximum allowed size of 5 MB');
+  if (rawBuffer.length > maxBytes) {
+    throw new BadRequestError(
+      `Image exceeds maximum allowed size of ${maxBytes / (1024 * 1024)} MB`,
+    );
   }
 
   if (isJpeg(rawBuffer)) {
@@ -121,6 +158,19 @@ export function validateAndSanitizeImage(rawBuffer: Buffer): ValidatedImage {
     };
   }
 
-  throw new BadRequestError('Only JPEG and PNG image files are allowed');
+  if (options.allowWebp && isWebp(rawBuffer)) {
+    return {
+      buffer: stripWebpMetadata(rawBuffer),
+      mimeType: 'image/webp',
+      extension: 'webp',
+      filename: `${crypto.randomUUID()}.webp`,
+    };
+  }
+
+  throw new BadRequestError(
+    options.allowWebp
+      ? 'Only PNG, JPG and WebP images are allowed'
+      : 'Only JPEG and PNG image files are allowed',
+  );
 }
 

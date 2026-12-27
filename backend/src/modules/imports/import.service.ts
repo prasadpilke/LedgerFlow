@@ -11,7 +11,9 @@ import {
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError } from '../../utils/errors.js';
+import { isStandardGstRate } from '../../utils/gstOptions.js';
 import { dec, round2, round4 } from '../../utils/money.js';
+import { quantityProblem } from '../../utils/unitPrecision.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 
 export type ImportEntityType = 'products' | 'customers' | 'suppliers' | 'opening_stock';
@@ -147,8 +149,7 @@ export class ImportService {
           const name = (raw.name || raw.product_name || '').trim();
           const sku = (raw.sku || '').trim();
           const purchasePrice = Number(raw.purchase_price ?? raw.cost_price ?? 0);
-          const rawSelling = (raw.selling_price ?? raw.price ?? '').toString().trim();
-          const sellingPrice = rawSelling === '' ? null : Number(rawSelling);
+          const sellingPrice = Number(raw.selling_price ?? raw.price ?? 0);
           const taxRate = Number(raw.tax_rate ?? raw.gst_rate ?? 0);
           const minStockLevel = Number(raw.min_stock_level ?? raw.reorder_level ?? 0);
           const openingStock = Number(raw.opening_stock ?? 0);
@@ -165,12 +166,16 @@ export class ImportService {
             errors.push({ rowNumber, raw, error: `SKU "${sku}" already exists` });
             return;
           }
-          if (
-            Number.isNaN(purchasePrice) ||
-            purchasePrice < 0 ||
-            (sellingPrice !== null && (Number.isNaN(sellingPrice) || sellingPrice < 0))
-          ) {
-            errors.push({ rowNumber, raw, error: 'Invalid purchase_price or selling_price' });
+          if (!(sellingPrice > 0)) {
+            errors.push({ rowNumber, raw, error: 'selling_price is required and must be more than 0' });
+            return;
+          }
+          if (!(purchasePrice >= 0)) {
+            errors.push({ rowNumber, raw, error: 'Invalid purchase_price' });
+            return;
+          }
+          if (!isStandardGstRate(taxRate)) {
+            errors.push({ rowNumber, raw, error: `Unsupported GST rate "${raw.tax_rate ?? raw.gst_rate}"` });
             return;
           }
 
@@ -179,6 +184,19 @@ export class ImportService {
           if (!unitId) {
             errors.push({ rowNumber, raw, error: 'No valid unit available' });
             return;
+          }
+          const unitShortName = unitRows.find((u) => u.id === unitId)?.shortName;
+          for (const [label, value] of [
+            ['opening_stock', openingStock],
+            ['min_stock_level', minStockLevel],
+          ] as const) {
+            const problem = Number.isNaN(value)
+              ? 'must be a number'
+              : quantityProblem(value, unitShortName, { allowZero: true });
+            if (problem) {
+              errors.push({ rowNumber, raw, error: `${label} ${problem}` });
+              return;
+            }
           }
 
           const catKey = (raw.category || raw.category_name || '').trim().toLowerCase();
@@ -196,9 +214,9 @@ export class ImportService {
               unitId,
               purchasePrice,
               sellingPrice,
-              taxRate: Number.isNaN(taxRate) ? 0 : taxRate,
-              minStockLevel: Number.isNaN(minStockLevel) ? 0 : minStockLevel,
-              openingStock: Number.isNaN(openingStock) ? 0 : Math.max(0, openingStock),
+              taxRate,
+              minStockLevel,
+              openingStock,
             },
           });
         });
@@ -252,8 +270,14 @@ export class ImportService {
         });
       } else if (entityType === 'opening_stock') {
         const prodRows = await tx
-          .select({ id: products.id, sku: products.sku, purchasePrice: products.purchasePrice })
+          .select({
+            id: products.id,
+            sku: products.sku,
+            purchasePrice: products.purchasePrice,
+            unit: units.shortName,
+          })
           .from(products)
+          .innerJoin(units, eq(units.id, products.unitId))
           .where(and(eq(products.organizationId, organizationId), isNull(products.deletedAt)));
         const prodBySku = new Map(prodRows.map((p) => [p.sku.toLowerCase(), p]));
 
@@ -273,8 +297,9 @@ export class ImportService {
             errors.push({ rowNumber, raw, error: `Unknown SKU "${sku}"` });
             return;
           }
-          if (Number.isNaN(qty) || qty <= 0) {
-            errors.push({ rowNumber, raw, error: 'Quantity must be positive' });
+          const problem = Number.isNaN(qty) ? 'must be a number' : quantityProblem(qty, prod.unit);
+          if (problem) {
+            errors.push({ rowNumber, raw, error: `Quantity ${problem}` });
             return;
           }
           const whCode = (raw.warehouse_code || '').trim().toLowerCase();
@@ -337,7 +362,7 @@ export class ImportService {
             categoryId: string | null;
             unitId: string;
             purchasePrice: number;
-            sellingPrice: number | null;
+            sellingPrice: number;
             taxRate: number;
             minStockLevel: number;
             openingStock: number;
@@ -353,7 +378,8 @@ export class ImportService {
               categoryId: d.categoryId,
               unitId: d.unitId,
               purchasePrice: round4(d.purchasePrice),
-              sellingPrice: d.sellingPrice !== null ? round4(d.sellingPrice) : null,
+              sellingPrice: round4(d.sellingPrice),
+              gstType: 'GST',
               taxRate: round4(d.taxRate),
               openingStock: round4(d.openingStock),
               minStockLevel: round4(d.minStockLevel),

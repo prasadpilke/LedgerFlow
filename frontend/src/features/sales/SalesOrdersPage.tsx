@@ -17,13 +17,15 @@ import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { useCreateParam } from '../../hooks/useCreateParam';
+import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Product, Warehouse } from '../../types/api';
-import { formatCurrency, formatDate, hasSellingPrice } from '../../utils/format';
+import type { Customer, PaginatedData, Product } from '../../types/api';
+import { formatCurrency, formatDate, hasSellingPrice, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { assertLineQuantities, quantityInputProps } from '../../utils/unitPrecision';
 
 interface SalesOrderRow {
   id: string;
@@ -44,6 +46,7 @@ interface SalesOrderDetail {
     id: string;
     productId: string;
     productNameSnapshot: string;
+    unitNameSnapshot: string;
     skuSnapshot: string;
     quantity: string;
     fulfilledQuantity: string;
@@ -69,7 +72,6 @@ export function SalesOrdersPage() {
   const [fulfilQtys, setFulfilQtys] = useState<Record<string, string>>({});
 
   const [customerId, setCustomerId] = useState('');
-  const [warehouseId, setWarehouseId] = useState('');
   const [expectedDeliveryDate, setExpectedDeliveryDate] = useState('');
   const [notes, setNotes] = useState('');
   const [lines, setLines] = useState<Array<{ productId: string; quantity: string; unitPrice: string }>>([
@@ -83,7 +85,9 @@ export function SalesOrdersPage() {
   const [prodInitialName, setProdInitialName] = useState('');
   const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
-  const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
+  const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice(
+    'sell', createOpen,
+  );
   const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   const listQ = useQuery({
@@ -116,24 +120,19 @@ export function SalesOrdersPage() {
   const customersQ = useQuery({
     queryKey: ['customers-lookup-so'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=200'),
-  });
-
-  const warehousesQ = useQuery({
-    queryKey: ['warehouses-active'],
-    enabled: createOpen,
-    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
+    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
   });
 
   const productsQ = useQuery({
     queryKey: ['products-lookup-so'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=200&status=active'),
+    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
   });
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/sales-orders', {
+    mutationFn: async () => {
+      assertLineQuantities(lines, products);
+      return apiClient.post('/sales-orders', {
         customerId: customerId || null,
         warehouseId: warehouseId || undefined,
         expectedDeliveryDate: expectedDeliveryDate || undefined,
@@ -145,7 +144,8 @@ export function SalesOrdersPage() {
             quantity: Number(l.quantity),
             unitPrice: l.unitPrice ? Number(l.unitPrice) : undefined,
           })),
-      }),
+      });
+    },
     onSuccess: () => {
       syncEntity(qc, 'salesOrders', { businessId: activeOrg?.organizationId });
       setCreateOpen(false);
@@ -177,24 +177,25 @@ export function SalesOrdersPage() {
       const items = Object.entries(fulfilQtys)
         .filter(([, q]) => Number(q) > 0)
         .map(([orderItemId, q]) => ({ orderItemId, quantity: Number(q) }));
-      return apiClient.post<{ id: string; invoiceNumber: string }>(`/sales-orders/${id}/convert-to-invoice`, {
+      return apiClient.post<{ invoice: { id: string; invoiceNumber: string } }>(`/sales-orders/${id}/convert-to-invoice`, {
         finalizeImmediately: false,
         items,
       });
     },
-    onSuccess: (inv) => {
+    onSuccess: ({ invoice }) => {
       syncEntity(qc, 'salesOrders', { businessId: activeOrg?.organizationId });
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
       qc.invalidateQueries({ queryKey: ['sales-order', detailId] });
-      showToast('success', `Invoice ${inv.invoiceNumber} created from order`);
-      navigate(`/sales/invoices/${inv.id}`);
+      showToast('success', `Invoice ${invoice.invoiceNumber} created from order`);
+      navigate(`/sales/invoices/${invoice.id}`);
     },
     onError: (err) => {
       showToast('error', 'Fulfilment failed', apiErrorMessage(err));
     },
   });
 
-  const products = productsQ.data?.items ?? [];
+  const products = mergeCreated(productsQ.data?.items, extraProducts);
+  const unitOf = (productId: string) => products.find((p) => p.id === productId)?.unitShortName;
 
   useCreateParam(() => setCreateOpen(true));
 
@@ -331,16 +332,16 @@ export function SalesOrdersPage() {
                   : undefined
               }
             >
-              <option value="">Default Warehouse</option>
-              {mergeCreated(warehousesQ.data, extraWarehouses).map((w) => (
+              {warehouses.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.name}{w.isShared ? ' [Shared]' : ''}
+                  {warehouseLabel(w)}
                 </option>
               ))}
             </Select>
             <Input
               label="Expected Delivery"
               type="date"
+              min={todayIso()}
               value={expectedDeliveryDate}
               onChange={(e) => setExpectedDeliveryDate(e.target.value)}
             />
@@ -364,7 +365,7 @@ export function SalesOrdersPage() {
                   <Select
                     value={line.productId}
                     onChange={(e) => {
-                      const prod = mergeCreated(products, extraProducts).find((pr) => pr.id === e.target.value);
+                      const prod = products.find((pr) => pr.id === e.target.value);
                       setLines((p) =>
                         p.map((x, i) =>
                           i === idx
@@ -389,7 +390,7 @@ export function SalesOrdersPage() {
                     }
                   >
                     <option value="">Select product...</option>
-                    {mergeCreated(products, extraProducts).map((pr) => (
+                    {products.map((pr) => (
                       <option key={pr.id} value={pr.id}>
                         {pr.name} ({pr.sku})
                       </option>
@@ -398,9 +399,7 @@ export function SalesOrdersPage() {
                 </div>
                 <div className="col-span-2">
                   <Input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
+                    {...quantityInputProps(unitOf(line.productId))}
                     value={line.quantity}
                     onChange={(e) =>
                       setLines((p) =>
@@ -502,10 +501,12 @@ export function SalesOrdersPage() {
                         <td className="px-3 py-2 text-right">
                           {remaining > 0 && ['confirmed', 'partially_fulfilled'].includes(detailQ.data!.order.status) ? (
                             <input
-                              type="number"
-                              min="0"
+                              {...quantityInputProps(
+                                // Older bills may hold part quantities of a whole unit.
+                                Number.isInteger(Number(it.quantity)) ? it.unitNameSnapshot : null,
+                                { allowZero: true },
+                              )}
                               max={remaining}
-                              step="0.01"
                               className="w-24 h-8 px-2 text-right rounded border border-line-strong bg-surface text-ink text-xs"
                               value={fulfilQtys[it.id] ?? '0'}
                               onChange={(e) =>
@@ -582,10 +583,7 @@ export function SalesOrdersPage() {
         open={whQuickOpen}
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
-        onCreated={(wh) => {
-          setExtraWarehouses((p) => [...p, wh]);
-          setWarehouseId(wh.id);
-        }}
+        onCreated={addWarehouse}
       />
       <QuickAddProductModal
         open={prodQuickOpen}

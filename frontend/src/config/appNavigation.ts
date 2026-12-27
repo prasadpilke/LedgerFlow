@@ -55,6 +55,7 @@ import {
   Shield,
   ShieldCheck,
   ShoppingBag,
+  Signature,
   SlidersHorizontal,
   Store,
   Tags,
@@ -191,6 +192,12 @@ export const NAV_GROUPS: NavGroup[] = [
       { label: 'Staff', to: '/team/staff', permission: ['staff:view'], icon: IdCard },
       { label: 'Roles & Permissions', to: '/team/roles', permission: ['staff:view'], icon: ShieldCheck },
     ],
+  },
+  {
+    label: 'Digital Signature',
+    to: '/digital-signature',
+    permission: ['settings:view'],
+    icon: Signature,
   },
   {
     label: 'Settings',

@@ -27,9 +27,12 @@ export class ApiClientError extends Error {
   }
 }
 
-/** The server's own explanation, or undefined when the failure was not an API error. */
+/** A problem found in a form before anything is sent to the server. */
+export class FormError extends Error {}
+
+/** The explanation of the server or the form, or undefined for unexpected failures. */
 export function apiErrorMessage(err: unknown): string | undefined {
-  return err instanceof ApiClientError ? err.message : undefined;
+  return err instanceof ApiClientError || err instanceof FormError ? err.message : undefined;
 }
 
 let activeOrganizationId: string | null = null;
