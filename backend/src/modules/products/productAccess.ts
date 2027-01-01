@@ -1,9 +1,15 @@
+import type { Request } from 'express';
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import type { Decimal } from 'decimal.js';
 import { products, productVariants, units } from '../../database/schema.js';
 import type { AppDb } from '../../providers/interfaces.js';
 import { BadRequestError } from '../../utils/errors.js';
-import { assertQuantity } from '../../utils/unitPrecision.js';
+import { lineUnit, type StockUnits } from '../../utils/stockUnits.js';
+import { assertQuantity, assertStockQuantity } from '../../utils/unitPrecision.js';
+
+/** The `units` table a second time, for the smaller unit a product is also sold in. */
+export const looseUnits = alias(units, 'loose_units');
 
 /** Products this business owns, plus products stocked in an inventory linked to it. */
 export function accessibleProductFilter(organizationId: string) {
@@ -45,23 +51,55 @@ export async function assertProductsAccessible(
   }
 }
 
-/** Rejects quantities that do not fit the unit of their product, such as 1.5 PCS. */
+/** Name and units of products, for checks and messages. */
+export async function loadStockUnits(
+  tx: AppDb,
+  organizationId: string,
+  productIds: string[],
+): Promise<Map<string, StockUnits & { id: string }>> {
+  const ids = Array.from(new Set(productIds));
+  if (ids.length === 0) return new Map();
+  const rows = await tx
+    .select({
+      id: products.id,
+      name: products.name,
+      unit: units.shortName,
+      looseUnit: looseUnits.shortName,
+      piecesPerUnit: products.piecesPerUnit,
+    })
+    .from(products)
+    .innerJoin(units, eq(units.id, products.unitId))
+    .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
+    .where(and(inArray(products.id, ids), accessibleProductFilter(organizationId)));
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
+/**
+ * Rejects quantities that do not fit the unit of their product, such as 1.5 PCS. With `pieces`,
+ * a quantity in the main unit may hold loose pieces: 4.25 boxes of 12 are 4 boxes and 3 pieces.
+ */
 export async function assertProductQuantities(
   tx: AppDb,
   organizationId: string,
-  lines: Array<{ productId: string; quantity: string | number | Decimal }>,
-  options?: { allowZero?: boolean },
+  lines: Array<{ productId: string; quantity: string | number | Decimal; loose?: boolean }>,
+  options?: { allowZero?: boolean; pieces?: boolean },
 ): Promise<void> {
-  const ids = Array.from(new Set(lines.map((l) => l.productId)));
-  if (ids.length === 0) return;
-  const rows = await tx
-    .select({ id: products.id, name: products.name, unit: units.shortName })
-    .from(products)
-    .innerJoin(units, eq(units.id, products.unitId))
-    .where(and(inArray(products.id, ids), accessibleProductFilter(organizationId)));
-  const byId = new Map(rows.map((r) => [r.id, r]));
+  const byId = await loadStockUnits(tx, organizationId, lines.map((l) => l.productId));
   for (const line of lines) {
     const prod = byId.get(line.productId);
-    assertQuantity(line.quantity, prod?.unit, `Quantity for ${prod?.name ?? 'product'}`, options);
+    const label = `Quantity for ${prod?.name ?? 'product'}`;
+    if (options?.pieces && prod) assertStockQuantity(line.quantity, prod, label, options);
+    else assertQuantity(line.quantity, prod && lineUnit(prod, line.loose).unit, label, options);
   }
+}
+
+export function canViewProductCosts(req: Request): boolean {
+  const tenant = req.tenant;
+  if (!tenant) return false;
+  return (
+    tenant.isOwner ||
+    tenant.permissions.has('purchase_bills:view') ||
+    tenant.permissions.has('purchase_orders:view') ||
+    tenant.permissions.has('reports:view')
+  );
 }

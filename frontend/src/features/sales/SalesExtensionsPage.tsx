@@ -1,32 +1,28 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  CheckCircle2,
-  Download,
-  FileCheck,
-  PauseCircle,
-  Play,
-  Plus,
-  RefreshCw,
-} from 'lucide-react';
-import { useState } from 'react';
-import {
-  QuickAddCustomerModal,
-  QuickAddProductModal,
-  QuickAddSupplierModal,
-} from '../../components/quick-add';
-import { Badge } from '../../components/ui/Badge';
+import { Plus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ItemPicker } from '../../components/ItemPicker';
+import { QuickAddCustomerModal, QuickAddSupplierModal } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
+import { PageHeader, StatusBadge } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { Line, LineField, Lines } from '../../components/ui/Lines';
+import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { Choice } from '../../components/ui/Tabs';
+import { UnitChoice } from '../../components/UnitChoice';
+import { sellableKey, unitAndRate, useCatalogItems, type SellableItem } from '../../hooks/useSellableItems';
+import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Product, SalesInvoice, Supplier } from '../../types/api';
-import { formatCurrency, formatDate, todayIso } from '../../utils/format';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
+import type { Customer, SalesInvoice, Supplier } from '../../types/api';
+import { formatCurrency, formatDate, formatNumber, todayIso } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
-import { assertLineQuantities, quantityInputProps } from '../../utils/unitPrecision';
+import { assertQuantities, quantityInputProps } from '../../utils/unitPrecision';
 
 export type SalesExtensionSection = 'auto-billing' | 'job-work' | 'e-invoice';
 
@@ -38,6 +34,17 @@ interface RecurringItem {
     nextRunDate: string;
     status: string;
     runCount: number;
+    customerId: string | null;
+    endDate: string | null;
+    templatePayload: {
+      items: Array<{
+        productId: string;
+        variantId?: string | null;
+        loose?: boolean;
+        quantity: number;
+        unitPrice?: number | null;
+      }>;
+    };
   };
   customerName: string | null;
 }
@@ -53,6 +60,7 @@ interface JobWorkOrder {
   processType: string | null;
   status: string;
   totalValue: string;
+  items: Array<{ itemName: string; quantity: number; unit?: string }>;
 }
 
 interface EInvoiceRow extends SalesInvoice {
@@ -61,6 +69,27 @@ interface EInvoiceRow extends SalesInvoice {
   isEligibleValid: boolean;
 }
 
+interface RepeatLine {
+  item: SellableItem | null;
+  /** Billed in single pieces out of a full unit. */
+  loose: boolean;
+  quantity: string;
+  /** Blank takes the price of the day. */
+  unitPrice: string;
+}
+
+const EMPTY_LINE: RepeatLine = { item: null, loose: false, quantity: '1', unitPrice: '' };
+
+const repeatUnit = (line: RepeatLine) => (line.item ? unitAndRate(line.item, line.loose).unit : undefined);
+
+const EVERY: Record<string, string> = {
+  weekly: 'Every week',
+  monthly: 'Every month',
+  quarterly: 'Every 3 months',
+  yearly: 'Every year',
+};
+
+/** Repeat invoices, job work and e-invoices. */
 export function SalesExtensionsPage({ section }: { section: SalesExtensionSection }) {
   const { activeOrg, hasPermission } = useAuth();
   const canEdit = hasPermission('recurring_job_work:edit');
@@ -73,19 +102,21 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
   const [custInitialName, setCustInitialName] = useState('');
   const [supQuickOpen, setSupQuickOpen] = useState(false);
   const [supInitialName, setSupInitialName] = useState('');
-  const [prodQuickOpen, setProdQuickOpen] = useState(false);
-  const [prodInitialName, setProdInitialName] = useState('');
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
   const [extraSuppliers, setExtraSuppliers] = useState<Supplier[]>([]);
-  const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   // Auto-billing state
+  const [billing, setBilling] = useState<RecurringItem | null>(null);
   const [schedName, setSchedName] = useState('');
   const [schedCustId, setSchedCustId] = useState('');
   const [schedFreq, setSchedFreq] = useState<'weekly' | 'monthly' | 'quarterly' | 'yearly'>('monthly');
   const [schedStart, setSchedStart] = useState(todayIso());
-  const [schedProdId, setSchedProdId] = useState('');
-  const [schedQty, setSchedQty] = useState('1');
+  const [schedEnd, setSchedEnd] = useState('');
+  const [editing, setEditing] = useState<RecurringItem | null>(null);
+  const [stopping, setStopping] = useState<RecurringItem | null>(null);
+  const [schedLines, setSchedLines] = useState([EMPTY_LINE]);
+  const updateSchedLine = (idx: number, patch: Partial<RepeatLine>) =>
+    setSchedLines((p) => p.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
 
   // Job Work state
   const [jwDirection, setJwDirection] = useState<'outward' | 'inward'>('outward');
@@ -96,7 +127,15 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
   const [jwReturnDate, setJwReturnDate] = useState('');
   const [jwItemName, setJwItemName] = useState('');
   const [jwQty, setJwQty] = useState('1');
+  const [jwUnit, setJwUnit] = useState('');
   const [jwCost, setJwCost] = useState('0');
+  const [jwIssueDate, setJwIssueDate] = useState(todayIso());
+  const [jwClosing, setJwClosing] = useState<{ job: JobWorkOrder; status: 'completed' | 'cancelled' } | null>(null);
+
+  // E-invoice state
+  const [irnFor, setIrnFor] = useState<EInvoiceRow | null>(null);
+  const [irn, setIrn] = useState('');
+  const [ackNumber, setAckNumber] = useState('');
 
   const recurringQ = useQuery({
     queryKey: ['sales-recurring', activeOrg?.organizationId],
@@ -118,60 +157,98 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
 
   const customersQ = useQuery({
     queryKey: ['customers-ext', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
+    queryFn: () => apiClient.getAll<Customer>('/customers?status=active'),
     enabled: modalOpen,
   });
 
   const suppliersQ = useQuery({
     queryKey: ['suppliers-ext', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Supplier>>('/suppliers?limit=100'),
+    queryFn: () => apiClient.getAll<Supplier>('/suppliers?status=active'),
     enabled: modalOpen && section === 'job-work',
   });
 
-  const productsQ = useQuery({
-    queryKey: ['products-ext', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100'),
-    enabled: modalOpen && section === 'auto-billing',
-  });
-
-  const schedProducts = mergeCreated(productsQ.data?.items, extraProducts);
-  const schedUnit = schedProducts.find((p) => p.id === schedProdId)?.unitShortName;
+  const catalog = useCatalogItems(modalOpen && section === 'auto-billing');
+  const customers = mergeCreated(customersQ.data?.items, extraCustomers);
+  const jwParties: Array<{ id: string; name: string }> =
+    jwPartyType === 'supplier' ? mergeCreated(suppliersQ.data?.items, extraSuppliers) : customers;
 
   const createSchedMutation = useMutation({
     mutationFn: async () => {
-      assertLineQuantities([{ productId: schedProdId, quantity: schedQty }], schedProducts);
-      return apiClient.post('/sales-ext/recurring', {
+      const billed = schedLines.flatMap((l) => (l.item ? [{ ...l, item: l.item }] : []));
+      if (billed.length === 0) throw new FormError('Add at least one product');
+      assertQuantities(billed.map((l) => ({ name: l.item.name, quantity: l.quantity, unit: repeatUnit(l) })));
+      const payload = {
         scheduleName: schedName,
-        customerId: schedCustId || null,
+        customerId: schedCustId,
         frequency: schedFreq,
         startDate: schedStart,
+        endDate: schedEnd || null,
         autoFinalize: true,
         templatePayload: {
-          items: [{ productId: schedProdId, quantity: Number(schedQty) }],
+          items: billed.map((l) => ({
+            productId: l.item.productId,
+            variantId: l.item.variantId,
+            loose: l.loose,
+            quantity: Number(l.quantity),
+            unitPrice: l.unitPrice ? Number(l.unitPrice) : undefined,
+          })),
         },
-      });
+      };
+      return editing
+        ? apiClient.put(`/sales-ext/recurring/${editing.schedule.id}`, payload)
+        : apiClient.post('/sales-ext/recurring', payload);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['sales-recurring'] });
-      showToast('success', 'Recurring schedule created');
+      showToast('success', 'Repeat invoice saved');
       setModalOpen(false);
     },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'It was not saved', apiErrorMessage(e)),
   });
 
+  /** Opens the form, empty or with a saved repeat invoice in it. */
+  const openSchedule = (r: RecurringItem | null) => {
+    setEditing(r);
+    setSchedName(r?.schedule.scheduleName ?? '');
+    setSchedCustId(r?.schedule.customerId ?? '');
+    setSchedFreq((r?.schedule.frequency ?? 'monthly') as typeof schedFreq);
+    setSchedStart(r?.schedule.nextRunDate ?? todayIso());
+    setSchedEnd(r?.schedule.endDate ?? '');
+    setSchedLines([EMPTY_LINE]);
+    setModalOpen(true);
+  };
+
+  // The products of a saved one are filled in as soon as the product list is here.
+  useEffect(() => {
+    if (!modalOpen || !editing || catalog.length === 0) return;
+    const saved = editing.schedule.templatePayload.items.map((i) => ({
+      item: catalog.find((c) => c.key === sellableKey(i.productId, i.variantId)) ?? null,
+      loose: Boolean(i.loose),
+      quantity: String(i.quantity),
+      unitPrice: i.unitPrice ? String(i.unitPrice) : '',
+    }));
+    setSchedLines(saved.length > 0 ? saved : [EMPTY_LINE]);
+  }, [modalOpen, editing, catalog]);
+
   const runSchedMutation = useMutation({
-    mutationFn: (id: string) => apiClient.post(`/sales-ext/recurring/${id}/run`, {}),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['sales-recurring'] });
-      showToast('success', 'Invoice generated from recurring schedule');
+    mutationFn: (id: string) =>
+      apiClient.post<{ invoice: { invoiceNumber: string } }>(`/sales-ext/recurring/${id}/run`, {}),
+    onSuccess: ({ invoice }) => {
+      syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
+      setBilling(null);
+      showToast('success', `Invoice ${invoice.invoiceNumber} is ready`);
     },
-    onError: (e) => showToast('error', 'Run failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'The invoice was not made', apiErrorMessage(e)),
   });
 
   const toggleSchedMutation = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: 'active' | 'paused' }) =>
+    mutationFn: ({ id, status }: { id: string; status: 'active' | 'paused' | 'completed' }) =>
       apiClient.patch(`/sales-ext/recurring/${id}`, { status }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['sales-recurring'] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sales-recurring'] });
+      setStopping(null);
+    },
+    onError: (e) => showToast('error', 'It was not changed', apiErrorMessage(e)),
   });
 
   const createJwMutation = useMutation({
@@ -179,19 +256,31 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
       apiClient.post('/sales-ext/job-work', {
         direction: jwDirection,
         partyType: jwPartyType,
-        supplierId: jwPartyType === 'supplier' ? jwPartyId || null : null,
-        customerId: jwPartyType === 'customer' ? jwPartyId || null : null,
+        supplierId: jwPartyType === 'supplier' ? jwPartyId : null,
+        customerId: jwPartyType === 'customer' ? jwPartyId : null,
         challanRef: jwChallan,
         processType: jwProcess,
         expectedReturnDate: jwReturnDate || undefined,
-        items: [{ itemName: jwItemName, quantity: Number(jwQty), unitCost: Number(jwCost) }],
+        issueDate: jwIssueDate || undefined,
+        items: [
+          { itemName: jwItemName, quantity: Number(jwQty), unit: jwUnit || undefined, unitCost: Number(jwCost || 0) },
+        ],
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['sales-job-work'] });
-      showToast('success', 'Job work order recorded');
+      showToast('success', 'Job work saved');
       setModalOpen(false);
+      setJwPartyId('');
+      setJwChallan('');
+      setJwProcess('');
+      setJwReturnDate('');
+      setJwItemName('');
+      setJwQty('1');
+      setJwUnit('');
+      setJwCost('0');
+      setJwIssueDate(todayIso());
     },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'It was not saved', apiErrorMessage(e)),
   });
 
   const updateJwMutation = useMutation({
@@ -199,114 +288,357 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
       apiClient.patch(`/sales-ext/job-work/${id}`, { status }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['sales-job-work'] });
-      showToast('success', 'Job work status updated');
+      setJwClosing(null);
     },
+    onError: (e) => showToast('error', 'It was not changed', apiErrorMessage(e)),
   });
 
-  const genIrnMutation = useMutation({
-    mutationFn: (id: string) => apiClient.post(`/sales-ext/e-invoice/${id}/irn`, {}),
+  const irnMutation = useMutation({
+    mutationFn: () => apiClient.post(`/sales-ext/e-invoice/${irnFor!.id}/irn`, { irn, ackNumber }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['sales-einvoice'] });
-      showToast('success', 'IRN, Ack No. & Signed QR saved');
+      setIrnFor(null);
+      showToast('success', 'IRN saved');
     },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'The IRN was not saved', apiErrorMessage(e)),
   });
 
   const downloadNicJson = async (inv: EInvoiceRow) => {
-    const json = await apiClient.get<Record<string, unknown>>(`/sales-ext/e-invoice/${inv.id}/json`);
-    const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `einvoice-${inv.invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const json = await apiClient.get<Record<string, unknown>>(`/sales-ext/e-invoice/${inv.id}/json`);
+      const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `einvoice-${inv.invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      showToast('error', 'The file was not made', apiErrorMessage(e));
+    }
   };
+
+  const recurringColumns: ColumnDef<RecurringItem>[] = [
+    {
+      key: 'scheduleName',
+      header: 'Repeat invoice',
+      render: ({ schedule, customerName }) => (
+        <>
+          <span className="font-semibold">{schedule.scheduleName}</span>
+          <span className="block text-ink-secondary">{customerName || 'Walk-in customer'}</span>
+        </>
+      ),
+    },
+    { key: 'frequency', header: 'How often', render: ({ schedule }) => EVERY[schedule.frequency] },
+    {
+      key: 'nextRunDate',
+      header: 'Next one due',
+      render: ({ schedule }) =>
+        schedule.status === 'completed' ? (
+          '-'
+        ) : (
+          <>
+            {formatDate(schedule.nextRunDate)}
+            {schedule.status === 'active' && schedule.nextRunDate <= todayIso() && (
+              <span className="block font-semibold text-status-warningText">Due now</span>
+            )}
+            {schedule.endDate && (
+              <span className="block text-ink-secondary">Ends {formatDate(schedule.endDate)}</span>
+            )}
+          </>
+        ),
+    },
+    { key: 'runCount', header: 'Made so far', align: 'right', render: ({ schedule }) => String(schedule.runCount) },
+    { key: 'status', header: 'Status', render: ({ schedule }) => <StatusBadge status={schedule.status} /> },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (r) =>
+        canEdit &&
+        r.schedule.status !== 'completed' && (
+          <RowActions>
+            {r.schedule.status === 'active' && hasPermission('invoices:create') && (
+              <Button size="sm" variant="secondary" onClick={() => setBilling(r)}>
+                Make the invoice
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                toggleSchedMutation.mutate({
+                  id: r.schedule.id,
+                  status: r.schedule.status === 'active' ? 'paused' : 'active',
+                })
+              }
+            >
+              {r.schedule.status === 'active' ? 'Pause' : 'Start again'}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => openSchedule(r)}>
+              Edit
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setStopping(r)}>
+              Stop for good
+            </Button>
+          </RowActions>
+        ),
+    },
+  ];
+
+  const jobWorkColumns: ColumnDef<JobWorkOrder>[] = [
+    {
+      key: 'partyNameSnapshot',
+      header: 'With',
+      render: (j) => (
+        <>
+          <span className="font-semibold">{j.partyNameSnapshot}</span>
+          <span className="block text-ink-secondary">{j.jobNumber}</span>
+        </>
+      ),
+    },
+    {
+      key: 'direction',
+      header: 'Material',
+      render: (j) => (
+        <>
+          {j.items.map((it) => `${it.itemName}, ${formatNumber(it.quantity, 3)}${it.unit ? ` ${it.unit}` : ''}`).join('; ')}
+          <span className="block text-ink-secondary">
+            {j.direction === 'inward' ? 'Taken in' : 'Sent out'} on {formatDate(j.issueDate)}
+          </span>
+        </>
+      ),
+    },
+    {
+      key: 'processType',
+      header: 'Work',
+      render: (j) => (
+        <>
+          {j.processType || '-'}
+          {j.challanRef && <span className="block text-ink-secondary">Challan {j.challanRef}</span>}
+        </>
+      ),
+    },
+    {
+      key: 'expectedReturnDate',
+      header: 'Back by',
+      render: (j) => (
+        <>
+          {formatDate(j.expectedReturnDate)}
+          {['open', 'in_process'].includes(j.status) && j.expectedReturnDate && j.expectedReturnDate < todayIso() && (
+            <span className="block font-semibold text-status-errorText">Late</span>
+          )}
+        </>
+      ),
+    },
+    { key: 'totalValue', header: 'Value', align: 'right', render: (j) => formatCurrency(j.totalValue, currency) },
+    { key: 'status', header: 'Status', render: (j) => <StatusBadge status={j.status} /> },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (j) =>
+        canEdit &&
+        !['completed', 'cancelled'].includes(j.status) && (
+          <RowActions>
+            {j.status === 'open' && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => updateJwMutation.mutate({ id: j.id, status: 'in_process' })}
+              >
+                Work has started
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setJwClosing({ job: j, status: 'completed' })}
+            >
+              Mark as done
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setJwClosing({ job: j, status: 'cancelled' })}>
+              Cancel
+            </Button>
+          </RowActions>
+        ),
+    },
+  ];
+
+  const eInvoiceColumns: ColumnDef<EInvoiceRow>[] = [
+    {
+      key: 'customerNameSnapshot',
+      header: 'Customer',
+      render: (inv) => (
+        <>
+          <Link to={`/sales/invoices/${inv.id}`} className="font-semibold text-brand hover:underline">
+            {inv.customerNameSnapshot}
+          </Link>
+          <span className="block text-ink-secondary">{inv.customerGstinSnapshot || 'No GSTIN'}</span>
+        </>
+      ),
+    },
+    {
+      key: 'invoiceNumber',
+      header: 'Bill',
+      render: (inv) => (
+        <>
+          {inv.invoiceNumber}
+          <span className="block text-ink-secondary">{formatDate(inv.invoiceDate)}</span>
+        </>
+      ),
+    },
+    {
+      key: 'grandTotal',
+      header: 'Total',
+      align: 'right',
+      render: (inv) => formatCurrency(inv.grandTotal, inv.currencyCode || currency),
+    },
+    {
+      key: 'check',
+      header: 'Ready for the portal?',
+      render: (inv) =>
+        inv.isEligibleValid ? (
+          <span className="font-semibold text-status-successText">Yes</span>
+        ) : (
+          <ul className="whitespace-normal text-status-warningText">
+            {inv.validationErrors.map((e) => (
+              <li key={e}>{e}</li>
+            ))}
+          </ul>
+        ),
+    },
+    {
+      key: 'irn',
+      header: 'IRN',
+      render: (inv) =>
+        inv.irn ? (
+          <>
+            <span title={inv.irn}>{inv.irn.slice(0, 12)}…</span>
+            {inv.ackNumber && <span className="block text-ink-secondary">Ack no. {inv.ackNumber}</span>}
+          </>
+        ) : (
+          <span className="text-ink-secondary">Not saved yet</span>
+        ),
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (inv) => (
+        <RowActions>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!inv.isEligibleValid}
+            title={inv.isEligibleValid ? undefined : 'First put right what is missing'}
+            aria-label={`Get the file for ${inv.invoiceNumber}`}
+            onClick={() => downloadNicJson(inv)}
+          >
+            Get the file
+          </Button>
+          {hasPermission('invoices:edit') && (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`${inv.irn ? 'Change' : 'Save'} the IRN of ${inv.invoiceNumber}`}
+              onClick={() => {
+                setIrnFor(inv);
+                setIrn(inv.irn ?? '');
+                setAckNumber(inv.ackNumber ?? '');
+              }}
+            >
+              {inv.irn ? 'Change IRN' : 'Save IRN'}
+            </Button>
+          )}
+        </RowActions>
+      ),
+    },
+  ];
 
   return (
     <div className="space-y-5">
       {section === 'auto-billing' && (
         <>
           <PageHeader
-            title="Auto-Billing"
-            subtitle="Recurring Weekly / Monthly / Quarterly invoice schedules with instant Run Now trigger"
+            title="Repeat invoices"
+            subtitle="Bills you make again every week, month or quarter. When one is due, press Make the invoice."
             actions={
               hasPermission('recurring_job_work:create') && (
-                <Button onClick={() => setModalOpen(true)}>
+                <Button onClick={() => openSchedule(null)}>
                   <Plus className="h-4 w-4" />
-                  New Schedule
+                  New repeat invoice
                 </Button>
               )
             }
           />
-          <Card className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-surface-subtle border-b border-line text-left">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Schedule</th>
-                  <th className="px-4 py-3 font-medium">Customer</th>
-                  <th className="px-4 py-3 font-medium">Frequency</th>
-                  <th className="px-4 py-3 font-medium">Next Run</th>
-                  <th className="px-4 py-3 font-medium">Runs</th>
-                  <th className="px-4 py-3 font-medium">Status</th>
-                  <th className="px-4 py-3 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {(recurringQ.data?.items ?? []).map(({ schedule: s, customerName }) => (
-                  <tr key={s.id}>
-                    <td className="px-4 py-3 font-medium text-ink">{s.scheduleName}</td>
-                    <td className="px-4 py-3">{customerName || 'Walk-in'}</td>
-                    <td className="px-4 py-3 uppercase text-xs">{s.frequency}</td>
-                    <td className="px-4 py-3">{formatDate(s.nextRunDate)}</td>
-                    <td className="px-4 py-3">{s.runCount}</td>
-                    <td className="px-4 py-3"><StatusBadge status={s.status} /></td>
-                    <td className="px-4 py-3 text-right space-x-1.5">
-                      {canEdit && (<>
-                      <Button
-                        size="sm"
-                        onClick={() => runSchedMutation.mutate(s.id)}
-                        isLoading={runSchedMutation.isPending}
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                        Run Now
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() =>
-                          toggleSchedMutation.mutate({
-                            id: s.id,
-                            status: s.status === 'active' ? 'paused' : 'active',
-                          })
-                        }
-                      >
-                        {s.status === 'active' ? <PauseCircle className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                        {s.status === 'active' ? 'Pause' : 'Resume'}
-                      </Button>
-                      </>)}
-                    </td>
-                  </tr>
-                ))}
-                {(recurringQ.data?.items ?? []).length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-ink-secondary">
-                      No recurring auto-billing schedules configured yet.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </Card>
+          <DataTable
+            columns={recurringColumns}
+            data={recurringQ.data?.items ?? []}
+            rowKey={({ schedule }) => schedule.id}
+            isLoading={recurringQ.isLoading}
+            error={recurringQ.isError ? apiErrorMessage(recurringQ.error) : null}
+            emptyTitle="No repeat invoices yet"
+            emptyMessage="Make one for rent, a yearly contract, or anything you bill again and again."
+          />
 
-          <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Create Auto-Billing Schedule">
-            <div className="space-y-3">
-              <Input label="Schedule Name" value={schedName} onChange={(e) => setSchedName(e.target.value)} />
+          <ConfirmDialog
+            open={Boolean(billing)}
+            onClose={() => setBilling(null)}
+            onConfirm={() => billing && runSchedMutation.mutate(billing.schedule.id)}
+            title={`Make the invoice for ${billing?.customerName || billing?.schedule.scheduleName || 'this one'}?`}
+            message={`${
+              billing && billing.schedule.nextRunDate > todayIso()
+                ? `The next one is due only on ${formatDate(billing.schedule.nextRunDate)}. `
+                : ''
+            }The invoice gets today's date and is finished at once, so the goods leave your stock. The next due date then moves on.`}
+            confirmLabel="Make the invoice"
+            isLoading={runSchedMutation.isPending}
+          />
+
+          <ConfirmDialog
+            open={Boolean(stopping)}
+            onClose={() => setStopping(null)}
+            onConfirm={() => stopping && toggleSchedMutation.mutate({ id: stopping.schedule.id, status: 'completed' })}
+            title={`Stop ${stopping?.schedule.scheduleName ?? 'it'} for good?`}
+            message="It cannot be started again. The invoices already made stay as they are. To stop only for a while, use Pause."
+            confirmLabel="Stop for good"
+            isLoading={toggleSchedMutation.isPending}
+          />
+
+          <Slip
+            open={modalOpen}
+            onClose={() => setModalOpen(false)}
+            title={editing ? 'Edit repeat invoice' : 'New repeat invoice'}
+            hint="Set it up once, then make each invoice with one press when it is due."
+            facts={[
+              { label: 'What for', value: schedName },
+              { label: 'Customer', value: customers.find((c) => c.id === schedCustId)?.name },
+              { label: 'Products', value: schedLines.filter((l) => l.item).length || undefined },
+              { label: 'How often', value: EVERY[schedFreq] },
+            ]}
+          >
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                createSchedMutation.mutate();
+              }}
+            >
+              <Input
+                label="What is it for?"
+                required
+                minLength={2}
+                placeholder="Shop rent"
+                value={schedName}
+                onChange={(e) => setSchedName(e.target.value)}
+              />
               <Select
                 label="Customer"
+                required
                 value={schedCustId}
                 onChange={(e) => setSchedCustId(e.target.value)}
-                addNewLabel="Add New Customer"
+                addNewLabel="New customer"
                 onAddNew={
                   hasPermission('customers:create')
                     ? (q) => {
@@ -316,140 +648,194 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                     : undefined
                 }
               >
-                <option value="">Select Customer...</option>
-                {mergeCreated(customersQ.data?.items, extraCustomers).map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
+                <option value="">Choose a customer</option>
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
                 ))}
               </Select>
-              <div className="grid grid-cols-2 gap-3">
-                <Select label="Frequency" value={schedFreq} onChange={(e) => setSchedFreq(e.target.value as 'weekly' | 'monthly' | 'quarterly' | 'yearly')}>
-                  <option value="weekly">Weekly</option>
-                  <option value="monthly">Monthly</option>
-                  <option value="quarterly">Quarterly</option>
-                  <option value="yearly">Yearly</option>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Select
+                  label="How often?"
+                  searchable={false}
+                  value={schedFreq}
+                  onChange={(e) => setSchedFreq(e.target.value as 'weekly' | 'monthly' | 'quarterly' | 'yearly')}
+                >
+                  {Object.entries(EVERY).map(([code, label]) => (
+                    <option key={code} value={code}>
+                      {label}
+                    </option>
+                  ))}
                 </Select>
-                <Input label="Start / Next Date" type="date" value={schedStart} onChange={(e) => setSchedStart(e.target.value)} />
+                <Input
+                  label={editing ? 'Next one due' : 'First one due'}
+                  type="date"
+                  required
+                  value={schedStart}
+                  onChange={(e) => setSchedStart(e.target.value)}
+                />
+                <Input
+                  label="Last date (optional)"
+                  description="No invoice is due after this day"
+                  type="date"
+                  min={schedStart}
+                  value={schedEnd}
+                  onChange={(e) => setSchedEnd(e.target.value)}
+                />
               </div>
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
-                  <Select
-                    label="Recurring Item"
-                    value={schedProdId}
-                    onChange={(e) => setSchedProdId(e.target.value)}
-                    addNewLabel="Add New Product"
-                    onAddNew={
-                      hasPermission('products:create')
-                        ? (q) => {
-                            setProdInitialName(q);
-                            setProdQuickOpen(true);
-                          }
-                        : undefined
+              <Lines title="What you bill" addLabel="Add another product" onAdd={() => setSchedLines((p) => [...p, EMPTY_LINE])}>
+                {schedLines.map((line, idx) => (
+                  <Line
+                    key={idx}
+                    number={idx + 1}
+                    onRemove={
+                      schedLines.length > 1 ? () => setSchedLines((p) => p.filter((_, i) => i !== idx)) : undefined
                     }
                   >
-                    <option value="">Select Product...</option>
-                    {schedProducts.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </Select>
-                </div>
-                <Input label="Qty" {...quantityInputProps(schedUnit)} value={schedQty} onChange={(e) => setSchedQty(e.target.value)} />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-                <Button
-                  disabled={!schedName || !schedProdId}
-                  isLoading={createSchedMutation.isPending}
-                  onClick={() => createSchedMutation.mutate()}
-                >
-                  Save Schedule
+                    <LineField size="wide">
+                      <ItemPicker
+                        label="Product"
+                        items={catalog}
+                        value={line.item}
+                        onChange={(item) => updateSchedLine(idx, { item, loose: false })}
+                      />
+                    </LineField>
+                    <LineField size="number">
+                      <Input
+                        label="Quantity"
+                        {...quantityInputProps(repeatUnit(line))}
+                        value={line.quantity}
+                        onChange={(e) => updateSchedLine(idx, { quantity: e.target.value })}
+                      />
+                      <UnitChoice
+                        item={line.item ?? undefined}
+                        unit={repeatUnit(line) ?? ''}
+                        loose={line.loose}
+                        itemLabel={line.item?.name ?? `item ${idx + 1}`}
+                        onChange={(loose) => updateSchedLine(idx, { loose })}
+                      />
+                    </LineField>
+                    <LineField size="money">
+                      <Input
+                        label="Rate"
+                        type="number"
+                        min="0.01"
+                        step="0.01"
+                        placeholder="Price of the day"
+                        value={line.unitPrice}
+                        onChange={(e) => updateSchedLine(idx, { unitPrice: e.target.value })}
+                      />
+                    </LineField>
+                  </Line>
+                ))}
+              </Lines>
+              <p className="text-sm text-ink-secondary">
+                Leave the rate blank to use the selling price on that day, or the customer&apos;s special rate if they have
+                a price list.
+              </p>
+              <SlipFooter>
+                <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
+                  Cancel
                 </Button>
-              </div>
-            </div>
-          </Modal>
+                <Button type="submit" isLoading={createSchedMutation.isPending}>
+                  Save repeat invoice
+                </Button>
+              </SlipFooter>
+            </form>
+          </Slip>
         </>
       )}
 
       {section === 'job-work' && (
         <>
           <PageHeader
-            title="Job Work Orders"
-            subtitle="Track material sent out or received for processing with challan references & return dates"
+            title="Job work"
+            subtitle="Material you send out, or take in, for someone to work on. Your stock numbers do not change here."
             actions={
               hasPermission('recurring_job_work:create') && (
                 <Button onClick={() => setModalOpen(true)}>
                   <Plus className="h-4 w-4" />
-                  New Job Work Order
+                  New job work
                 </Button>
               )
             }
           />
-          <Card className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-surface-subtle border-b border-line text-left">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Job #</th>
-                  <th className="px-4 py-3 font-medium">Direction</th>
-                  <th className="px-4 py-3 font-medium">Party</th>
-                  <th className="px-4 py-3 font-medium">Challan / Process</th>
-                  <th className="px-4 py-3 font-medium">Expected Return</th>
-                  <th className="px-4 py-3 font-medium">Value</th>
-                  <th className="px-4 py-3 font-medium">Status</th>
-                  <th className="px-4 py-3 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {(jobWorkQ.data?.items ?? []).map((j) => (
-                  <tr key={j.id}>
-                    <td className="px-4 py-3 font-medium">{j.jobNumber}</td>
-                    <td className="px-4 py-3 uppercase text-xs">{j.direction}</td>
-                    <td className="px-4 py-3">{j.partyNameSnapshot}</td>
-                    <td className="px-4 py-3">{j.challanRef || j.processType || '-'}</td>
-                    <td className="px-4 py-3">{j.expectedReturnDate ? formatDate(j.expectedReturnDate) : '-'}</td>
-                    <td className="px-4 py-3 font-medium">{formatCurrency(j.totalValue, currency)}</td>
-                    <td className="px-4 py-3"><StatusBadge status={j.status} /></td>
-                    <td className="px-4 py-3 text-right space-x-1.5">
-                      {j.status === 'open' && (
-                        <Button size="sm" variant="secondary" onClick={() => updateJwMutation.mutate({ id: j.id, status: 'in_process' })}>
-                          Mark In-Process
-                        </Button>
-                      )}
-                      {j.status !== 'completed' && j.status !== 'cancelled' && (
-                        <Button size="sm" onClick={() => updateJwMutation.mutate({ id: j.id, status: 'completed' })}>
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          Complete
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {(jobWorkQ.data?.items ?? []).length === 0 && (
-                  <tr>
-                    <td colSpan={8} className="px-4 py-8 text-center text-ink-secondary">
-                      No job work orders created yet.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </Card>
+          <DataTable
+            columns={jobWorkColumns}
+            data={jobWorkQ.data?.items ?? []}
+            rowKey={(j) => j.id}
+            isLoading={jobWorkQ.isLoading}
+            error={jobWorkQ.isError ? apiErrorMessage(jobWorkQ.error) : null}
+            emptyTitle="No job work yet"
+            emptyMessage="Write it down here when material leaves for work, or comes to you for work."
+          />
 
-          <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Create Job Work Order">
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <Select label="Direction" value={jwDirection} onChange={(e) => setJwDirection(e.target.value as 'outward' | 'inward')}>
-                  <option value="outward">Outward (Material Sent)</option>
-                  <option value="inward">Inward (Material Received)</option>
-                </Select>
-                <Select label="Party Type" value={jwPartyType} onChange={(e) => setJwPartyType(e.target.value as 'supplier' | 'customer')}>
-                  <option value="supplier">Supplier / Subcontractor</option>
-                  <option value="customer">Customer</option>
-                </Select>
-              </div>
+          <ConfirmDialog
+            open={Boolean(jwClosing)}
+            onClose={() => setJwClosing(null)}
+            onConfirm={() => jwClosing && updateJwMutation.mutate({ id: jwClosing.job.id, status: jwClosing.status })}
+            title={
+              jwClosing?.status === 'cancelled'
+                ? `Cancel ${jwClosing.job.jobNumber}?`
+                : `Is ${jwClosing?.job.jobNumber ?? 'it'} done?`
+            }
+            message={
+              jwClosing?.status === 'cancelled'
+                ? 'It stays in the list as cancelled and cannot be changed any more.'
+                : 'Say yes when the work is finished and the material is back where it belongs. It cannot be changed any more.'
+            }
+            confirmLabel={jwClosing?.status === 'cancelled' ? 'Cancel job work' : 'Yes, it is done'}
+            variant={jwClosing?.status === 'cancelled' ? 'danger' : 'primary'}
+            isLoading={updateJwMutation.isPending}
+          />
+
+          <Slip
+            open={modalOpen}
+            onClose={() => setModalOpen(false)}
+            title="New job work"
+            hint="Material that goes out, or comes in, to be worked on and returned."
+            facts={[
+              { label: jwDirection === 'outward' ? 'Sent to' : 'Came from', value: jwParties.find((x) => x.id === jwPartyId)?.name },
+              { label: 'Material', value: jwItemName },
+              { label: 'Quantity', value: [jwQty, jwUnit].filter(Boolean).join(' ') },
+              { label: 'Back by', value: jwReturnDate && formatDate(jwReturnDate) },
+            ]}
+          >
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                createJwMutation.mutate();
+              }}
+            >
+              <Choice
+                label="Which way does the material go?"
+                options={[
+                  { id: 'outward', label: 'We send it out' },
+                  { id: 'inward', label: 'It comes to us' },
+                ]}
+                value={jwDirection}
+                onChange={setJwDirection}
+              />
+              <Choice
+                label="Who is it with?"
+                options={[
+                  { id: 'supplier', label: 'A supplier' },
+                  { id: 'customer', label: 'A customer' },
+                ]}
+                value={jwPartyType}
+                onChange={(id) => {
+                  setJwPartyType(id);
+                  setJwPartyId('');
+                }}
+              />
               <Select
-                label="Party"
+                label={jwPartyType === 'supplier' ? 'Supplier' : 'Customer'}
+                required
                 value={jwPartyId}
                 onChange={(e) => setJwPartyId(e.target.value)}
-                addNewLabel={jwPartyType === 'supplier' ? 'Add New Supplier' : 'Add New Customer'}
+                addNewLabel={jwPartyType === 'supplier' ? 'New supplier' : 'New customer'}
                 onAddNew={
                   jwPartyType === 'supplier'
                     ? hasPermission('vendors:create')
@@ -466,119 +852,149 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
                       : undefined
                 }
               >
-                <option value="">Select Party...</option>
+                <option value="">{jwPartyType === 'supplier' ? 'Choose a supplier' : 'Choose a customer'}</option>
                 {(jwPartyType === 'supplier'
                   ? mergeCreated(suppliersQ.data?.items, extraSuppliers)
                   : mergeCreated(customersQ.data?.items, extraCustomers)
                 ).map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
                 ))}
               </Select>
-              <div className="grid grid-cols-3 gap-3">
-                <Input label="Challan Ref" value={jwChallan} onChange={(e) => setJwChallan(e.target.value)} />
-                <Input label="Process" value={jwProcess} onChange={(e) => setJwProcess(e.target.value)} placeholder="e.g. Finishing" />
-                <Input label="Expected Return" type="date" value={jwReturnDate} onChange={(e) => setJwReturnDate(e.target.value)} />
+              <Input
+                label="Material"
+                required
+                placeholder="Steel rods"
+                value={jwItemName}
+                onChange={(e) => setJwItemName(e.target.value)}
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <Input
+                  label="Quantity"
+                  {...quantityInputProps(null)}
+                  value={jwQty}
+                  onChange={(e) => setJwQty(e.target.value)}
+                />
+                <Input
+                  label="Unit (optional)"
+                  placeholder="KG"
+                  maxLength={20}
+                  value={jwUnit}
+                  onChange={(e) => setJwUnit(e.target.value)}
+                />
+                <Input
+                  label="Value of one (₹)"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={jwCost}
+                  onChange={(e) => setJwCost(e.target.value)}
+                />
               </div>
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-1">
-                  <Input label="Material / Item" value={jwItemName} onChange={(e) => setJwItemName(e.target.value)} />
-                </div>
-                <Input label="Qty" {...quantityInputProps(null)} value={jwQty} onChange={(e) => setJwQty(e.target.value)} />
-                <Input label="Unit Value" type="number" min="0" value={jwCost} onChange={(e) => setJwCost(e.target.value)} />
+              <Input
+                label="Work to be done (optional)"
+                placeholder="Polishing"
+                value={jwProcess}
+                onChange={(e) => setJwProcess(e.target.value)}
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Input
+                  label={jwDirection === 'outward' ? 'Sent out on' : 'Came in on'}
+                  type="date"
+                  max={todayIso()}
+                  required
+                  value={jwIssueDate}
+                  onChange={(e) => setJwIssueDate(e.target.value)}
+                />
+                <Input
+                  label="Challan no. (optional)"
+                  value={jwChallan}
+                  onChange={(e) => setJwChallan(e.target.value)}
+                />
+                <Input
+                  label="Back by (optional)"
+                  type="date"
+                  min={jwIssueDate}
+                  value={jwReturnDate}
+                  onChange={(e) => setJwReturnDate(e.target.value)}
+                />
               </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-                <Button disabled={!jwItemName} isLoading={createJwMutation.isPending} onClick={() => createJwMutation.mutate()}>
-                  Save Job Work Order
+              <SlipFooter>
+                <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
+                  Cancel
                 </Button>
-              </div>
-            </div>
-          </Modal>
+                <Button type="submit" isLoading={createJwMutation.isPending}>
+                  Save job work
+                </Button>
+              </SlipFooter>
+            </form>
+          </Slip>
         </>
       )}
 
       {section === 'e-invoice' && (
         <>
           <PageHeader
-            title="E-Invoice Hub"
-            subtitle="Validate GSTIN/HSN/State compliance, export NIC e-Invoice JSON, and store IRN & Signed QR"
+            title="E-invoice"
+            subtitle="Needed only if your yearly sales are above the government limit. Get the file of a bill, upload it on the portal, then save the IRN."
           />
-          <Card className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-surface-subtle border-b border-line text-left">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Invoice #</th>
-                  <th className="px-4 py-3 font-medium">Buyer / GSTIN</th>
-                  <th className="px-4 py-3 font-medium">Total</th>
-                  <th className="px-4 py-3 font-medium">NIC Validation</th>
-                  <th className="px-4 py-3 font-medium">IRN / Ack No.</th>
-                  <th className="px-4 py-3 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {(einvQ.data?.items ?? []).map((inv) => (
-                  <tr key={inv.id}>
-                    <td className="px-4 py-3 font-medium">
-                      <div>{inv.invoiceNumber}</div>
-                      <div className="text-xs text-ink-secondary">{formatDate(inv.invoiceDate)}</div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div>{inv.customerNameSnapshot}</div>
-                      <div className="text-xs text-ink-secondary">{inv.customerGstinSnapshot || 'URP'}</div>
-                    </td>
-                    <td className="px-4 py-3 font-medium">{formatCurrency(inv.grandTotal, currency)}</td>
-                    <td className="px-4 py-3">
-                      {inv.isEligibleValid ? (
-                        <Badge variant="success">Ready for NIC</Badge>
-                      ) : (
-                        <div className="space-y-0.5">
-                          {inv.validationErrors.map((e) => (
-                            <div key={e} className="text-xs text-amber-600 dark:text-amber-400">• {e}</div>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      {inv.irn ? (
-                        <div>
-                          <Badge variant="success">IRN Generated</Badge>
-                          <div className="font-mono mt-1 text-[11px] truncate max-w-[180px]" title={inv.irn}>
-                            {inv.irn}
-                          </div>
-                          <div className="text-ink-secondary">Ack: {inv.ackNumber}</div>
-                        </div>
-                      ) : (
-                        <Badge variant="neutral">Pending IRN</Badge>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-1.5">
-                      <Button size="sm" variant="secondary" onClick={() => downloadNicJson(inv)}>
-                        <Download className="h-3.5 w-3.5" />
-                        NIC JSON
-                      </Button>
-                      {!inv.irn && (
-                        <Button
-                          size="sm"
-                          onClick={() => genIrnMutation.mutate(inv.id)}
-                          isLoading={genIrnMutation.isPending}
-                        >
-                          <FileCheck className="h-3.5 w-3.5" />
-                          Generate IRN
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {(einvQ.data?.items ?? []).length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-ink-secondary">
-                      No finalized GST invoices available in the E-Invoice Hub yet.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </Card>
+          <DataTable
+            columns={eInvoiceColumns}
+            data={einvQ.data?.items ?? []}
+            rowKey={(inv) => inv.id}
+            isLoading={einvQ.isLoading}
+            error={einvQ.isError ? apiErrorMessage(einvQ.error) : null}
+            emptyTitle="No bills yet"
+            emptyMessage="Finished invoices show up here, ready for the e-invoice portal."
+          />
+
+          <Slip
+            open={Boolean(irnFor)}
+            onClose={() => setIrnFor(null)}
+            title="Save the IRN"
+            hint="Copy both numbers from the portal, exactly as it shows them after you upload the file."
+            facts={[
+              { label: 'Bill no.', value: irnFor?.invoiceNumber },
+              { label: 'Customer', value: irnFor?.customerNameSnapshot },
+            ]}
+          >
+            <form
+              className="space-y-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                irnMutation.mutate();
+              }}
+            >
+              <p className="lg:hidden text-sm font-semibold text-ink">For bill {irnFor?.invoiceNumber}</p>
+              <Input
+                label="IRN"
+                required
+                pattern="[0-9a-fA-F]{64}"
+                title="The IRN has 64 letters and numbers"
+                description="64 letters and numbers"
+                value={irn}
+                onChange={(e) => setIrn(e.target.value.trim())}
+              />
+              <Input
+                label="Acknowledgement no."
+                required
+                inputMode="numeric"
+                pattern="[0-9]+"
+                title="Only numbers"
+                value={ackNumber}
+                onChange={(e) => setAckNumber(e.target.value.trim())}
+              />
+              <SlipFooter>
+                <Button type="button" variant="secondary" onClick={() => setIrnFor(null)}>
+                  Cancel
+                </Button>
+                <Button type="submit" isLoading={irnMutation.isPending}>
+                  Save IRN
+                </Button>
+              </SlipFooter>
+            </form>
+          </Slip>
         </>
       )}
 
@@ -599,15 +1015,6 @@ export function SalesExtensionsPage({ section }: { section: SalesExtensionSectio
         onCreated={(sup) => {
           setExtraSuppliers((p) => [...p, sup]);
           if (section === 'job-work' && jwPartyType === 'supplier') setJwPartyId(sup.id);
-        }}
-      />
-      <QuickAddProductModal
-        open={prodQuickOpen}
-        onClose={() => setProdQuickOpen(false)}
-        initialName={prodInitialName}
-        onCreated={(prod) => {
-          setExtraProducts((p) => [...p, prod]);
-          setSchedProdId(prod.id);
         }}
       />
     </div>

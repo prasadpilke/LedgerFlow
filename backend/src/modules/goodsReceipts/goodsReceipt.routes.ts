@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { ForbiddenError } from '../../utils/errors.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { GoodsReceiptService } from './goodsReceipt.service.js';
 
@@ -10,7 +12,7 @@ const createGrnSchema = z.object({
   supplierId: z.string().uuid(),
   purchaseOrderId: z.string().uuid().nullable().optional(),
   warehouseId: z.string().uuid().optional(),
-  receiptDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  receiptDate: isoDate.optional(),
   notes: z.string().trim().max(2000).optional(),
   createPurchaseBill: z.boolean().optional().default(false),
   supplierInvoiceNumber: z.string().trim().max(100).optional(),
@@ -20,11 +22,12 @@ const createGrnSchema = z.object({
         purchaseOrderItemId: z.string().uuid().nullable().optional(),
         productId: z.string().uuid(),
         variantId: z.string().uuid().nullable().optional(),
-        receivedQuantity: z.coerce.number().min(0),
+        receivedQuantity: z.coerce.number().min(0).max(MAX_NUMBER),
         damagedQuantity: z.coerce.number().min(0).optional().default(0),
-        unitCost: z.coerce.number().min(0),
+        unitCost: z.coerce.number().min(0).max(MAX_NUMBER),
         batchNumber: z.string().trim().max(100).optional(),
-        expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        manufacturingDate: isoDate.optional(),
+        expiryDate: isoDate.optional(),
       }),
     )
     .min(1),
@@ -32,10 +35,11 @@ const createGrnSchema = z.object({
 
 const createBillFromGrnSchema = z.object({
   supplierInvoiceNumber: z.string().trim().max(100).optional(),
-  supplierInvoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  supplierInvoiceDate: isoDate.optional(),
+  dueDate: isoDate.optional(),
 });
 
+/** Routes for goods that arrived, before their bill is there. */
 export function createGoodsReceiptRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new GoodsReceiptService(dbProvider);
@@ -56,6 +60,10 @@ export function createGoodsReceiptRouter(dbProvider: DatabaseProvider): Router {
     validateBody(createGrnSchema),
     async (req: Request, res: Response, next) => {
       try {
+        const { isOwner, permissions } = req.tenant!;
+        if (req.body.createPurchaseBill && !isOwner && !permissions.has('purchase_bills:create')) {
+          throw new ForbiddenError('You may not make purchase bills. Save the delivery without the bill');
+        }
         const data = await service.createGoodsReceipt(
           req.tenant!.organizationId,
           req.auth!.userId,

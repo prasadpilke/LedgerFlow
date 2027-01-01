@@ -1,3 +1,5 @@
+/** Reads and checks the settings of the server. A wrong or missing one stops the start with a clear message. */
+
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

@@ -1,47 +1,30 @@
 import { useQuery } from '@tanstack/react-query';
-import {
-  AlertTriangle,
-  ArrowRight,
-  ArrowUpRight,
-  IndianRupee,
-  Lightbulb,
-  PackageCheck,
-  Receipt,
-  Sparkles,
-  TrendingDown,
-  TrendingUp,
-  Wallet,
-} from 'lucide-react';
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
-  Area,
-  Bar,
-  BarChart,
   CartesianGrid,
-  Cell,
-  ComposedChart,
   Legend,
   Line,
-  Pie,
-  PieChart,
+  LineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import { Badge } from '../../../components/ui/Badge';
-import { Button } from '../../../components/ui/Button';
-import { Card } from '../../../components/ui/Card';
 import {
+  BarList,
   CHART_COLORS,
   ChartCard,
-  ENTERPRISE_CHART_PALETTE,
-  EnterpriseChartTooltip,
+  ChartTooltip,
+  legendText,
 } from '../../../components/charts/ChartCard';
+import { Totals } from '../../../components/ui/Card';
+import { DateRange } from '../../../components/ui/DateRange';
+import { LoadError } from '../../../components/ui/LoadError';
+import { Select } from '../../../components/ui/Select';
 import { useAuth } from '../../../providers/AuthProvider';
 import { apiClient } from '../../../services/apiClient';
-import { formatWholeRupees, formatCurrency, todayIso } from '../../../utils/format';
+import { formatCurrency, formatDate, formatNumber, formatShortAmount, todayIso } from '../../../utils/format';
 
 export type AnalyticsRange = '7d' | '30d' | '90d' | 'fy' | 'custom';
 
@@ -56,10 +39,10 @@ interface AnalyticsPayload {
     profitMarginPct: number;
     receivables: string;
     inventoryValuation: string;
-    revenueChangePct: number;
-    purchasesChangePct: number;
-    expensesChangePct: number;
-    netProfitChangePct: number;
+    revenueChangePct: number | null;
+    purchasesChangePct: number | null;
+    expensesChangePct: number | null;
+    netProfitChangePct: number | null;
     profitMarginDeltaPct: number;
   };
   trend: Array<{
@@ -110,34 +93,58 @@ interface AnalyticsPayload {
   }>;
 }
 
-const RANGE_PILLS: Array<{ id: AnalyticsRange; label: string }> = [
-  { id: '7d', label: 'Last 7 Days' },
-  { id: '30d', label: 'Last 30 Days' },
-  { id: '90d', label: 'This Quarter' },
-  { id: 'fy', label: 'This FY' },
-  { id: 'custom', label: 'Custom' },
+const RANGES: Array<{ id: AnalyticsRange; label: string }> = [
+  { id: '7d', label: 'Last 7 days' },
+  { id: '30d', label: 'Last 30 days' },
+  { id: '90d', label: 'Last 90 days' },
+  { id: 'fy', label: 'This financial year' },
+  { id: 'custom', label: 'Choose dates' },
 ];
 
-function TrendPill({ pct, invertColors = false }: { pct: number; invertColors?: boolean }) {
-  const isPositive = pct >= 0;
-  const good = invertColors ? !isPositive : isPositive;
-  return (
-    <span
-      className={`inline-flex items-center gap-0.5 text-[11px] font-semibold px-1.5 py-0.5 rounded ${
-        good
-          ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-          : 'bg-red-500/10 text-red-600 dark:text-red-400'
-      }`}
-    >
-      {isPositive ? '▲' : '▼'} {Math.abs(pct).toFixed(1)}%
-    </span>
-  );
+/** The server picks the suggestions. Their titles and links are worded here. */
+const SUGGESTIONS: Record<string, { title: string; action: string }> = {
+  'low-stock-reorder': { title: 'Order more stock', action: 'Open purchase orders' },
+  'overdue-receivables': { title: 'Collect late payments', action: 'Open dues' },
+  'dead-stock-clearance': { title: 'Clear what is not selling', action: 'Open products' },
+  'expense-margin-watch': { title: 'Look at your expenses', action: 'Open expenses' },
+  'top-performer-opportunity': { title: 'Keep your best seller ready', action: 'Open invoices' },
+};
+
+function changeNote(pct: number | null): string {
+  if (pct === null) return 'Nothing in the period before';
+  if (pct === 0) return 'Same as the period before';
+  return `${formatNumber(Math.abs(pct), 1)}% ${pct > 0 ? 'more' : 'less'} than the period before`;
 }
 
+/** "2026-12-15" -> "15 Dec", "2026-12" -> "Dec 2026" */
+function periodLabel(period: string): string {
+  const isDay = period.length > 7;
+  return new Date(isDay ? period : `${period}-01`).toLocaleDateString('en-IN', {
+    timeZone: 'UTC',
+    ...(isDay ? { day: 'numeric', month: 'short' } : { month: 'short', year: 'numeric' }),
+  });
+}
+
+/** The server sends only the days (or months) with an entry. The others are zero, and the lines must show that. */
+function everyPeriod({ trend, dateRange }: AnalyticsPayload): AnalyticsPayload['trend'] {
+  const length = trend[0]?.period.length ?? 10;
+  const byPeriod = new Map(trend.map((t) => [t.period, t]));
+  const all: AnalyticsPayload['trend'] = [];
+  for (const day = new Date(dateRange.fromDate); day <= new Date(dateRange.toDate); day.setUTCDate(day.getUTCDate() + 1)) {
+    const period = day.toISOString().slice(0, length);
+    if (all.at(-1)?.period !== period) {
+      all.push(byPeriod.get(period) ?? { period, revenue: 0, expenses: 0, netProfit: 0, collections: 0 });
+    }
+  }
+  return all;
+}
+
+/** The report with charts and advice. */
 export function VisualAnalyticsTab() {
   const { activeOrg } = useAuth();
-  const navigate = useNavigate();
   const currency = activeOrg?.currency || 'INR';
+  const money = (amount: string | number | undefined) =>
+    amount === undefined ? '…' : formatCurrency(amount, currency);
 
   const [range, setRange] = useState<AnalyticsRange>('30d');
   const [customStart, setCustomStart] = useState(`${todayIso().slice(0, 7)}-01`);
@@ -156,405 +163,222 @@ export function VisualAnalyticsTab() {
   });
 
   const d = analyticsQ.data;
-  const periodLabel = d ? `${d.dateRange.fromDate} → ${d.dateRange.toDate}` : 'Selected Period';
+  const isLoading = analyticsQ.isLoading;
+  const tick = { fontSize: 13, fill: CHART_COLORS.axis };
 
-  const ageingChartData = d
+  const dues = d
     ? [
-        { bucket: '0-30d', amount: d.receivablesAgeing.current, color: CHART_COLORS.teal },
-        { bucket: '31-60d', amount: d.receivablesAgeing.days30, color: CHART_COLORS.amber },
-        { bucket: '61-90d', amount: d.receivablesAgeing.days60, color: '#EA580C' },
-        { bucket: '90+d', amount: d.receivablesAgeing.days90Plus, color: CHART_COLORS.coral },
+        { label: 'Not due yet, or up to 30 days late', value: d.receivablesAgeing.current },
+        { label: '31 to 60 days late', value: d.receivablesAgeing.days30 },
+        { label: '61 to 90 days late', value: d.receivablesAgeing.days60 },
+        { label: 'More than 90 days late', value: d.receivablesAgeing.days90Plus },
       ]
-    : [];
-
-  const ageingHasData = ageingChartData.some((b) => b.amount > 0);
-
-  const gstDonutData = d
-    ? [
-        { name: 'GST Sales', value: d.gstSplit.gstSales, color: CHART_COLORS.navy },
-        { name: 'Non-GST / Exempt', value: d.gstSplit.nonGstSales, color: CHART_COLORS.teal },
-      ].filter((g) => g.value > 0)
     : [];
 
   return (
     <div className="space-y-6">
-      {/* Quick Date Range Selector */}
-      <Card className="p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3 no-print">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {RANGE_PILLS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setRange(p.id)}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                range === p.id
-                  ? 'bg-brand text-brand-on'
-                  : 'bg-surface-subtle text-ink-secondary hover:text-ink border border-line'
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
+      <div className="flex flex-wrap items-center gap-3 no-print">
+        <div className="w-52">
+          <Select
+            searchable={false}
+            aria-label="Period"
+            value={range}
+            onChange={(e) => setRange(e.target.value as AnalyticsRange)}
+          >
+            {RANGES.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.label}
+              </option>
+            ))}
+          </Select>
         </div>
-
         {range === 'custom' ? (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <input
-              type="date"
-              value={customStart}
-              onChange={(e) => setCustomStart(e.target.value)}
-              className="h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink"
-            />
-            <span className="text-ink-secondary">to</span>
-            <input
-              type="date"
-              value={customEnd}
-              onChange={(e) => setCustomEnd(e.target.value)}
-              className="h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink"
-            />
-          </div>
+          <DateRange
+            from={customStart}
+            to={customEnd}
+            onChange={(from, to) => {
+              setCustomStart(from);
+              setCustomEnd(to);
+            }}
+          />
         ) : (
-          <span className="text-xs text-ink-secondary">{periodLabel}</span>
-        )}
-      </Card>
-
-      {/* KPI Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <Card className="p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>Total Revenue</span>
-            <IndianRupee className="h-4 w-4 text-brand" />
-          </div>
-          <div className="text-xl font-bold text-ink">
-            {formatCurrency(d?.kpis.totalRevenue ?? 0, currency)}
-          </div>
-          {d && <TrendPill pct={d.kpis.revenueChangePct} />}
-        </Card>
-
-        <Card className="p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>Net Profit &amp; Margin</span>
-            {Number(d?.kpis.netProfit ?? 0) >= 0 ? (
-              <TrendingUp className="h-4 w-4 text-emerald-600" />
-            ) : (
-              <TrendingDown className="h-4 w-4 text-red-600" />
-            )}
-          </div>
-          <div className="text-xl font-bold text-ink">
-            {formatCurrency(d?.kpis.netProfit ?? 0, currency)}
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-ink-secondary">
-              {d?.kpis.profitMarginPct ?? 0}% Margin
+          d && (
+            <span className="text-sm text-ink-secondary">
+              {formatDate(d.dateRange.fromDate)} to {formatDate(d.dateRange.toDate)}
             </span>
-            {d && <TrendPill pct={d.kpis.netProfitChangePct} />}
-          </div>
-        </Card>
-
-        <Card className="p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>Total Expenses</span>
-            <Receipt className="h-4 w-4 text-amber-600" />
-          </div>
-          <div className="text-xl font-bold text-ink">
-            {formatCurrency(d?.kpis.totalExpenses ?? 0, currency)}
-          </div>
-          {d && <TrendPill pct={d.kpis.expensesChangePct} invertColors />}
-        </Card>
-
-        <Card className="p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>Pending Receivables</span>
-            <Wallet className="h-4 w-4 text-brand" />
-          </div>
-          <div className="text-xl font-bold text-ink">
-            {formatCurrency(d?.kpis.receivables ?? 0, currency)}
-          </div>
-          <span className="text-[11px] text-ink-secondary">Unpaid finalized invoices</span>
-        </Card>
-
-        <Card className="p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>Stock Valuation</span>
-            <PackageCheck className="h-4 w-4 text-teal-600" />
-          </div>
-          <div className="text-xl font-bold text-ink">
-            {formatCurrency(d?.kpis.inventoryValuation ?? 0, currency)}
-          </div>
-          <span className="text-[11px] text-ink-secondary">Cost basis on hand</span>
-        </Card>
+          )
+        )}
       </div>
 
-      {/* Smart Business Decisions Panel */}
-      <Card className="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
-          <div className="flex items-center gap-2">
-            <span className="w-8 h-8 rounded-lg bg-brand-light text-brand flex items-center justify-center shrink-0">
-              <Lightbulb className="h-4 w-4" />
-            </span>
-            <div>
-              <h2 className="text-sm sm:text-base font-semibold text-ink">
-                Smart Business Decisions
-              </h2>
-              <p className="text-xs text-ink-secondary">
-                Automated insights generated from live stock, receivables, expenses &amp; product margins
-              </p>
-            </div>
-          </div>
-          <Badge variant="info">{d?.decisions.length ?? 0} Active Insights</Badge>
-        </div>
+      {analyticsQ.isError && <LoadError onRetry={() => void analyticsQ.refetch()} />}
 
+      <Totals
+        items={[
+          { label: 'Sales before GST', value: money(d?.kpis.totalRevenue), note: d && changeNote(d.kpis.revenueChangePct) },
+          { label: 'Expenses', value: money(d?.kpis.totalExpenses), note: d && changeNote(d.kpis.expensesChangePct) },
+          {
+            label: 'Net profit',
+            value: money(d?.kpis.netProfit),
+            note:
+              d &&
+              (Number(d.kpis.netProfit) < 0
+                ? 'Your costs were more than your sales'
+                : `${d.kpis.profitMarginPct}% of sales. ${changeNote(d.kpis.netProfitChangePct)}`),
+            tone: Number(d?.kpis.netProfit ?? 0) < 0 ? 'error' : undefined,
+          },
+          { label: 'Customers owe you', value: money(d?.kpis.receivables), note: 'On bills not fully paid' },
+          { label: 'Your stock is worth', value: money(d?.kpis.inventoryValuation), note: 'At what it cost you' },
+        ]}
+      />
+
+      <section>
+        <h2 className="text-xl font-bold mb-3">What to do next</h2>
         {!d || d.decisions.length === 0 ? (
-          <p className="text-xs text-ink-secondary py-2">
-            Operations look balanced for this period. New recommendations appear automatically when stock runs low, receivables age past 30 days, or costs spike.
+          <p className="text-sm text-ink-secondary">
+            Nothing to suggest for this period. A suggestion appears when stock runs low, a payment is more than 30 days
+            late, or costs go up.
           </p>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          <ul className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {d.decisions.map((dec) => {
-              const sevBadge =
-                dec.severity === 'high'
-                  ? { label: 'Action Needed', variant: 'danger' as const, icon: AlertTriangle }
-                  : dec.severity === 'medium'
-                    ? { label: 'Watch', variant: 'warning' as const, icon: Lightbulb }
-                    : { label: 'Growth Opportunity', variant: 'success' as const, icon: Sparkles };
-              const SevIcon = sevBadge.icon;
+              const words = SUGGESTIONS[dec.id];
               return (
-                <div
-                  key={dec.id}
-                  className="p-4 rounded-lg border border-line bg-surface-subtle/40 flex flex-col justify-between gap-3"
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <Badge variant={sevBadge.variant}>
-                        <SevIcon className="h-3 w-3 mr-1 inline" />
-                        {sevBadge.label}
-                      </Badge>
-                      <span className="text-[11px] font-medium text-ink-muted">{dec.category}</span>
-                    </div>
-                    <h3 className="text-sm font-semibold text-ink">{dec.title}</h3>
-                    <p className="text-xs text-ink-secondary leading-relaxed">{dec.insight}</p>
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => navigate(dec.actionRoute)}
-                    className="w-full justify-between"
-                  >
-                    <span>{dec.suggestedAction}</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
+                <li key={dec.id} className="p-4 flex flex-col items-start gap-2 border border-line border-t-2 border-t-brand rounded-b-md">
+                  <h3 className="text-base font-semibold text-ink">{words?.title ?? dec.title}</h3>
+                  <p className="text-sm">{dec.insight}</p>
+                  <Link to={dec.actionRoute} className="mt-auto pt-1 text-sm font-semibold text-brand underline underline-offset-4 hover:no-underline">
+                    {words?.action ?? dec.suggestedAction}
+                  </Link>
+                </li>
               );
             })}
-          </div>
+          </ul>
         )}
-      </Card>
+      </section>
 
-      {/* 2-Column Responsive Interactive Charts Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* 1. Revenue vs Expenses vs Net Profit Trend */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
         <ChartCard
-          title="Revenue vs. Expenses vs. Net Profit"
-          subtitle="Track sales performance against operating costs over time"
-          periodBadge={periodLabel}
-          isLoading={analyticsQ.isLoading}
+          title="Sales, expenses and profit"
+          isLoading={isLoading}
           isEmpty={!d || d.trend.length === 0}
+          className="lg:col-span-2"
         >
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart data={d?.trend ?? []} margin={{ top: 8, right: 8, left: 4, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.gridStroke} vertical={false} />
-              <XAxis dataKey="period" tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }} />
-              <YAxis
-                tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
-                tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
-                width={54}
-              />
-              <Tooltip content={<EnterpriseChartTooltip />} />
-              <Legend wrapperStyle={{ fontSize: 12 }} />
-              <Area
-                type="monotone"
-                dataKey="revenue"
-                name="Revenue"
-                stroke={CHART_COLORS.navy}
-                fill={CHART_COLORS.navy}
-                fillOpacity={0.14}
-                strokeWidth={2}
-              />
-              <Bar dataKey="expenses" name="Expenses" fill={CHART_COLORS.amber} radius={[4, 4, 0, 0]} maxBarSize={24} />
-              <Line
-                type="monotone"
-                dataKey="netProfit"
-                name="Net Profit"
-                stroke={CHART_COLORS.teal}
-                strokeWidth={2.5}
-                dot={{ r: 3 }}
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        </ChartCard>
-
-        {/* 2. Expense Breakdown by Category */}
-        <ChartCard
-          title="Expense Breakdown by Category"
-          subtitle={`Total operating spend: ${formatCurrency(d?.kpis.totalExpenses ?? 0, currency)}`}
-          periodBadge={periodLabel}
-          isLoading={analyticsQ.isLoading}
-          isEmpty={!d || d.expenseByCategory.length === 0}
-        >
-          <ResponsiveContainer width="100%" height="100%">
-            <PieChart>
-              <Pie
-                data={d?.expenseByCategory ?? []}
-                dataKey="amount"
-                nameKey="category"
-                cx="50%"
-                cy="50%"
-                innerRadius={56}
-                outerRadius={88}
-                paddingAngle={2}
+          <div className="h-80 pl-1 pr-3 py-4">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart
+                data={d ? everyPeriod(d).map((t) => ({ ...t, label: periodLabel(t.period) })) : []}
+                margin={{ top: 4, right: 8, left: 0, bottom: 0 }}
               >
-                {(d?.expenseByCategory ?? []).map((_, idx) => (
-                  <Cell
-                    key={`exp-${idx}`}
-                    fill={ENTERPRISE_CHART_PALETTE[idx % ENTERPRISE_CHART_PALETTE.length]}
-                  />
-                ))}
-              </Pie>
-              <Tooltip content={<EnterpriseChartTooltip />} />
-              <Legend wrapperStyle={{ fontSize: 12 }} />
-            </PieChart>
-          </ResponsiveContainer>
+                <CartesianGrid stroke={CHART_COLORS.grid} vertical={false} />
+                <XAxis dataKey="label" tick={tick} tickLine={false} axisLine={{ stroke: CHART_COLORS.grid }} minTickGap={16} />
+                <YAxis
+                  tickFormatter={(v) => formatShortAmount(Number(v), currency)}
+                  tick={tick}
+                  tickLine={false}
+                  axisLine={false}
+                  width={64}
+                />
+                <Tooltip content={<ChartTooltip />} />
+                <Legend verticalAlign="top" align="left" height={32} formatter={legendText} itemSorter={null} />
+                <Line dataKey="revenue" name="Sales" stroke={CHART_COLORS.sales} strokeWidth={2} dot={false} />
+                <Line dataKey="expenses" name="Expenses" stroke={CHART_COLORS.expenses} strokeWidth={2} dot={false} />
+                <Line
+                  dataKey="netProfit"
+                  name="Net profit"
+                  stroke={CHART_COLORS.profit}
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  dot={false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
         </ChartCard>
 
-        {/* 3. Top 5 Selling Products */}
         <ChartCard
-          title="Top 5 Selling Products"
-          subtitle="Ranked by net revenue in selected window"
-          periodBadge={periodLabel}
-          isLoading={analyticsQ.isLoading}
+          title="Best sellers"
+          isLoading={isLoading}
           isEmpty={!d || d.topProducts.length === 0}
+          emptyMessage="Nothing was sold in this period."
         >
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart
-              data={d?.topProducts ?? []}
-              layout="vertical"
-              margin={{ top: 4, right: 20, left: 10, bottom: 4 }}
-            >
-              <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.gridStroke} horizontal={false} />
-              <XAxis
-                type="number"
-                tickFormatter={(v) => formatWholeRupees(v)}
-                tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
-              />
-              <YAxis
-                type="category"
-                dataKey="name"
-                width={120}
-                tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
-              />
-              <Tooltip content={<EnterpriseChartTooltip />} />
-              <Bar dataKey="revenue" name="Revenue" fill={CHART_COLORS.teal} radius={[0, 4, 4, 0]} maxBarSize={26} />
-            </BarChart>
-          </ResponsiveContainer>
+          <BarList
+            items={(d?.topProducts ?? []).map((p) => ({
+              label: p.name,
+              value: p.revenue,
+              note: `${formatNumber(p.unitsSold)} sold`,
+            }))}
+            color={CHART_COLORS.sales}
+            format={money}
+          />
         </ChartCard>
 
-        {/* 4. Receivables Ageing */}
         <ChartCard
-          title="Receivables Ageing (Cash Flow Risk)"
-          subtitle="Unpaid customer balances segmented by days overdue"
-          periodBadge="Current Snapshot"
-          isLoading={analyticsQ.isLoading}
-          isEmpty={!ageingHasData}
+          title="Where the money went"
+          isLoading={isLoading}
+          isEmpty={!d || d.expenseByCategory.length === 0}
+          emptyMessage="No expenses in this period."
+        >
+          <BarList
+            items={(d?.expenseByCategory ?? []).map((e) => ({
+              label: e.category,
+              value: e.amount,
+              note: `${formatNumber(e.percentage, 1)}%`,
+            }))}
+            color={CHART_COLORS.expenses}
+            format={money}
+          />
+        </ChartCard>
+
+        <ChartCard
+          title="What customers owe you"
+          isLoading={isLoading}
+          isEmpty={!dues.some((b) => b.value > 0)}
+          emptyMessage="No customer owes you anything."
           action={
-            <button
-              type="button"
-              onClick={() => navigate('/finance/ageing')}
-              className="text-xs font-medium text-brand hover:underline inline-flex items-center gap-0.5"
-            >
-              Open Ageing <ArrowUpRight className="h-3 w-3" />
-            </button>
+            <Link to="/finance/ageing" className="shrink-0 text-sm font-semibold underline underline-offset-4 hover:no-underline">
+              Open dues
+            </Link>
           }
         >
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={ageingChartData} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.gridStroke} vertical={false} />
-              <XAxis dataKey="bucket" tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }} />
-              <YAxis
-                tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
-                tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
-                width={52}
-              />
-              <Tooltip content={<EnterpriseChartTooltip />} />
-              <Bar dataKey="amount" name="Receivable Balance" radius={[4, 4, 0, 0]} maxBarSize={44}>
-                {ageingChartData.map((entry) => (
-                  <Cell key={entry.bucket} fill={entry.color} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
+          <BarList items={dues} color={CHART_COLORS.dues} format={money} />
         </ChartCard>
 
-        {/* 5. GST vs Non-GST Sales Split */}
         <ChartCard
-          title="GST vs. Non-GST Sales Split"
-          subtitle={
-            d
-              ? `CGST ${formatWholeRupees(d.gstSplit.cgst)} · SGST ${formatWholeRupees(d.gstSplit.sgst)} · IGST ${formatWholeRupees(d.gstSplit.igst)}`
-              : undefined
-          }
-          periodBadge={periodLabel}
-          isLoading={analyticsQ.isLoading}
-          isEmpty={gstDonutData.length === 0}
-        >
-          <ResponsiveContainer width="100%" height="100%">
-            <PieChart>
-              <Pie
-                data={gstDonutData}
-                dataKey="value"
-                nameKey="name"
-                cx="50%"
-                cy="50%"
-                innerRadius={56}
-                outerRadius={88}
-                paddingAngle={2}
-              >
-                {gstDonutData.map((g) => (
-                  <Cell key={g.name} fill={g.color} />
-                ))}
-              </Pie>
-              <Tooltip content={<EnterpriseChartTooltip />} />
-              <Legend wrapperStyle={{ fontSize: 12 }} />
-            </PieChart>
-          </ResponsiveContainer>
-        </ChartCard>
-
-        {/* 6. Inventory Value by Category */}
-        <ChartCard
-          title="Inventory Value by Category"
-          subtitle="Current stock valuation grouped by product category"
-          periodBadge="Current Stock"
-          isLoading={analyticsQ.isLoading}
+          title="Your stock by category"
+          note="What it cost you, as of now"
+          isLoading={isLoading}
           isEmpty={!d || d.stockByCategory.length === 0}
+          emptyMessage="You have no stock yet."
         >
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={d?.stockByCategory ?? []} margin={{ top: 8, right: 12, left: 4, bottom: 4 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.gridStroke} vertical={false} />
-              <XAxis dataKey="category" tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }} />
-              <YAxis
-                tickFormatter={(v) => `₹${Math.round(Number(v) / 1000)}k`}
-                tick={{ fontSize: 11, fill: CHART_COLORS.axisTick }}
-                width={52}
-              />
-              <Tooltip content={<EnterpriseChartTooltip />} />
-              <Bar
-                dataKey="stockValue"
-                name="Stock Valuation"
-                fill={CHART_COLORS.navy}
-                radius={[4, 4, 0, 0]}
-                maxBarSize={42}
-              />
-            </BarChart>
-          </ResponsiveContainer>
+          <BarList
+            items={(d?.stockByCategory ?? []).map((c) => ({
+              label: c.category,
+              value: c.stockValue,
+              note: c.skuCount === 1 ? '1 product' : `${c.skuCount} products`,
+            }))}
+            color={CHART_COLORS.stock}
+            format={money}
+          />
+        </ChartCard>
+
+        <ChartCard
+          title="Sales with and without GST"
+          note={
+            d &&
+            `CGST ${money(d.gstSplit.cgst)}, SGST ${money(d.gstSplit.sgst)}, IGST ${money(d.gstSplit.igst)}`
+          }
+          isLoading={isLoading}
+          isEmpty={!d || d.gstSplit.gstSales + d.gstSplit.nonGstSales <= 0}
+          emptyMessage="Nothing was sold in this period."
+        >
+          <BarList
+            items={[
+              { label: 'With GST', value: d?.gstSplit.gstSales ?? 0 },
+              { label: 'Without GST', value: d?.gstSplit.nonGstSales ?? 0 },
+            ]}
+            color={CHART_COLORS.sales}
+            format={money}
+          />
         </ChartCard>
       </div>
     </div>

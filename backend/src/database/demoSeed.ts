@@ -1,3 +1,5 @@
+/** Command: creates the demo business. */
+
 import { env } from '../config/env.js';
 import { PostgresDatabaseProvider } from '../providers/database/postgresDatabaseProvider.js';
 import { seedDemoData } from './demoManager.js';

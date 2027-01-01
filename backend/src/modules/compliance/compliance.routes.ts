@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { ComplianceService } from './compliance.service.js';
 
 const createEwaySchema = z.object({
@@ -19,28 +20,33 @@ const createEwaySchema = z.object({
   transportMode: z.enum(['road', 'rail', 'air', 'ship']).default('road'),
   toPincode: z.string().trim().max(10).optional(),
   toState: z.string().trim().max(100).optional(),
-  validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  validUntil: isoDate.optional(),
 });
 
+const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Choose a month');
+const returnType = z.enum(['2A', '2B']);
+const money = z.coerce.number().min(0).max(MAX_NUMBER);
+
 const importGstrSchema = z.object({
-  returnType: z.enum(['2A', '2B']),
-  filingPeriod: z.string().regex(/^\d{4}-\d{2}$/),
+  returnType,
+  filingPeriod: month,
   records: z
     .array(
       z.object({
         supplierGstin: z.string().trim().min(5).max(20),
         supplierName: z.string().trim().max(200).optional(),
         invoiceNumber: z.string().trim().min(1).max(80),
-        invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        taxableAmount: z.coerce.number().min(0),
-        cgstAmount: z.coerce.number().min(0).optional(),
-        sgstAmount: z.coerce.number().min(0).optional(),
-        igstAmount: z.coerce.number().min(0).optional(),
-        totalTax: z.coerce.number().min(0).optional(),
-        invoiceTotal: z.coerce.number().min(0).optional(),
+        invoiceDate: isoDate,
+        taxableAmount: money,
+        cgstAmount: money.optional(),
+        sgstAmount: money.optional(),
+        igstAmount: money.optional(),
+        totalTax: money.optional(),
+        invoiceTotal: money.optional(),
       }),
     )
-    .min(1),
+    .min(1)
+    .max(5000),
 });
 
 const followupSchema = z.object({
@@ -54,6 +60,7 @@ const followupSchema = z.object({
   isActive: z.boolean().default(true),
 });
 
+/** Routes for e-way bills, the GST overview, matching with the GST portal, and reminders. */
 export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ComplianceService(dbProvider);
@@ -89,8 +96,10 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
   // GST Overview & GSTR-2A/2B ITC Match
   router.get('/gst-overview', requirePermission('gst_reports:view'), async (req: Request, res: Response, next) => {
     try {
-      const month = typeof req.query.month === 'string' ? req.query.month : undefined;
-      const data = await service.getGstOverview(req.tenant!.organizationId, month);
+      const data = await service.getGstOverview(
+        req.tenant!.organizationId,
+        month.optional().parse(req.query.month),
+      );
       res.json({ success: true, data });
     } catch (err) {
       next(err);
@@ -99,14 +108,34 @@ export function createComplianceRouter(dbProvider: DatabaseProvider): Router {
 
   router.get('/gstr-portal', requirePermission('gst_reports:view'), async (req: Request, res: Response, next) => {
     try {
-      const returnType = req.query.returnType === '2B' ? '2B' : '2A';
-      const period = typeof req.query.period === 'string' ? req.query.period : undefined;
-      const data = await service.listGstrPortal(req.tenant!.organizationId, returnType, period);
+      const data = await service.listGstrPortal(
+        req.tenant!.organizationId,
+        returnType.default('2A').parse(req.query.returnType),
+        month.optional().parse(req.query.period),
+      );
       res.json({ success: true, data });
     } catch (err) {
       next(err);
     }
   });
+
+  router.delete(
+    '/gstr-portal',
+    requirePermission('purchase_bills:create'),
+    async (req: Request, res: Response, next) => {
+      try {
+        const data = await service.clearGstrPortal(
+          req.tenant!.organizationId,
+          req.auth!.userId,
+          returnType.parse(req.query.returnType),
+          month.parse(req.query.period),
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   router.post(
     '/gstr-portal/import',

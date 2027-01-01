@@ -3,13 +3,14 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { isoDate } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { PurchaseReturnService } from './purchaseReturn.service.js';
 
 const createReturnSchema = z.object({
   purchaseId: z.string().uuid(),
   warehouseId: z.string().uuid().optional(),
-  returnDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  returnDate: isoDate.optional(),
   reason: z.string().trim().min(2).max(500),
   items: z
     .array(
@@ -26,6 +27,7 @@ const applyDebitNoteSchema = z.object({
   amount: z.coerce.number().positive(),
 });
 
+/** Routes for goods sent back to a supplier. */
 export function createPurchaseReturnRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new PurchaseReturnService(dbProvider);

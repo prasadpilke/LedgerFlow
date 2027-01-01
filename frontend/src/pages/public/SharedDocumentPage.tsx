@@ -1,14 +1,11 @@
 import { useQuery } from '@tanstack/react-query';
-import { AlertCircle, Printer } from 'lucide-react';
+import { Printer } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
-import { SignatoryBlock } from '../../components/SignatoryBlock';
+import { BillPaper, type BillDesign, type PaperSize } from '../../components/BillPaper';
 import { Button } from '../../components/ui/Button';
-import { StatusBadge } from '../../components/ui/Card';
-import { LedgerFlowLogo } from '../../components/ui/Logo';
 import { apiClient, ApiClientError } from '../../services/apiClient';
 import type { DocumentSignatory } from '../../types/api';
-import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
-import { resolveImageUrl } from '../../utils/imageUrl';
+import { codeLabel, formatDate } from '../../utils/format';
 import { usePageSeo } from '../../utils/seo';
 
 interface SharedDocumentPayload {
@@ -31,6 +28,10 @@ interface SharedDocumentPayload {
     bankDetails: string | null;
     termsAndConditions: string | null;
     footerText: string | null;
+    logoUrl: string | null;
+    printTemplate: BillDesign;
+    paperSize: PaperSize;
+    visibleFields: Record<string, boolean>;
   };
   customer: {
     name: string;
@@ -54,6 +55,7 @@ interface SharedDocumentPayload {
     taxRate: string;
     taxAmount: string;
     lineTotal: string;
+    batches?: Array<{ batchNumber: string; expiryDate: string | null }>;
   }>;
   summary: {
     subtotal: string;
@@ -68,6 +70,7 @@ interface SharedDocumentPayload {
     additionalCharges: string;
     grandTotal: string;
     paidAmount: string;
+    creditedAmount?: string;
     balanceDue: string;
     paymentMethod: string | null;
     referenceNumber: string | null;
@@ -76,11 +79,12 @@ interface SharedDocumentPayload {
   expiresAt: string;
 }
 
+/** A document opened from a WhatsApp link, without a login. */
 export function SharedDocumentPage() {
   const { token } = useParams<{ token: string }>();
 
   usePageSeo({
-    title: 'Shared Document | LedgerFlow',
+    title: 'Shared document | LedgerFlow',
     noindex: true,
   });
 
@@ -108,279 +112,86 @@ export function SharedDocumentPage() {
 
     return (
       <div className="min-h-screen bg-surface-bg flex items-center justify-center px-4 py-12">
-        <div className="max-w-md w-full bg-surface border border-line rounded-md p-7 space-y-4 text-center">
-          <div className="inline-flex items-center justify-center w-10 h-10 border border-status-errorBorder bg-status-errorBg text-status-errorText mx-auto">
-            <AlertCircle className="h-5 w-5" strokeWidth={1.75} />
-          </div>
-          <h1 className="text-xl font-semibold text-ink">
-            {isExpired ? 'Share Link Expired' : 'Document Link Unavailable'}
+        <div className="max-w-md w-full bg-surface border border-line-strong p-7 sm:p-8">
+          <h1 className="text-2xl font-bold">
+            {isExpired ? 'This link has expired' : 'We cannot open this link'}
           </h1>
-          <p className="text-sm text-ink-secondary leading-relaxed">
+          <p className="mt-2 text-base text-ink-secondary">
             {isExpired
-              ? 'This shared document link has expired after its 30-day access window. Request a fresh link from the business.'
-              : apiErr?.message || 'This shared document link is invalid or no longer available.'}
+              ? 'A link works for 30 days. Ask the business to send you a new one.'
+              : apiErr?.message || 'The link is not correct, or the document is no longer shared.'}
           </p>
-          <div className="pt-2">
-            <Link
-              to="/"
-              className="inline-flex items-center justify-center px-4 py-2 rounded-md border border-line-strong bg-surface text-xs font-medium text-ink hover:bg-surface-subtle"
-            >
-              Visit LedgerFlow
-            </Link>
-          </div>
+          <Link to="/" className="mt-5 inline-block text-base font-semibold text-brand underline underline-offset-4">
+            Go to LedgerFlow
+          </Link>
         </div>
       </div>
     );
   }
 
   const d = docQ.data;
-  const currency = d.currencyCode || 'INR';
-  const isPaymentReceipt = d.documentType === 'PAYMENT_RECEIPT';
+  const isReceipt = d.documentType === 'PAYMENT_RECEIPT';
+  const partyLabel = isReceipt
+    ? d.status === 'outgoing'
+      ? 'Paid to'
+      : 'Received from'
+    : d.documentType === 'INVOICE'
+      ? 'Bill to'
+      : 'Customer';
 
   return (
-    <div className="min-h-screen bg-surface-bg py-6 sm:py-10 px-4">
-      <div className="max-w-4xl mx-auto space-y-4">
-        {/* Top Action Bar (hidden when printing) */}
-        <div className="no-print bg-surface border border-line rounded-md px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <LedgerFlowLogo size="sm" showText />
-            <span className="text-xs font-mono text-ink-muted hidden sm:inline">
-              | Verified Customer Copy
-            </span>
+    <div className="min-h-screen bg-surface-bg">
+      {/* Hidden when printing */}
+      <header className="no-print bg-bar text-bar-on">
+        <div className="max-w-4xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-base font-bold text-bar-on">Sent by {d.business.name}</h1>
+            <p className="text-sm text-bar-muted">This link works until {formatDate(d.expiresAt)}</p>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] text-ink-secondary hidden sm:inline">
-              Valid until {formatDate(d.expiresAt)}
-            </span>
-            <Button type="button" onClick={() => window.print()}>
-              <Printer className="h-4 w-4" strokeWidth={1.75} />
-              Download PDF / Print
-            </Button>
-          </div>
+          <Button type="button" variant="secondary" onClick={() => window.print()}>
+            <Printer className="h-4 w-4" strokeWidth={1.75} />
+            Print or save as PDF
+          </Button>
         </div>
+      </header>
 
-        {/* Printable Document Sheet */}
-        <div className="bg-surface border border-line-strong rounded-md p-6 sm:p-9 print-only-container space-y-6">
-          {/* Header */}
-          <div className="flex flex-col sm:flex-row justify-between gap-4 border-b border-line pb-5">
-            <div className="space-y-1">
-              <h1 className="text-xl font-bold text-ink">{d.business.name}</h1>
-              {d.business.address && (
-                <p className="text-xs text-ink-secondary max-w-md">{d.business.address}</p>
-              )}
-              <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-ink-secondary">
-                {d.business.phone && <span>Phone: {d.business.phone}</span>}
-                {d.business.email && <span>Email: {d.business.email}</span>}
-              </div>
-              {d.business.gstin && (
-                <p className="text-xs font-medium text-ink pt-0.5">GSTIN: {d.business.gstin}</p>
-              )}
-            </div>
-
-            <div className="sm:text-right space-y-1">
-              <p className="text-xs font-mono uppercase tracking-[0.12em] text-brand font-semibold">
-                {d.documentLabel}
-              </p>
-              <p className="text-lg font-bold text-ink">{d.documentNumber}</p>
-              <p className="text-xs text-ink-secondary">Date: {formatDate(d.documentDate)}</p>
-              {d.dueDate && (
-                <p className="text-xs text-ink-secondary">
-                  {d.documentType === 'QUOTATION' ? 'Valid Until' : 'Due Date'}:{' '}
-                  {formatDate(d.dueDate)}
-                </p>
-              )}
-              <div className="pt-1">
-                <StatusBadge status={d.status} />
-              </div>
-            </div>
-          </div>
-
-          {/* Party & Reference Metadata */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs border border-line bg-surface-bg p-4 rounded-md">
-            <div className="space-y-0.5">
-              <p className="text-[11px] font-mono uppercase tracking-wider text-ink-secondary mb-1">
-                {isPaymentReceipt ? 'Received From' : 'Bill To'}
-              </p>
-              {d.customer.logoUrl && (
-                <img
-                  src={resolveImageUrl(d.customer.logoUrl)}
-                  alt={`${d.customer.name} logo`}
-                  className="h-12 max-w-[160px] object-contain mb-1"
-                />
-              )}
-              <p className="text-sm font-semibold text-ink">{d.customer.name}</p>
-              {d.customer.phone && <p className="text-ink-secondary">Phone: {d.customer.phone}</p>}
-              {d.customer.email && <p className="text-ink-secondary">Email: {d.customer.email}</p>}
-              {d.customer.address && <p className="text-ink-secondary">{d.customer.address}</p>}
-              {d.customer.gstin && (
-                <p className="font-medium text-ink pt-0.5">GSTIN: {d.customer.gstin}</p>
-              )}
-            </div>
-
-            <div className="sm:text-right space-y-0.5">
-              <p className="text-[11px] font-mono uppercase tracking-wider text-ink-secondary mb-1">
-                Document Details
-              </p>
-              {d.customer.placeOfSupply && (
-                <p className="text-ink">Place of Supply: {d.customer.placeOfSupply}</p>
-              )}
-              {d.summary.paymentMethod && (
-                <p className="text-ink uppercase">
-                  Payment Mode: {d.summary.paymentMethod.replace('_', ' ')}
-                </p>
-              )}
-              {d.summary.referenceNumber && (
-                <p className="text-ink-secondary">Ref: {d.summary.referenceNumber}</p>
-              )}
-              {d.ewayBillNumber && <p className="text-ink">E-Way Bill No: {d.ewayBillNumber}</p>}
-            </div>
-          </div>
-
-          {/* Line Items / Allocated Invoices */}
-          {d.items.length > 0 && (
-            <div className="overflow-x-auto border border-line rounded-md">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                <thead>
-                  <tr className="bg-surface-bg border-b border-line text-xs font-semibold text-ink-secondary">
-                    <th className="p-2.5">#</th>
-                    <th className="p-2.5">{isPaymentReceipt ? 'Allocation' : 'Item'}</th>
-                    {!isPaymentReceipt && <th className="p-2.5 text-right">Qty</th>}
-                    {!isPaymentReceipt && <th className="p-2.5 text-right">Rate</th>}
-                    {!isPaymentReceipt && d.gstApplicable && (
-                      <th className="p-2.5 text-right">Tax</th>
-                    )}
-                    <th className="p-2.5 text-right">Amount</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {d.items.map((item, idx) => (
-                    <tr key={`${item.sku}-${idx}`}>
-                      <td className="p-2.5 text-ink-secondary">{idx + 1}</td>
-                      <td className="p-2.5">
-                        <p className="font-medium text-ink">{item.name}</p>
-                        <p className="text-xs text-ink-muted font-mono">
-                          {item.sku}
-                          {item.hsnSac ? ` | HSN: ${item.hsnSac}` : ''}
-                        </p>
-                      </td>
-                      {!isPaymentReceipt && (
-                        <td className="p-2.5 text-right whitespace-nowrap">
-                          {formatNumber(item.quantity, 3)} {item.unit}
-                        </td>
-                      )}
-                      {!isPaymentReceipt && (
-                        <td className="p-2.5 text-right whitespace-nowrap">
-                          {formatCurrency(item.unitPrice, currency)}
-                        </td>
-                      )}
-                      {!isPaymentReceipt && d.gstApplicable && (
-                        <td className="p-2.5 text-right whitespace-nowrap">
-                          {formatCurrency(item.taxAmount, currency)} ({formatNumber(item.taxRate)}%)
-                        </td>
-                      )}
-                      <td className="p-2.5 text-right font-medium whitespace-nowrap">
-                        {formatCurrency(item.lineTotal, currency)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {/* Notes, Terms & Financial Totals */}
-          <div className="flex flex-col sm:flex-row justify-between gap-6 pt-2">
-            <div className="text-xs text-ink-secondary space-y-2.5 max-w-md">
-              {d.summary.notes && (
-                <div>
-                  <p className="font-semibold text-ink">Notes</p>
-                  <p>{d.summary.notes}</p>
-                </div>
-              )}
-              {d.business.bankDetails && (
-                <div>
-                  <p className="font-semibold text-ink">Bank Details</p>
-                  <p className="whitespace-pre-line">{d.business.bankDetails}</p>
-                </div>
-              )}
-              {d.business.termsAndConditions && (
-                <div>
-                  <p className="font-semibold text-ink">Terms &amp; Conditions</p>
-                  <p className="whitespace-pre-line">{d.business.termsAndConditions}</p>
-                </div>
-              )}
-            </div>
-
-            <div className="w-full sm:max-w-xs space-y-1.5 text-sm">
-              {!isPaymentReceipt && (
-                <>
-                  <div className="flex justify-between">
-                    <span className="text-ink-secondary">Subtotal</span>
-                    <span>{formatCurrency(d.summary.subtotal, currency)}</span>
-                  </div>
-                  {Number(d.summary.discountAmount) > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">Discount</span>
-                      <span>-{formatCurrency(d.summary.discountAmount, currency)}</span>
-                    </div>
-                  )}
-                  {Number(d.summary.cgstAmount) > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">CGST</span>
-                      <span>{formatCurrency(d.summary.cgstAmount, currency)}</span>
-                    </div>
-                  )}
-                  {Number(d.summary.sgstAmount) > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">SGST</span>
-                      <span>{formatCurrency(d.summary.sgstAmount, currency)}</span>
-                    </div>
-                  )}
-                  {Number(d.summary.igstAmount) > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">IGST</span>
-                      <span>{formatCurrency(d.summary.igstAmount, currency)}</span>
-                    </div>
-                  )}
-                  {Number(d.summary.taxAmount) > 0 &&
-                    Number(d.summary.cgstAmount) === 0 &&
-                    Number(d.summary.sgstAmount) === 0 &&
-                    Number(d.summary.igstAmount) === 0 && (
-                      <div className="flex justify-between">
-                        <span className="text-ink-secondary">Tax</span>
-                        <span>{formatCurrency(d.summary.taxAmount, currency)}</span>
-                      </div>
-                    )}
-                </>
-              )}
-              <div className="flex justify-between font-bold text-base text-ink border-t border-line pt-2">
-                <span>{isPaymentReceipt ? 'Amount Paid' : 'Grand Total'}</span>
-                <span>{formatCurrency(d.summary.grandTotal, currency)}</span>
-              </div>
-              {!isPaymentReceipt && Number(d.summary.paidAmount) > 0 && (
-                <div className="flex justify-between text-xs text-ink-secondary">
-                  <span>Paid Amount</span>
-                  <span>{formatCurrency(d.summary.paidAmount, currency)}</span>
-                </div>
-              )}
-              {!isPaymentReceipt && Number(d.summary.balanceDue) > 0 && (
-                <div className="flex justify-between text-sm font-semibold text-status-warningText">
-                  <span>Balance Due</span>
-                  <span>{formatCurrency(d.summary.balanceDue, currency)}</span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {d.signatory && <SignatoryBlock signatory={d.signatory} businessName={d.business.name} />}
-
-          {d.business.footerText && (
-            <div className="pt-4 border-t border-line text-center text-xs text-ink-secondary">
-              {d.business.footerText}
-            </div>
-          )}
-        </div>
-      </div>
+      <main className="max-w-4xl mx-auto px-4 py-6 sm:py-10 print:p-0">
+        <BillPaper
+          title={d.documentLabel}
+          status={d.status}
+          business={d.business}
+          partyLabel={partyLabel}
+          party={d.customer}
+          facts={[
+            { label: 'No.', value: d.documentNumber },
+            { label: 'Date', value: formatDate(d.documentDate) },
+            {
+              label: d.documentType === 'QUOTATION' ? 'Valid until' : 'Due on',
+              value: d.dueDate && formatDate(d.dueDate),
+            },
+            { label: 'Place of supply', value: isReceipt ? null : d.customer.placeOfSupply },
+            { label: 'Paid by', value: d.summary.paymentMethod && codeLabel(d.summary.paymentMethod) },
+            { label: 'Reference', value: d.summary.referenceNumber },
+            { label: 'E-way bill no.', value: d.ewayBillNumber },
+          ]}
+          items={d.items.map((it) => ({ ...it, code: isReceipt ? `Dated ${formatDate(it.sku)}` : it.sku }))}
+          isReceipt={isReceipt}
+          withGst={d.gstApplicable}
+          sums={d.summary}
+          balanceWords={d.documentType === 'CREDIT_NOTE' ? { paid: 'Used on bills', left: 'Left to use' } : undefined}
+          currency={d.currencyCode || 'INR'}
+          remarks={[
+            { label: 'Notes', text: d.summary.notes },
+            { label: 'Bank details', text: d.business.bankDetails },
+            { label: 'Terms', text: d.business.termsAndConditions },
+          ]}
+          footerText={d.business.footerText}
+          signatory={d.signatory}
+          paper={d.business.paperSize}
+          design={d.business.printTemplate}
+          show={d.business.visibleFields}
+        />
+      </main>
     </div>
   );
 }

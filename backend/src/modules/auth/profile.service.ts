@@ -49,6 +49,7 @@ function sanitizeAvatar(dataUrl: string): string {
   return `data:${image.mimeType};base64,${image.buffer.toString('base64')}`;
 }
 
+/** The name, photo and contact details of the person who is logged in. */
 export class ProfileService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 

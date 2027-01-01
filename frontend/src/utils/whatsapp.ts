@@ -1,3 +1,5 @@
+/** Phone numbers and links for WhatsApp. */
+
 import { formatCurrency } from './format';
 
 export type ShareDocumentType =
@@ -13,10 +15,10 @@ export type DesktopWhatsAppTarget = 'web' | 'app';
 export const DEFAULT_DOC_LABELS: Record<ShareDocumentType, string> = {
   INVOICE: 'Invoice',
   QUOTATION: 'Quotation',
-  SALES_ORDER: 'Sales Order',
-  CREDIT_NOTE: 'Credit Note',
-  SALES_RETURN: 'Sales Return',
-  PAYMENT_RECEIPT: 'Payment Receipt',
+  SALES_ORDER: 'Sales order',
+  CREDIT_NOTE: 'Credit note',
+  SALES_RETURN: 'Sales return',
+  PAYMENT_RECEIPT: 'Payment receipt',
 };
 
 /**
@@ -67,24 +69,24 @@ export function buildWhatsAppDocumentMessage(params: {
   currency?: string;
   shareUrl: string;
 }): string {
-  const customer = params.customerName?.trim() || 'Customer';
+  const customer = params.customerName?.trim();
   const currency = params.currency || 'INR';
   const totalFormatted = formatCurrency(params.totalAmount, currency);
   const balNum = Number(params.balanceDue ?? 0);
 
   const lines: string[] = [
-    `Hello ${customer},`,
+    customer && customer.toLowerCase() !== 'walk-in customer' ? `Hello ${customer},` : 'Hello,',
     '',
-    `Here is your ${params.documentLabel} (${params.documentNumber}) from *${params.businessName}*.`,
+    `Here is your ${params.documentLabel.toLowerCase()} ${params.documentNumber} from *${params.businessName}*.`,
     '',
-    `Amount: ${totalFormatted}`,
+    `Total: ${totalFormatted}`,
   ];
 
   if (!Number.isNaN(balNum) && balNum > 0) {
-    lines.push(`Balance Due: ${formatCurrency(balNum, currency)}`);
+    lines.push(`Still to pay: ${formatCurrency(balNum, currency)}`);
   }
 
-  lines.push('', 'View / Download PDF:', params.shareUrl, '', 'Thank you for your business.');
+  lines.push('', 'Open it here to read, print or save it:', params.shareUrl, '', 'Thank you for your business.');
   return lines.join('\n');
 }
 

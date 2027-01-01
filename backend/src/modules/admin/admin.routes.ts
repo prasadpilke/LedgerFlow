@@ -9,6 +9,7 @@ const updateStatusSchema = z.object({
   action: z.enum(['activate', 'suspend', 'verify_email']),
 });
 
+/** Routes of the Super Admin: owners, their status, enquiries, activity and the profit share. */
 export function createAdminRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new AdminService(dbProvider);
@@ -30,6 +31,7 @@ export function createAdminRouter(dbProvider: DatabaseProvider): Router {
             .enum(['all', 'active', 'suspended', 'pending_verification'])
             .optional()
             .default('all'),
+          joinedInDays: z.coerce.number().int().min(1).max(3650).optional(),
         })
         .parse(req.query);
       const data = await service.listOwners({
@@ -37,6 +39,7 @@ export function createAdminRouter(dbProvider: DatabaseProvider): Router {
         limit: q.limit,
         search: q.search,
         status: q.status as AdminOwnerStatusFilter,
+        joinedInDays: q.joinedInDays,
       });
       res.json({ success: true, data });
     } catch (err) {
@@ -69,6 +72,15 @@ export function createAdminRouter(dbProvider: DatabaseProvider): Router {
       }
     },
   );
+
+  router.get('/partner-inquiries', async (req: Request, res: Response, next) => {
+    try {
+      const data = await service.listPartnerInquiries(paginationQuerySchema.parse(req.query));
+      res.json({ success: true, data });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.get('/activity', async (_req: Request, res: Response, next) => {
     try {

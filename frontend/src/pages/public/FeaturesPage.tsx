@@ -1,185 +1,77 @@
-import { Boxes, FileText, BarChart3, Shield, ShoppingBag, Warehouse } from 'lucide-react';
-import { Link } from 'react-router-dom';
-import { FEATURES_MEGA_GROUPS } from '../../config/navigationCatalog';
+import { PAGE_WIDTH, PageIntro, StartRow } from '../../components/public/ui';
+import { WORK_AREAS, type AreaId } from '../../config/appNavigation';
 import { usePageSeo } from '../../utils/seo';
 
-const SECTIONS = [
-  {
-    id: 'inventory',
-    icon: Boxes,
-    title: 'Inventory & Stock Control',
-    summary: 'Real-time item tracking with SKU and EAN-13 barcode lookup across your entire product catalog.',
-    bullets: [
-      'Product variants, attributes, units of measure, and category grouping',
-      'Minimum reorder level tracking with low-stock notifications',
-      'Batch and expiry date tracking with optional blocking of expired batch sales',
-      'Physical stock count sessions with approval workflow before posting variances',
-    ],
-  },
-  {
-    id: 'billing',
-    icon: FileText,
-    title: 'Sales Invoicing & GST Billing',
-    summary: 'Generate draft or finalized invoices with accurate intra-state CGST/SGST and inter-state IGST calculation.',
-    bullets: [
-      'Quotations and Sales Orders with one-click conversion into finalized invoices',
-      'Decimal-precision line totals and per-line discounts in % or ₹',
-      'Customer-specific price lists, sales returns, and credit note allocations',
-      'Payment receipt recording with idempotent transaction safety',
-    ],
-  },
-  {
-    id: 'purchases',
-    icon: ShoppingBag,
-    title: 'Purchase Orders, GRNs & Supplier Bills',
-    summary: 'Manage vendor procurement cleanly from purchase order to warehouse receipt and bill settlement.',
-    bullets: [
-      'Raise purchase orders linked to suppliers and destination warehouses',
-      'Record goods receipts (GRNs) tracking both received and damaged quantities',
-      'Automatic weighted moving average cost updates across inward stock receipts',
-      'Purchase returns, debit notes, and supplier balance ledgers',
-    ],
-  },
-  {
-    id: 'warehouses',
-    icon: Warehouse,
-    title: 'Multi-Warehouse Stock & Transfers',
-    summary: 'Operate multiple store counters and storage hubs from one centralized organization account.',
-    bullets: [
-      'Separate Main Warehouse and branch/store stock visibility',
-      'Dispatched in-transit transfer tracking before receiving stock at destination',
-      'Cancellation rollback restoring stock cleanly if a transfer is cancelled mid-transit',
-    ],
-  },
-  {
-    id: 'team',
-    icon: Shield,
-    title: 'Employee Accounts & Role Permissions',
-    summary: 'Every staff member signs in with individual credentials while working on shared business inventory.',
-    bullets: [
-      'Sequential per-organization employee codes (EMP-0001, EMP-0002, ...)',
-      'Server-side role enforcement across Cashier, Stock Manager, Accountant, Manager, and Owner roles',
-      'Temporary password assignment with mandatory first-login password update',
-      'Instant deactivation control and protection of sensitive owner financial reports',
-    ],
-  },
-  {
-    id: 'reports',
-    icon: BarChart3,
-    title: 'Business Reports & Data Import',
-    summary: 'Monitor sales, tax summaries, stock valuation, ageing dues, and import master data via CSV.',
-    bullets: [
-      'Sales, customer, product margin, purchase, and GST tax summary reports with CSV export',
-      'Receivables & payables ageing reports and operating expense tracking',
-      'Transactional CSV import wizard for products, customers, suppliers, and opening stock',
-    ],
-  },
+/** Anchor and opening line of each area. The pages themselves come from the app's own menu. */
+const AREAS: Record<AreaId, { anchor: string; line: string }> = {
+  today: { anchor: 'today', line: 'What needs you, and how the business is doing.' },
+  sell: { anchor: 'billing', line: 'From the first price you give to the last rupee you collect.' },
+  buy: { anchor: 'purchases', line: 'Orders, deliveries and bills from your suppliers.' },
+  stock: { anchor: 'inventory', line: 'What you have, where it is, and what is about to run out.' },
+  money: { anchor: 'money', line: 'Payments, expenses and the books behind them.' },
+  reports: { anchor: 'reports', line: 'GST, profit and stock value, ready to print or save as a file.' },
+  setup: { anchor: 'team', line: 'Your business, your staff and how your bills look.' },
+};
+
+const EVERYWHERE = [
+  { name: 'One search', text: 'Press Ctrl and K. Find a page, a bill, a product or a customer.' },
+  { name: 'Send on WhatsApp', text: 'Bills, quotations, orders and receipts go out as a private link that works for 30 days.' },
+  { name: 'Scan a barcode', text: 'With a scanner at the counter, or with the camera of your phone.' },
+  { name: 'Always up to date', text: 'When one person saves, every open screen in the business shows the new numbers.' },
+  { name: 'Any paper', text: 'Print on A4, A5 or an 80 mm receipt roll.' },
+  { name: 'Light or dark', text: 'Each person picks the screen that is easier on their eyes.' },
 ];
 
 export function FeaturesPage() {
   usePageSeo({
-    title: 'Features | LedgerFlow',
+    title: 'What’s inside | LedgerFlow',
     description:
-      'Explore inventory control, GST invoicing, purchase orders, GRNs, multi-warehouse transfers, team roles, and business reports in LedgerFlow.',
+      'Every page in LedgerFlow, by kind of work: sell, buy, stock, money, reports and setup. Invoices, purchase orders, warehouses, payments, GST reports and staff access.',
     canonicalPath: '/features',
   });
 
   return (
-    <div className="bg-surface-bg">
-      <section className="bg-surface border-b border-line py-14">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
-          <p className="border-l-2 border-brand pl-3 text-xs font-mono uppercase tracking-[0.14em] text-ink-secondary mb-3">
-            Feature Directory
-          </p>
-          <h1 className="text-3xl sm:text-4xl font-semibold text-ink tracking-tight">
-            Features Built for Inventory &amp; Billing Operations
-          </h1>
-          <p className="mt-3 text-base text-ink-secondary max-w-2xl leading-relaxed">
-            Explore the verified modules included inside LedgerFlow to manage products, warehouses, GST
-            billing, vendor purchases, and staff access.
-          </p>
-        </div>
-      </section>
+    <>
+      <PageIntro title="Every page, under seven tabs">
+        This is the menu of the app, word for word. Each colour is one kind of work, on this page and inside the app.
+      </PageIntro>
 
-      <section className="py-12">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
-          {FEATURES_MEGA_GROUPS.map((grp, grpIdx) => (
-            <div
-              key={grp.heading}
-              id={grp.sectionId}
-              className="scroll-mt-24 bg-surface border border-line rounded-md p-6 sm:p-8"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
-                  <span className="text-xs font-mono uppercase tracking-[0.14em] text-ink-muted">
-                    0{grpIdx + 1} / Module Group
-                  </span>
+      <div className={`${PAGE_WIDTH} pb-6 space-y-4`}>
+        {WORK_AREAS.map((area) => (
+          <section
+            key={area.id}
+            id={AREAS[area.id].anchor}
+            className="scroll-mt-24 bg-surface border border-line grid lg:grid-cols-[minmax(0,3fr)_minmax(0,9fr)]"
+          >
+            <div className="bg-bar text-bar-on p-5 lg:p-6">
+              <h2 className="text-2xl font-bold text-bar-on">{area.label}</h2>
+              <p className="mt-1.5 text-base max-w-[30ch]">{AREAS[area.id].line}</p>
+            </div>
+            <dl className="p-5 lg:p-6 grid sm:grid-cols-2 xl:grid-cols-3 gap-x-8 gap-y-4">
+              {area.links.map((l) => (
+                <div key={l.to} id={l.to === '/inventory/warehouses' ? 'warehouses' : undefined} className="scroll-mt-24">
+                  <dt className="text-base font-semibold text-ink">{l.label}</dt>
+                  <dd className="text-sm text-ink-secondary">{l.hint}</dd>
                 </div>
-                <h2 className="text-xl font-semibold text-ink">{grp.heading}</h2>
-                <p className="text-sm text-ink-secondary leading-relaxed">{grp.summary}</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 border border-line divide-y sm:divide-y-0 sm:gap-px bg-line pt-0">
-                  {grp.items.map((item) => {
-                    const ItemIcon = item.icon;
-                    return (
-                      <div
-                        key={item.label}
-                        className="text-sm text-ink flex items-center gap-2.5 p-3 bg-surface"
-                      >
-                        <ItemIcon className="h-4 w-4 text-brand shrink-0" strokeWidth={1.75} />
-                        <span>{item.label}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+              ))}
+            </dl>
+          </section>
+        ))}
+      </div>
+
+      <section className={`${PAGE_WIDTH} pt-10 lg:pt-14`}>
+        <h2 className="text-3xl font-bold">On every page</h2>
+        <dl className="mt-6 grid sm:grid-cols-2 lg:grid-cols-3 gap-x-10 border-t border-line">
+          {EVERYWHERE.map((item) => (
+            <div key={item.name} className="py-4 border-b border-line">
+              <dt className="text-base font-semibold text-ink">{item.name}</dt>
+              <dd className="text-base text-ink-secondary">{item.text}</dd>
             </div>
           ))}
-          {SECTIONS.filter((s) => s.id === 'warehouses').map((sec) => (
-            <div
-              key={sec.id}
-              id={sec.id}
-              className="scroll-mt-24 bg-surface border border-line rounded-md p-6 sm:p-8"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
-                  <span className="text-xs font-mono uppercase tracking-[0.14em] text-ink-muted">
-                    0{FEATURES_MEGA_GROUPS.length + 1} / Warehouse Architecture
-                  </span>
-                </div>
-                <h2 className="text-xl font-semibold text-ink">{sec.title}</h2>
-                <p className="text-sm text-ink-secondary leading-relaxed">{sec.summary}</p>
-                <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
-                  {sec.bullets.map((b) => (
-                    <li key={b} className="text-sm text-ink flex items-start gap-2">
-                      <span className="w-1.5 h-1.5 bg-brand mt-2 shrink-0" />
-                      <span>{b}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          ))}
-        </div>
+        </dl>
       </section>
 
-      <section className="pb-16">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="bg-surface border border-line rounded-md p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="text-xl font-semibold text-ink">Ready to organize your workflow?</h2>
-              <p className="text-sm text-ink-secondary mt-1">
-                Set up your organization in minutes and start managing inventory and billing together.
-              </p>
-            </div>
-            <Link
-              to="/register"
-              className="inline-flex items-center justify-center px-6 py-2.5 rounded-md bg-brand text-brand-on text-sm font-medium hover:bg-brand-hover shrink-0"
-            >
-              Start Free Trial
-            </Link>
-          </div>
-        </div>
-      </section>
-    </div>
+      <StartRow />
+    </>
   );
 }

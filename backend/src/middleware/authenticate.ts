@@ -1,3 +1,5 @@
+/** Works out who is calling from the login token, in the header or in the cookie. What they may do is decided later, per business. */
+
 import type { NextFunction, Request, Response } from 'express';
 import { and, eq } from 'drizzle-orm';
 import { authIdentities, users } from '../database/schema.js';

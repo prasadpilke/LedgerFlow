@@ -1,3 +1,5 @@
+/** Writes down who did what and when. Call it in the same transaction as the change itself. */
+
 import { auditLogs } from '../database/schema.js';
 import type { AppDb } from '../providers/interfaces.js';
 

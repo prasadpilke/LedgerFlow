@@ -1,3 +1,5 @@
+/** A text box with its label, hint and error. */
+
 import React, { forwardRef, useId, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 
@@ -18,7 +20,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
     return (
       <div className="w-full">
         {label && (
-          <label htmlFor={inputId} className="block text-[13px] font-medium text-ink mb-1.5">
+          <label htmlFor={inputId} className="block text-sm font-semibold text-ink mb-1">
             {label}
             {required && <span className="text-status-errorText ml-0.5">*</span>}
           </label>
@@ -28,7 +30,8 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
             ref={ref}
             id={inputId}
             type={effectiveType}
-            className={`w-full h-10 px-3.5 rounded-md border bg-surface text-sm text-ink placeholder:text-ink-muted transition-colors focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand disabled:bg-surface-subtle disabled:text-ink-secondary disabled:cursor-not-allowed ${
+            required={required}
+            className={`w-full h-11 px-3 rounded-md border bg-surface text-sm text-ink placeholder:text-ink-muted transition-colors focus:outline-none focus:ring-[3px] focus:ring-brand/25 focus:border-brand disabled:bg-surface-subtle disabled:text-ink-secondary disabled:cursor-not-allowed ${
               isPassword ? 'pr-10' : ''
             } ${error ? 'border-status-errorText focus:border-status-errorText focus:ring-status-errorText/20' : 'border-line-strong'} ${className}`}
             {...props}

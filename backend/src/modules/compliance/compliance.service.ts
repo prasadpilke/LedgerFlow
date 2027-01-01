@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import {
   customers,
   ewayBills,
@@ -11,9 +11,14 @@ import {
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
-import { NotFoundError } from '../../utils/errors.js';
+import { ConflictError, NotFoundError } from '../../utils/errors.js';
+import { expenseFlow, purchaseFlow, salesFlow } from '../../utils/ledger.js';
 import { dec, round2, todayIsoDate } from '../../utils/money.js';
 import { buildEwayPayload, type EwayTransportInput } from './ewayPayload.js';
+
+/** The papers goods can travel with. */
+const E_WAY_KINDS = ['tax_invoice', 'pos_bill', 'export_tax', 'dispatch_challan'];
+const FINISHED = ['finalized', 'partially_paid', 'paid', 'dispatched'];
 
 const DEFAULT_FOLLOWUP_RULES = [
   {
@@ -45,6 +50,18 @@ const DEFAULT_FOLLOWUP_RULES = [
   },
 ] as const;
 
+/** First and last day of a month written as YYYY-MM. */
+function monthSpan(month: string) {
+  const [year, number] = month.split('-').map(Number);
+  const last = new Date(Date.UTC(year, number, 0)).getUTCDate();
+  return { from: `${month}-01`, to: `${month}-${last}` };
+}
+
+/** Suppliers write the same bill as TT-01, TT/01 or tt 01, so only letters and digits count. */
+const billKey = (gstin: string | null, number: string) =>
+  `${(gstin ?? '').trim().toUpperCase()}|${number.toUpperCase().replace(/[^A-Z0-9]/g, '')}`;
+
+/** E-way bills, GST of a month, matching purchases with the file of the GST portal, and payment reminders. */
 export class ComplianceService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -74,6 +91,7 @@ export class ComplianceService {
           invoiceNumber: salesInvoices.invoiceNumber,
           invoiceDate: salesInvoices.invoiceDate,
           docType: salesInvoices.docType,
+          billStatus: salesInvoices.status,
           customerName: salesInvoices.customerNameSnapshot,
           grandTotal: salesInvoices.grandTotal,
         })
@@ -82,16 +100,20 @@ export class ComplianceService {
         .where(and(eq(ewayBills.organizationId, organizationId), isNull(ewayBills.deletedAt)))
         .orderBy(desc(ewayBills.createdAt));
 
-      const docs = await tx
+      const eligibleDocs = await tx
         .select()
         .from(salesInvoices)
-        .where(and(eq(salesInvoices.organizationId, organizationId), isNull(salesInvoices.deletedAt)))
-        .orderBy(desc(salesInvoices.invoiceDate))
-        .limit(100);
-
-      const eligibleDocs = docs.filter((d) =>
-        ['finalized', 'partially_paid', 'paid', 'dispatched'].includes(d.status),
-      );
+        .where(
+          and(
+            eq(salesInvoices.organizationId, organizationId),
+            isNull(salesInvoices.deletedAt),
+            isNull(salesInvoices.ewayBillNumber),
+            inArray(salesInvoices.docType, E_WAY_KINDS),
+            inArray(salesInvoices.status, FINISHED),
+          ),
+        )
+        .orderBy(desc(salesInvoices.invoiceDate), desc(salesInvoices.createdAt))
+        .limit(300);
 
       return { items: bills, eligibleDocs };
     });
@@ -125,6 +147,12 @@ export class ComplianceService {
         )
         .limit(1);
       if (!org || !inv) throw new NotFoundError('Sales document not found');
+      if (!E_WAY_KINDS.includes(inv.docType) || !FINISHED.includes(inv.status)) {
+        throw new ConflictError('An e-way bill is only for a finished invoice, counter bill or delivery challan');
+      }
+      if (inv.ewayBillNumber) {
+        throw new ConflictError(`${inv.invoiceNumber} already has the e-way bill no. ${inv.ewayBillNumber}`);
+      }
 
       const items = await tx
         .select()
@@ -155,10 +183,17 @@ export class ComplianceService {
           .set({ ewayBillNumber, updatedAt: new Date() })
           .where(eq(salesInvoices.id, inv.id));
       }
-      const validDays = Math.max(1, Math.ceil((input.distanceKm || 100) / 200));
-      const d = new Date();
-      d.setUTCDate(d.getUTCDate() + validDays);
-      const validUntil = input.validUntil || d.toISOString().slice(0, 10);
+      // A file made again takes the place of the one before it.
+      await tx
+        .update(ewayBills)
+        .set({ deletedAt: new Date() })
+        .where(
+          and(
+            eq(ewayBills.organizationId, organizationId),
+            eq(ewayBills.salesInvoiceId, inv.id),
+            isNull(ewayBills.deletedAt),
+          ),
+        );
 
       const [created] = await tx
         .insert(ewayBills)
@@ -172,7 +207,8 @@ export class ComplianceService {
           distanceKm: input.distanceKm,
           transportMode: input.transportMode,
           supplyType: 'outward',
-          validUntil,
+          // Counted from the day the portal gives the number.
+          validUntil: input.validUntil ?? null,
           status: 'generated',
           nicPayload,
           createdBy: userId,
@@ -194,80 +230,68 @@ export class ComplianceService {
 
   // ---------- GST COMPLIANCE & 2A / 2B ITC MATCH ----------
 
-  async getGstOverview(organizationId: string, month?: string) {
+  async getGstOverview(organizationId: string, month = todayIsoDate().slice(0, 7)) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const targetMonth = month || todayIsoDate().slice(0, 7);
-      const fromDate = `${targetMonth}-01`;
-      const toDate = `${targetMonth}-31`;
-
-      const salesRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS taxable_sales,
-          COALESCE(SUM(cgst_amount), 0)::numeric(14,2) AS cgst_out,
-          COALESCE(SUM(sgst_amount), 0)::numeric(14,2) AS sgst_out,
-          COALESCE(SUM(igst_amount), 0)::numeric(14,2) AS igst_out,
-          COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS total_out
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-      `);
-
-      const purRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(subtotal - discount_amount), 0)::numeric(14,2) AS taxable_purchases,
-          COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS total_in
-        FROM purchases
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status IN ('received', 'partially_paid', 'paid')
-          AND purchase_date >= ${fromDate}
-          AND purchase_date <= ${toDate}
-      `);
-
-      const sr = salesRes.rows[0] as Record<string, string>;
-      const pr = purRes.rows[0] as Record<string, string>;
-      const netPayable = dec(sr.total_out).minus(dec(pr.total_in));
+      const period = monthSpan(month);
+      const sales = (
+        await tx.execute(sql`
+          SELECT COALESCE(SUM(f.taxable), 0)::numeric(14,2) AS taxable, COALESCE(SUM(f.cgst), 0)::numeric(14,2) AS cgst,
+                 COALESCE(SUM(f.sgst), 0)::numeric(14,2) AS sgst, COALESCE(SUM(f.igst), 0)::numeric(14,2) AS igst,
+                 COALESCE(SUM(f.tax), 0)::numeric(14,2) AS tax
+          FROM ${salesFlow(organizationId, period)} f`)
+      ).rows[0] as Record<string, string>;
+      const bought = (
+        await tx.execute(sql`
+          SELECT COALESCE(SUM(f.taxable), 0)::numeric(14,2) AS taxable, COALESCE(SUM(f.claimable), 0)::numeric(14,2) AS claimable
+          FROM ${purchaseFlow(organizationId, period)} f`)
+      ).rows[0] as Record<string, string>;
+      const spent = (
+        await tx.execute(sql`
+          SELECT COALESCE(SUM(f.claimable), 0)::numeric(14,2) AS claimable
+          FROM ${expenseFlow(organizationId, period)} f`)
+      ).rows[0] as Record<string, string>;
+      const claimable = dec(bought.claimable).plus(dec(spent.claimable));
 
       return {
-        filingPeriod: targetMonth,
+        filingPeriod: month,
         outputTax: {
-          taxableSales: sr.taxable_sales,
-          cgst: sr.cgst_out,
-          sgst: sr.sgst_out,
-          igst: sr.igst_out,
-          totalOutputTax: sr.total_out,
+          taxableSales: sales.taxable,
+          cgst: sales.cgst,
+          sgst: sales.sgst,
+          igst: sales.igst,
+          totalOutputTax: sales.tax,
         },
         inputTaxCredit: {
-          taxablePurchases: pr.taxable_purchases,
-          totalItc: pr.total_in,
+          taxablePurchases: bought.taxable,
+          onExpenses: spent.claimable,
+          totalItc: round2(claimable),
         },
-        netGstPayable: round2(netPayable),
+        netGstPayable: round2(dec(sales.tax).minus(claimable)),
       };
     });
   }
 
-  async listGstrPortal(organizationId: string, returnType: '2A' | '2B', filingPeriod?: string) {
+  /**
+   * The pasted rows of a month beside your own purchases. They are compared each time, so a purchase
+   * that is entered or corrected later is found too.
+   */
+  async listGstrPortal(
+    organizationId: string,
+    returnType: '2A' | '2B',
+    filingPeriod = todayIsoDate().slice(0, 7),
+  ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const period = filingPeriod || todayIsoDate().slice(0, 7);
-      const portalRows = await tx
+      const rows = await tx
         .select()
         .from(gstPortalRecords)
         .where(
           and(
             eq(gstPortalRecords.organizationId, organizationId),
             eq(gstPortalRecords.returnType, returnType),
-            eq(gstPortalRecords.filingPeriod, period),
           ),
         )
         .orderBy(desc(gstPortalRecords.invoiceDate));
-
-      const fromDate = `${period}-01`;
-      const toDate = `${period}-31`;
-      const booksRows = await tx
+      const books = await tx
         .select()
         .from(purchases)
         .where(
@@ -275,19 +299,42 @@ export class ComplianceService {
             eq(purchases.organizationId, organizationId),
             isNull(purchases.deletedAt),
             sql`${purchases.status} IN ('received', 'partially_paid', 'paid')`,
-            sql`${purchases.purchaseDate} >= ${fromDate}`,
-            sql`${purchases.purchaseDate} <= ${toDate}`,
           ),
         );
-
-      const matchedIds = new Set(
-        portalRows.map((p) => p.matchedPurchaseId).filter((id): id is string => Boolean(id)),
+      const byKey = new Map(
+        books.map((b) => [billKey(b.supplierGstinSnapshot, b.supplierInvoiceNumber ?? b.purchaseNumber), b]),
       );
-      const missingInPortal = booksRows
-        .filter((b) => !matchedIds.has(b.id))
+
+      const found = new Set<string>();
+      const portalRecords = [];
+      for (const row of rows) {
+        const bill =
+          byKey.get(billKey(row.supplierGstin, row.invoiceNumber)) ??
+          byKey.get(billKey(null, row.invoiceNumber));
+        if (bill) found.add(bill.id);
+        if (row.filingPeriod !== filingPeriod) continue;
+        const near = (a: string, b: string) => dec(a).minus(dec(b)).abs().lte(1);
+        portalRecords.push({
+          ...row,
+          matchedPurchaseId: bill?.id ?? null,
+          matchStatus: !bill
+            ? 'missing_in_books'
+            : near(bill.taxAmount, row.totalTax) && near(bill.grandTotal, row.invoiceTotal)
+              ? 'matched'
+              : 'mismatch',
+        });
+      }
+
+      const { from, to } = monthSpan(filingPeriod);
+      // A supplier without a GSTIN files nothing, so those bills are never on the portal.
+      const missingInPortal = books
+        .filter(
+          (b) =>
+            b.supplierGstinSnapshot && !found.has(b.id) && b.purchaseDate >= from && b.purchaseDate <= to,
+        )
         .map((b) => ({
           id: b.id,
-          supplierGstin: b.supplierGstinSnapshot || '-',
+          supplierGstin: b.supplierGstinSnapshot,
           supplierName: b.supplierNameSnapshot,
           invoiceNumber: b.supplierInvoiceNumber || b.purchaseNumber,
           invoiceDate: b.purchaseDate,
@@ -296,15 +343,11 @@ export class ComplianceService {
           matchStatus: 'missing_in_portal' as const,
         }));
 
-      return {
-        filingPeriod: period,
-        returnType,
-        portalRecords: portalRows,
-        missingInPortal,
-      };
+      return { filingPeriod, returnType, portalRecords, missingInPortal };
     });
   }
 
+  /** Saves pasted rows. A bill that was pasted before is replaced, so pasting twice changes nothing. */
   async importGstrPortal(
     organizationId: string,
     userId: string,
@@ -326,67 +369,117 @@ export class ComplianceService {
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const booksRows = await tx
-        .select()
-        .from(purchases)
-        .where(
-          and(
-            eq(purchases.organizationId, organizationId),
-            isNull(purchases.deletedAt),
-            sql`${purchases.status} IN ('received', 'partially_paid', 'paid')`,
-          ),
-        );
-
-      const inserted = [];
+      // The portal writes a bill with two GST rates as two rows.
+      const bills = new Map<string, (typeof input.records)[number]>();
+      const seen = new Set<string>();
       for (const rec of input.records) {
-        const normGstin = rec.supplierGstin.trim().toUpperCase();
-        const normInv = rec.invoiceNumber.trim().toUpperCase();
-        const totalTax =
-          rec.totalTax !== undefined
-            ? rec.totalTax
-            : Number(rec.cgstAmount ?? 0) + Number(rec.sgstAmount ?? 0) + Number(rec.igstAmount ?? 0);
-        const totalAmt = rec.invoiceTotal !== undefined ? rec.invoiceTotal : rec.taxableAmount + totalTax;
-
-        const bookMatch = booksRows.find(
-          (b) =>
-            (b.supplierInvoiceNumber?.trim().toUpperCase() === normInv ||
-              b.purchaseNumber.trim().toUpperCase() === normInv) &&
-            (!b.supplierGstinSnapshot || b.supplierGstinSnapshot.trim().toUpperCase() === normGstin),
+        const text = JSON.stringify(rec);
+        if (seen.has(text)) continue;
+        seen.add(text);
+        const key = billKey(rec.supplierGstin, rec.invoiceNumber);
+        const other = bills.get(key);
+        const plus = (a?: number, b?: number) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
+        bills.set(
+          key,
+          other
+            ? {
+                ...other,
+                taxableAmount: other.taxableAmount + rec.taxableAmount,
+                cgstAmount: plus(other.cgstAmount, rec.cgstAmount),
+                sgstAmount: plus(other.sgstAmount, rec.sgstAmount),
+                igstAmount: plus(other.igstAmount, rec.igstAmount),
+                totalTax: plus(other.totalTax, rec.totalTax),
+                invoiceTotal: Math.max(other.invoiceTotal ?? 0, rec.invoiceTotal ?? 0) || undefined,
+              }
+            : rec,
         );
-
-        let matchStatus = 'missing_in_books';
-        if (bookMatch) {
-          const taxDiff = Math.abs(Number(bookMatch.taxAmount) - totalTax);
-          const totDiff = Math.abs(Number(bookMatch.grandTotal) - totalAmt);
-          matchStatus = taxDiff <= 1 && totDiff <= 1 ? 'matched' : 'mismatch';
-        }
-
-        const [row] = await tx
-          .insert(gstPortalRecords)
-          .values({
-            organizationId,
-            returnType: input.returnType,
-            filingPeriod: input.filingPeriod,
-            supplierGstin: normGstin,
-            supplierName: rec.supplierName || null,
-            invoiceNumber: rec.invoiceNumber.trim(),
-            invoiceDate: rec.invoiceDate,
-            taxableAmount: round2(rec.taxableAmount),
-            cgstAmount: round2(rec.cgstAmount ?? 0),
-            sgstAmount: round2(rec.sgstAmount ?? 0),
-            igstAmount: round2(rec.igstAmount ?? 0),
-            totalTax: round2(totalTax),
-            invoiceTotal: round2(totalAmt),
-            matchedPurchaseId: bookMatch?.id ?? null,
-            matchStatus,
-            rawData: rec,
-            createdBy: userId,
-          })
-          .returning();
-        inserted.push(row);
       }
 
-      return { importedCount: inserted.length, records: inserted };
+      const before = await tx
+        .select({
+          id: gstPortalRecords.id,
+          supplierGstin: gstPortalRecords.supplierGstin,
+          invoiceNumber: gstPortalRecords.invoiceNumber,
+        })
+        .from(gstPortalRecords)
+        .where(
+          and(
+            eq(gstPortalRecords.organizationId, organizationId),
+            eq(gstPortalRecords.returnType, input.returnType),
+          ),
+        );
+      const replaced = before.filter((r) => bills.has(billKey(r.supplierGstin, r.invoiceNumber)));
+      if (replaced.length > 0) {
+        await tx.delete(gstPortalRecords).where(
+          and(
+            eq(gstPortalRecords.organizationId, organizationId),
+            inArray(
+              gstPortalRecords.id,
+              replaced.map((r) => r.id),
+            ),
+          ),
+        );
+      }
+
+      const records = await tx
+        .insert(gstPortalRecords)
+        .values(
+          [...bills.values()].map((rec) => {
+            const split = dec(rec.cgstAmount ?? 0).plus(rec.sgstAmount ?? 0).plus(rec.igstAmount ?? 0);
+            const totalTax = rec.totalTax === undefined ? split : dec(rec.totalTax);
+            return {
+              organizationId,
+              returnType: input.returnType,
+              filingPeriod: input.filingPeriod,
+              supplierGstin: rec.supplierGstin.trim().toUpperCase(),
+              supplierName: rec.supplierName || null,
+              invoiceNumber: rec.invoiceNumber.trim(),
+              invoiceDate: rec.invoiceDate,
+              taxableAmount: round2(rec.taxableAmount),
+              cgstAmount: round2(rec.cgstAmount ?? 0),
+              sgstAmount: round2(rec.sgstAmount ?? 0),
+              igstAmount: round2(rec.igstAmount ?? 0),
+              totalTax: round2(totalTax),
+              invoiceTotal: round2(
+                rec.invoiceTotal === undefined ? dec(rec.taxableAmount).plus(totalTax) : rec.invoiceTotal,
+              ),
+              rawData: rec,
+              createdBy: userId,
+            };
+          }),
+        )
+        .returning();
+
+      return { importedCount: records.length, replacedCount: replaced.length, records };
+    });
+  }
+
+  /** Takes away the pasted rows of one month, for a wrong paste. Your purchases stay as they are. */
+  async clearGstrPortal(
+    organizationId: string,
+    userId: string,
+    returnType: '2A' | '2B',
+    filingPeriod: string,
+  ) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const gone = await tx
+        .delete(gstPortalRecords)
+        .where(
+          and(
+            eq(gstPortalRecords.organizationId, organizationId),
+            eq(gstPortalRecords.returnType, returnType),
+            eq(gstPortalRecords.filingPeriod, filingPeriod),
+          ),
+        )
+        .returning({ id: gstPortalRecords.id });
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'gst.portal_rows_cleared',
+        entityType: 'gst_portal',
+        metadata: { returnType, filingPeriod, rows: gone.length },
+      });
+      return { clearedCount: gone.length };
     });
   }
 
@@ -407,17 +500,18 @@ export class ComplianceService {
           si.invoice_date::text AS invoice_date,
           si.due_date::text AS due_date,
           si.customer_name_snapshot AS customer_name,
-          si.customer_phone_snapshot AS customer_phone,
+          COALESCE(NULLIF(c.phone, ''), si.customer_phone_snapshot) AS customer_phone,
           c.email AS customer_email,
-          si.balance_due::numeric(14,2)::text AS balance_due
+          si.balance_due::numeric(14,2)::text AS balance_due,
+          si.currency_code
         FROM sales_invoices si
         LEFT JOIN customers c ON c.id = si.customer_id
         WHERE si.organization_id = ${organizationId}
           AND si.deleted_at IS NULL
           AND si.status IN ('finalized', 'partially_paid')
           AND si.balance_due > 0
-        ORDER BY si.due_date ASC NULLS LAST
-        LIMIT 50
+        ORDER BY si.due_date ASC NULLS LAST, si.invoice_date
+        LIMIT 1000
       `);
 
       return { rules, invoices: overdueInvoices.rows };

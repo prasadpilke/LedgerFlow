@@ -33,7 +33,7 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
       pinCode: '560001',
       country: 'India',
       gstRegistered: true,
-      gstin: '29ABCDE1234F1Z5',
+      gstin: '29ABCDE1234F1ZW',
       currency: 'INR',
       timezone: 'Asia/Kolkata',
       financialYearStartMonth: 4,
@@ -107,6 +107,7 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
       openingStock: 20,
       minStockLevel: 5,
       trackBatches: true,
+      openingExpiryDate: '2099-12-31',
     });
     expect(prodRes.status).toBe(201);
     productId = prodRes.body.data.id;
@@ -164,6 +165,7 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
       purchasePrice: 550,
       sellingPrice: 900,
       openingStock: 5,
+      openingExpiryDate: '2099-12-31',
     });
     expect(varRes.status).toBe(201);
 
@@ -277,7 +279,15 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
     });
     expect(srRes.status).toBe(201);
     const creditNote = srRes.body.data.creditNote;
-    expect(Number(creditNote.remainingAmount)).toBeGreaterThan(900);
+    // The note is taken off the unpaid bill at once
+    expect(Number(creditNote.totalAmount)).toBeGreaterThan(900);
+    expect(creditNote.status).toBe('applied');
+    expect(Number(creditNote.remainingAmount)).toBe(0);
+    const billAfter = await agent.get(`/api/v1/sales/invoices/${invId}`);
+    expect(Number(billAfter.body.data.invoice.balanceDue)).toBeCloseTo(
+      Number(partialInv.body.data.invoice.balanceDue) - Number(creditNote.totalAmount),
+      2,
+    );
 
     // Returning more than remaining (3 - 1 = 2) fails validation
     const invalidSr = await agent.post('/api/v1/sales-returns').send({
@@ -287,13 +297,12 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
     });
     expect(invalidSr.status).toBe(400);
 
-    // Apply credit note to the invoice
+    // Nothing is left on the note, so it cannot be used a second time
     const applyCn = await agent.post(`/api/v1/credit-notes/${creditNote.id}/apply`).send({
       salesInvoiceId: invId,
-      amount: Number(creditNote.remainingAmount),
+      amount: 1,
     });
-    expect(applyCn.status).toBe(200);
-    expect(applyCn.body.data.creditNote.status).toBe('applied');
+    expect(applyCn.status).toBeGreaterThanOrEqual(400);
   });
 
   it('5. Executes PO -> Partial GRN (weighted avg cost + damaged excluded) -> Bill -> Purchase Return & Debit Note', async () => {
@@ -351,12 +360,13 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
     expect(prRes.status).toBe(201);
     const dn = prRes.body.data.debitNote;
 
-    const applyDn = await agent.post(`/api/v1/debit-notes/${dn.id}/apply`).send({
-      purchaseId: billId,
-      amount: Number(dn.remainingAmount),
-    });
-    expect(applyDn.status).toBe(200);
-    expect(applyDn.body.data.debitNote.status).toBe('applied');
+    // The note is taken off the unpaid bill at once
+    expect(dn.status).toBe('applied');
+    const billAfter = await agent.get(`/api/v1/purchases/${billId}`);
+    expect(Number(billAfter.body.data.purchase.balanceDue)).toBeCloseTo(
+      Number(billDetail.body.data.purchase.balanceDue) - Number(dn.totalAmount),
+      2,
+    );
   });
 
   it('6. Supports Expenses, Notifications, CSV Import Preview+Commit, Ageing, Dashboard & Phase 2 Reports', async () => {
@@ -478,7 +488,7 @@ describe('LedgerFlow Phase 2 Operations Integration Suite', () => {
       pinCode: '560002',
       country: 'India',
       gstRegistered: true,
-      gstin: '29FGHIJ5678K1Z2',
+      gstin: '29FGHIJ5678K1ZX',
       currency: 'INR',
       timezone: 'Asia/Kolkata',
       financialYearStartMonth: 4,

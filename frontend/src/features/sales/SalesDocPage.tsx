@@ -1,38 +1,39 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  ArrowRightCircle,
-  Barcode,
-  FilePlus2,
-  Plus,
-  Printer,
-  ShoppingCart,
-  Trash2,
-} from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { Plus, Search } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   QuickAddCustomerModal,
   QuickAddProductModal,
   QuickAddWarehouseModal,
 } from '../../components/quick-add';
-import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader, Sheet, StatusBadge, Sums } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { ConfirmDialog } from '../../components/ui/Modal';
+import { MoreFields } from '../../components/ui/MoreFields';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { AccountChoice } from '../../components/PaymentFields';
+import { Choice } from '../../components/ui/Tabs';
+import { UnitChoice } from '../../components/UnitChoice';
+import { useRateCheck } from '../../components/useRateCheck';
+import { useCustomerRates } from '../../hooks/useCustomerRates';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { useCreateParam } from '../../hooks/useCreateParam';
 import {
   findSellableItem,
+  matchCode,
+  stockShortage,
   toSellableItems,
   useSellableItems,
   type SellableItem,
 } from '../../hooks/useSellableItems';
 import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { salesDocPermission } from '../../lib/salesDocAccess';
+import { salesDocName, salesDocStatus } from '../../lib/salesDocs';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
@@ -42,13 +43,12 @@ import { calcLine, canChargeGst } from '../../utils/billing';
 import {
   formatCurrency,
   formatDate,
-  formatNumber,
   formatSellingPrice,
-  hasSellingPrice,
   todayIso,
 } from '../../utils/format';
 import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { stockText } from '../../utils/stockUnits';
 import { assertQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 export type SalesDocMode =
@@ -65,45 +65,54 @@ const MODE_CONFIG: Record<
     subtitle: string;
     docTypeQuery: string;
     createLabel: string;
+    emptyTitle: string;
     emptyText: string;
   }
 > = {
   pos_bill: {
-    title: 'Counter POS',
-    subtitle: 'Fast single-screen retail billing with barcode lookup, instant tender toggle, and receipt print',
+    title: 'Counter sale',
+    subtitle: 'Tap or scan the items, take the payment, save the bill.',
     docTypeQuery: 'pos_bill',
-    createLabel: 'Complete & Print POS Bill',
-    emptyText: 'No Counter POS bills recorded yet.',
+    createLabel: 'Save bill',
+    emptyTitle: 'No counter bills yet',
+    emptyText: 'Every bill made at the counter is listed here.',
   },
   proforma: {
-    title: 'Proforma Bills',
-    subtitle: 'Pre-tax proforma quotes (no stock or GST impact) with 1-click Tax Invoice conversion',
+    title: 'Proforma invoices',
+    subtitle: 'An advance bill for the customer. Stock and GST are not touched until you turn it into an invoice.',
     docTypeQuery: 'proforma',
-    createLabel: 'New Proforma Bill',
-    emptyText: 'No Proforma Bills created yet.',
+    createLabel: 'New proforma invoice',
+    emptyTitle: 'No proforma invoices yet',
+    emptyText: 'Make one when a customer wants to see the bill before they pay.',
   },
   dispatch_challan: {
-    title: 'Dispatch Challans',
-    subtitle: 'Track goods dispatched on delivery/approval; deducts stock now and converts to invoice cleanly',
+    title: 'Delivery challans',
+    subtitle: 'Send goods now and bill later. Stock goes down today; turn the challan into an invoice when you are ready.',
     docTypeQuery: 'dispatch_challan',
-    createLabel: 'New Dispatch Challan',
-    emptyText: 'No Dispatch Challans recorded yet.',
+    createLabel: 'New delivery challan',
+    emptyTitle: 'No delivery challans yet',
+    emptyText: 'Make one when goods have to leave before the bill is ready.',
   },
   export: {
-    title: 'Export Billing',
-    subtitle: 'Export Tax & Export Proforma billing with foreign currency, LUT/Bond, Port Code & Shipping Bill',
+    title: 'Export invoices',
+    subtitle: 'Bills in another currency, with LUT, port code and shipping bill details.',
     docTypeQuery: 'export_tax',
-    createLabel: 'New Export Bill',
-    emptyText: 'No Export Bills created yet.',
+    createLabel: 'New export invoice',
+    emptyTitle: 'Nothing here yet',
+    emptyText: 'Make an export invoice when you sell to a customer in another country.',
   },
   sales_adjustment: {
-    title: 'Sales Adjustments',
-    subtitle: 'Upward price or tax adjustments linked to existing invoices updating party receivables',
+    title: 'Sales adjustments',
+    subtitle: 'Add to the amount of a bill you have already made. The customer then owes the extra.',
     docTypeQuery: 'sales_adjustment',
-    createLabel: 'New Sales Adjustment',
-    emptyText: 'No Sales Adjustments posted yet.',
+    createLabel: 'New sales adjustment',
+    emptyTitle: 'No sales adjustments yet',
+    emptyText: 'Make one when a finished bill was too low.',
   },
 };
+
+/** Product tiles shown at first, and added by every press of "Show more". */
+const TILES = 12;
 
 interface CartLine {
   key: string;
@@ -112,11 +121,17 @@ interface CartLine {
   name: string;
   sku: string;
   unit: string;
+  /** Sold in single pieces out of a full unit. */
+  loose: boolean;
   quantity: string;
   unitPrice: string;
   gst: GstChoice;
 }
 
+/**
+ * Counter sale, proforma, delivery challan, export bill and adjustment. They share one page, and the mode sets
+ * what differs.
+ */
 export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
   const cfg = MODE_CONFIG[mode];
   const { activeOrg, hasPermission } = useAuth();
@@ -137,19 +152,22 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
   const [search, setSearch] = useState('');
   const [exportSubFilter, setExportSubFilter] = useState<'export_tax' | 'export_proforma'>('export_tax');
   const [createOpen, setCreateOpen] = useState(mode === 'pos_bill');
+  const [deleting, setDeleting] = useState<SalesInvoice | null>(null);
 
   // Shared form state
   const [customerId, setCustomerId] = useState('');
-  const [walkInName, setWalkInName] = useState('Walk-in Customer');
+  const [walkInName, setWalkInName] = useState('Walk-in customer');
   const [invoiceDate, setInvoiceDate] = useState(todayIso());
   const [posTender, setPosTender] = useState<'cash' | 'upi' | 'card'>('cash');
+  const [posAccount, setPosAccount] = useState('');
   const [posSearch, setPosSearch] = useState('');
+  const [tileCount, setTileCount] = useState(TILES);
   const [notes, setNotes] = useState('');
 
   // Export fields
   const [exportType, setExportType] = useState<'export_tax' | 'export_proforma'>('export_tax');
   const [currencyCode, setCurrencyCode] = useState('USD');
-  const [exchangeRate, setExchangeRate] = useState('84.50');
+  const [exchangeRate, setExchangeRate] = useState('');
   const [lutBondNumber, setLutBondNumber] = useState('');
   const [portCode, setPortCode] = useState('');
   const [shippingBillNumber, setShippingBillNumber] = useState('');
@@ -157,6 +175,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
 
   // Adjustment link
   const [parentInvoiceId, setParentInvoiceId] = useState('');
+  const [askLut, setAskLut] = useState(false);
 
   const [lines, setLines] = useState<CartLine[]>([]);
 
@@ -179,39 +198,53 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
     useWarehouseChoice('sell');
   const { items: sellable, isLoading: sellableLoading } = useSellableItems(warehouseId);
 
+  const rateOf = useCustomerRates(
+    customerId,
+    useCallback(
+      (newRate) =>
+        setLines((prev) =>
+          prev.map((l) => {
+            const item = sellable.find((s) => s.key === l.key);
+            return item ? { ...l, unitPrice: newRate(item, l.loose, l.unitPrice) } : l;
+          }),
+        ),
+      [sellable],
+    ),
+  );
+  const { checkRates, freeItemsDialog } = useRateCheck();
+
   const customersQ = useQuery({
     queryKey: ['customers-doc-builder', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100&status=active'),
+    queryFn: () => apiClient.getAll<Customer>('/customers?status=active'),
   });
 
   const invoicesLookupQ = useQuery({
     queryKey: ['invoices-adj-lookup', activeOrg?.organizationId],
     queryFn: () =>
-      apiClient.get<PaginatedData<SalesInvoice>>('/sales/invoices?limit=50&docType=tax_invoice&status=finalized'),
+      apiClient.getAll<SalesInvoice>('/sales/invoices?docType=tax_invoice'),
     enabled: mode === 'sales_adjustment',
   });
 
+  const finishedInvoices = (invoicesLookupQ.data?.items ?? []).filter((i) =>
+    ['finalized', 'partially_paid', 'paid'].includes(i.status),
+  );
   const customersList = mergeCreated(customersQ.data?.items, extraCustomers);
 
   const canAddCustomer = hasPermission('customers:create');
   const canAddProduct = hasPermission('products:create');
   const canAddWarehouse = hasPermission('warehouses:create');
-  const filteredPosProducts = useMemo(() => {
-    const q = posSearch.trim().toLowerCase();
-    if (!q) return sellable.slice(0, 12);
-    return sellable
-      .filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          p.sku.toLowerCase().includes(q) ||
-          (p.barcode && p.barcode.toLowerCase().includes(q)),
-      )
-      .slice(0, 12);
+  const matching = useMemo(() => {
+    const words = posSearch.trim().toLowerCase().split(/\s+/);
+    return sellable.filter((p) => {
+      const text = [p.name, p.sku, p.barcode, p.looseBarcode].join(' ').toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
   }, [sellable, posSearch]);
+  const tiles = matching.slice(0, tileCount);
 
-  const addItemToCart = (item: SellableItem) => {
+  const addItemToCart = (item: SellableItem, loose = false) => {
     setLines((prev) => {
-      const idx = prev.findIndex((l) => l.key === item.key);
+      const idx = prev.findIndex((l) => l.key === item.key && l.loose === loose);
       if (idx >= 0) {
         return prev.map((l, i) =>
           i === idx ? { ...l, quantity: String(Number(l.quantity) + 1) } : l,
@@ -225,9 +258,9 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
           variantId: item.variantId,
           name: item.name,
           sku: item.sku,
-          unit: item.unit,
+          loose,
           quantity: '1',
-          unitPrice: hasSellingPrice(item.sellingPrice) ? String(Number(item.sellingPrice)) : '',
+          ...rateOf(item, loose),
           gst: toGstChoice(item),
         },
       ];
@@ -237,18 +270,30 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
   const updateLine = (idx: number, patch: Partial<CartLine>) =>
     setLines((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
 
-  const scanCode = async () => {
+  const searchFor = (text: string) => {
+    setPosSearch(text);
+    setTileCount(TILES);
+  };
+
+  /** Enter in the search box: a scanned code, or the only product with that name. */
+  const pickSearched = async () => {
     const code = posSearch.trim();
     if (!code) return;
     try {
-      const item =
-        filteredPosProducts.length === 1
-          ? filteredPosProducts[0]
-          : await findSellableItem(code, warehouseId, sellable);
-      addItemToCart(item);
-      setPosSearch('');
+      const exact = matchCode(code, sellable);
+      if (!exact && matching.length > 1) {
+        showToast('info', `${matching.length} products match`, 'Tap the right one.');
+        return;
+      }
+      const { item, loose } =
+        exact ??
+        (matching.length === 1
+          ? { item: matching[0], loose: false }
+          : await findSellableItem(code, warehouseId, sellable));
+      addItemToCart(item, loose);
+      searchFor('');
     } catch (err) {
-      showToast('error', 'Product not found', apiErrorMessage(err));
+      showToast('error', 'No such product', apiErrorMessage(err));
     }
   };
 
@@ -258,24 +303,24 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
     if (problem) return problem;
     const stocked = sellable.find((s) => s.key === l.key);
     if (sellableLoading || !selectedWarehouse) return null;
-    if (!stocked) return `Not stocked in ${selectedWarehouse.name}`;
-    return Number(l.quantity) > Number(stocked.stock)
-      ? `Only ${formatNumber(stocked.stock, 3)} ${l.unit} available`
-      : null;
+    if (!stocked) return `Not kept in ${selectedWarehouse.name}`;
+    return stockShortage(stocked, lines);
   };
 
   // Mirrors the server: no GST without a GSTIN, and export bills are zero-rated.
   const gstEnabled = canChargeGst(activeOrg) && mode !== 'export';
 
-  const cartEstimatedTotal = useMemo(() => {
-    return lines.reduce(
-      (sum, l) =>
-        sum + calcLine({ ...l, taxRate: l.gst.taxRate, gstEnabled }).total.toNumber(),
-      0,
-    );
+  const cart = useMemo(() => {
+    const sums = lines.map((l) => calcLine({ ...l, taxRate: l.gst.taxRate, gstEnabled }));
+    const add = (part: 'taxable' | 'tax' | 'total') => sums.reduce((sum, l) => sum + l[part].toNumber(), 0);
+    return { items: add('taxable'), gst: add('tax'), total: add('total') };
   }, [lines, gstEnabled]);
+  // The same key for the same items, so a second press never makes a second bill.
+  const saveKey = useMemo(() => `sales-${mode}-${Date.now()}-${Math.random()}`, [lines, mode]);
 
   useCreateParam(() => setCreateOpen(true));
+
+  const save = () => checkRates(lines, () => createMutation.mutate());
 
   const createMutation = useMutation({
     mutationFn: async () => {
@@ -292,12 +337,13 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       return apiClient.post<{ invoice: SalesInvoice }>('/sales/invoices', {
         docType: targetDocType,
         customerId: customerId || null,
-        walkInCustomerName: walkInName || 'Walk-in Customer',
+        walkInCustomerName: walkInName || 'Walk-in customer',
         warehouseId: warehouseId || undefined,
-        invoiceDate,
+        // The counter page can stay open overnight.
+        invoiceDate: mode === 'pos_bill' ? todayIso() : invoiceDate,
         notes: notes || undefined,
         currencyCode: mode === 'export' ? currencyCode : undefined,
-        exchangeRate: mode === 'export' ? Number(exchangeRate) : undefined,
+        exchangeRate: mode === 'export' ? (currencyCode === 'INR' ? 1 : Number(exchangeRate)) : undefined,
         lutBondNumber: mode === 'export' ? lutBondNumber || undefined : undefined,
         portCode: mode === 'export' ? portCode || undefined : undefined,
         shippingBillNumber: mode === 'export' ? shippingBillNumber || undefined : undefined,
@@ -305,27 +351,33 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
         parentInvoiceId: mode === 'sales_adjustment' && parentInvoiceId ? parentInvoiceId : undefined,
         finalizeImmediately: shouldFinalize,
         initialPayment:
-          mode === 'pos_bill' && cartEstimatedTotal > 0
+          mode === 'pos_bill' && cart.total > 0
             ? {
                 // No amount: the server settles its own total in full.
                 paymentMethod: posTender,
+                bankAccountId: posAccount || undefined,
               }
             : undefined,
         items: lines.map((l) => ({
           productId: l.productId,
           variantId: l.variantId,
           quantity: Number(l.quantity),
+          loose: l.loose,
           unitPrice: Number(l.unitPrice || 0),
           gstType: l.gst.gstType,
           taxRate: Number(l.gst.taxRate),
         })),
-        idempotencyKey: `sales-${mode}-${Date.now()}`,
+        idempotencyKey: saveKey,
       });
     },
     onSuccess: (res) => {
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
-      showToast('success', `${res.invoice.invoiceNumber} created`);
+      showToast('success', `${res.invoice.invoiceNumber} saved`);
       setLines([]);
+      setCustomerId('');
+      setWalkInName('Walk-in customer');
+      setNotes('');
+      setParentInvoiceId('');
       if (mode !== 'pos_bill') {
         setCreateOpen(false);
       } else {
@@ -333,7 +385,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       }
     },
     onError: (err) => {
-      showToast('error', 'Failed', apiErrorMessage(err));
+      showToast('error', 'It was not saved', apiErrorMessage(err));
     },
   });
 
@@ -341,11 +393,11 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
     mutationFn: (id: string) => apiClient.post<{ invoice: SalesInvoice }>(`/sales/invoices/${id}/convert`, {}),
     onSuccess: (res) => {
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
-      showToast('success', `Converted to ${res.invoice.invoiceNumber}`);
+      showToast('success', `Invoice ${res.invoice.invoiceNumber} is ready`);
       navigate(`/sales/invoices/${res.invoice.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Conversion failed', apiErrorMessage(err));
+      showToast('error', 'The invoice was not made', apiErrorMessage(err));
     },
   });
 
@@ -354,101 +406,254 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       apiClient.post('/trash/delete', { entityType: 'sales_invoice', entityId: id }),
     onSuccess: () => {
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Moved to Trash & Recovery');
+      showToast('success', 'Moved to the trash');
+      setDeleting(null);
     },
     onError: (err) => {
-      showToast('error', 'Delete failed', apiErrorMessage(err));
+      showToast('error', 'It was not moved to the trash', apiErrorMessage(err));
     },
   });
 
   const columns: ColumnDef<SalesInvoice>[] = [
     {
-      key: 'invoiceNumber',
-      header: 'Doc #',
+      key: 'customerNameSnapshot',
+      header: 'Customer',
       render: (d) => (
-        <Link to={`/sales/invoices/${d.id}`} className="font-semibold text-brand hover:underline">
-          {d.invoiceNumber}
-        </Link>
+        <>
+          <Link to={`/sales/invoices/${d.id}`} className="font-semibold text-brand hover:underline">
+            {d.customerNameSnapshot}
+          </Link>
+          <span className="block text-ink-secondary">{d.invoiceNumber}</span>
+        </>
       ),
     },
     { key: 'invoiceDate', header: 'Date', render: (d) => formatDate(d.invoiceDate) },
-    { key: 'customerNameSnapshot', header: 'Customer / Party', render: (d) => d.customerNameSnapshot },
-    {
-      key: 'status',
-      header: 'Status',
-      render: (d) => <StatusBadge status={d.status} />,
-    },
     {
       key: 'grandTotal',
       header: 'Total',
       align: 'right',
-      render: (d) => (
-        <span className="font-medium">
-          {formatCurrency(d.grandTotal, d.currencyCode || orgCurrency)}
-        </span>
-      ),
+      render: (d) => formatCurrency(d.grandTotal, d.currencyCode || orgCurrency),
     },
+    { key: 'status', header: 'Status', render: (d) => <StatusBadge status={salesDocStatus(d)} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (d) => (
-        <div className="inline-flex items-center gap-1.5">
-          <Link
-            to={`/sales/invoices/${d.id}`}
-            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-line hover:bg-surface-subtle text-ink"
-          >
-            <Printer className="h-3.5 w-3.5" />
-            View / Print
-          </Link>
+        <RowActions>
+          {(mode === 'proforma' || mode === 'dispatch_challan' || mode === 'export') &&
+            d.status !== 'converted' &&
+            d.status !== 'cancelled' &&
+            d.docType !== 'export_tax' &&
+            hasPermission('invoices:create') && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => convertMutation.mutate(d.id)}
+                isLoading={convertMutation.isPending && convertMutation.variables === d.id}
+                disabled={convertMutation.isPending}
+              >
+                Make the invoice
+              </Button>
+            )}
           <WhatsAppShareButton
             compact
             variant="ghost"
             documentType="INVOICE"
             documentId={d.id}
             documentNumber={d.invoiceNumber}
-            documentLabel={
-              mode === 'proforma'
-                ? 'Proforma Bill'
-                : mode === 'pos_bill'
-                  ? 'POS Receipt'
-                  : mode === 'dispatch_challan'
-                    ? 'Dispatch Challan'
-                    : 'Invoice'
-            }
+            documentLabel={salesDocName(d.docType)}
             customerName={d.customerNameSnapshot}
             customerPhone={d.customerPhoneSnapshot}
             totalAmount={d.grandTotal}
             balanceDue={d.balanceDue}
             currency={d.currencyCode || orgCurrency}
           />
-          {(mode === 'proforma' || mode === 'dispatch_challan' || mode === 'export') &&
-            d.status !== 'converted' &&
-            d.docType !== 'export_tax' &&
-            hasPermission('invoices:create') && (
-              <Button
-                size="sm"
-                onClick={() => convertMutation.mutate(d.id)}
-                isLoading={convertMutation.isPending}
-              >
-                <ArrowRightCircle className="h-3.5 w-3.5" />
-                Convert to Invoice
-              </Button>
-            )}
-          {hasPermission(salesDocPermission(d.docType, 'delete')) && (
-            <button
-              type="button"
-              onClick={() => deleteMutation.mutate(d.id)}
-              title="Move to Trash"
-              className="p-1.5 rounded text-ink-secondary hover:text-red-600 hover:bg-surface-subtle"
+          {['draft', 'cancelled'].includes(d.status) && hasPermission(salesDocPermission(d.docType, 'delete')) && (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Delete ${d.invoiceNumber}`}
+              onClick={() => setDeleting(d)}
             >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+              Delete
+            </Button>
           )}
-        </div>
+        </RowActions>
       ),
     },
   ];
+
+  /** Boxes to pieces, or back. When the other unit is already on the bill, both lines become one. */
+  const changeUnit = (idx: number, key: string, loose: boolean) => {
+    const item = sellable.find((s) => s.key === key);
+    if (!item) return;
+    setLines((prev) => {
+      const other = prev.findIndex((l) => l.key === key && l.loose === loose);
+      if (other < 0) return prev.map((l, i) => (i === idx ? { ...l, loose, ...rateOf(item, loose) } : l));
+      const quantity = String(Number(prev[other].quantity || 0) + Number(prev[idx].quantity || 0));
+      return prev.map((l, i) => (i === other ? { ...l, quantity } : l)).filter((_, i) => i !== idx);
+    });
+  };
+
+  const removeLine = (idx: number) => setLines((prev) => prev.filter((_, i) => i !== idx));
+  const lineTotal = (l: CartLine) => calcLine({ ...l, taxRate: l.gst.taxRate, gstEnabled }).total.toFixed(2);
+  const formCurrency = mode === 'export' ? currencyCode : orgCurrency;
+
+  const lineColumns: ColumnDef<{ line: CartLine; idx: number }>[] = [
+    {
+      key: 'name',
+      header: 'Item',
+      render: ({ line }) => {
+        // Papers that move no stock may ask for more than there is.
+        const movesStock = mode === 'dispatch_challan' || (mode === 'export' && exportType === 'export_tax');
+        const problem = movesStock ? lineProblem(line) : quantityProblem(line.quantity, line.unit);
+        return (
+          <div className="whitespace-normal min-w-[9rem]">
+            <span className="font-semibold">{line.name}</span>
+            <span className={`block text-xs ${problem ? 'text-status-errorText' : 'text-ink-secondary'}`}>
+              {problem ?? line.sku}
+            </span>
+          </div>
+        );
+      },
+    },
+    {
+      key: 'quantity',
+      header: 'Quantity',
+      render: ({ line, idx }) => (
+        <div className="w-24">
+          <Input
+            {...quantityInputProps(line.unit)}
+            aria-label={`Quantity for ${line.name}`}
+            value={line.quantity}
+            onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+          />
+          <UnitChoice
+            item={sellable.find((s) => s.key === line.key)}
+            unit={line.unit}
+            loose={line.loose}
+            itemLabel={line.name}
+            onChange={(loose) => changeUnit(idx, line.key, loose)}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'unitPrice',
+      header: 'Rate',
+      render: ({ line, idx }) => (
+        <div className="w-28">
+          <Input
+            type="number"
+            min="0"
+            step="0.01"
+            aria-label={`Rate for ${line.name}`}
+            value={line.unitPrice}
+            onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+          />
+        </div>
+      ),
+    },
+    ...(gstEnabled
+      ? [
+          {
+            key: 'gst',
+            header: 'GST',
+            render: ({ line, idx }: { line: CartLine; idx: number }) => (
+              <div className="w-36 max-w-full">
+                <GstSelect
+                  aria-label={`GST for ${line.name}`}
+                  value={line.gst}
+                  onChange={(gst) => updateLine(idx, { gst })}
+                />
+              </div>
+            ),
+          },
+        ]
+      : []),
+    {
+      key: 'total',
+      header: 'Total',
+      align: 'right',
+      render: ({ line }) => <span className="font-semibold">{formatCurrency(lineTotal(line), formCurrency)}</span>,
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: ({ line, idx }) => (
+        <RowActions>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label={`Remove ${line.name}`}
+            onClick={() => removeLine(idx)}
+          >
+            Remove
+          </Button>
+        </RowActions>
+      ),
+    },
+  ];
+
+  const openNewProduct = () => {
+    setProdInitialName(posSearch.trim());
+    setProdQuickOpen(true);
+  };
+
+  const warehouseSelect = (label: string) => (
+    <Select
+      label={label}
+      value={warehouseId}
+      onChange={(e) => setWarehouseId(e.target.value)}
+      addNewLabel="New warehouse"
+      onAddNew={
+        canAddWarehouse
+          ? (q) => {
+              setWhInitialName(q);
+              setWhQuickOpen(true);
+            }
+          : undefined
+      }
+    >
+      {warehouses.map((w) => (
+        <option key={w.id} value={w.id}>
+          {warehouseLabel(w)}
+        </option>
+      ))}
+    </Select>
+  );
+
+  const customerFields = (label: string, addNewLabel: string) => (
+    <>
+      <Select
+        label={label}
+        value={customerId}
+        onChange={(e) => setCustomerId(e.target.value)}
+        addNewLabel={addNewLabel}
+        onAddNew={
+          canAddCustomer
+            ? (q) => {
+                setCustInitialName(q);
+                setCustQuickOpen(true);
+              }
+            : undefined
+        }
+      >
+        <option value="">Not in my list</option>
+        {customersList.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.name}
+          </option>
+        ))}
+      </Select>
+      {!customerId && (
+        <Input label="Name on the bill" value={walkInName} onChange={(e) => setWalkInName(e.target.value)} />
+      )}
+    </>
+  );
 
   return (
     <div className="space-y-5">
@@ -459,7 +664,7 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
           mode !== 'pos_bill' &&
           hasPermission(salesDocPermission(cfg.docTypeQuery, 'create')) && (
             <Button onClick={() => setCreateOpen(true)}>
-              <FilePlus2 className="h-4 w-4" />
+              <Plus className="h-4 w-4" />
               {cfg.createLabel}
             </Button>
           )
@@ -467,485 +672,444 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
       />
 
       {mode === 'pos_bill' && hasPermission('pos:create') && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Left Quick Product Picker */}
-          <Card className="lg:col-span-7 p-4 space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 min-w-[200px]">
-                <Barcode className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  value={posSearch}
-                  onChange={(e) => setPosSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void scanCode();
-                  }}
-                  placeholder="Scan barcode or search product / SKU..."
-                  className="w-full h-10 pl-9 pr-3 text-sm rounded-md border border-line bg-surface text-ink"
-                />
-              </div>
-              <Select
-                size="sm"
-                searchable={false}
-                value={warehouseId}
-                onChange={(e) => setWarehouseId(e.target.value)}
-                aria-label="POS Warehouse"
-                addNewLabel="Add New Warehouse"
-                onAddNew={
-                  canAddWarehouse
-                    ? (q) => {
-                        setWhInitialName(q);
-                        setWhQuickOpen(true);
-                      }
-                    : undefined
-                }
-              >
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {warehouseLabel(w)}
-                  </option>
-                ))}
-              </Select>
-              {canAddProduct && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    setProdInitialName(posSearch.trim());
-                    setProdQuickOpen(true);
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          <Sheet title="1. Tap the items" className="lg:col-span-7">
+            <div className="p-4 space-y-4">
+              <div className="flex flex-wrap items-end gap-3">
+                <form
+                  className="w-full sm:w-auto sm:flex-1 sm:min-w-[16rem]"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void pickSearched();
                   }}
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  {posSearch.trim() ? `Add "${posSearch.trim()}"` : 'Add Product'}
-                </Button>
-              )}
-            </div>
+                  <label htmlFor="counter-search" className="mb-1 block text-sm font-semibold text-ink">
+                    Search products
+                  </label>
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-accent-ink"
+                      strokeWidth={2}
+                    />
+                    <input
+                      id="counter-search"
+                      type="search"
+                      autoFocus
+                      autoComplete="off"
+                      placeholder="Name, item code or barcode"
+                      value={posSearch}
+                      onChange={(e) => searchFor(e.target.value)}
+                      className="h-12 w-full rounded-md border-2 border-line-strong bg-surface pl-11 pr-3 text-base text-ink placeholder:text-ink-muted focus:border-brand focus:outline-none focus:ring-[3px] focus:ring-brand/25"
+                    />
+                  </div>
+                </form>
+                <div className="w-full sm:w-52">{warehouseSelect('Selling from')}</div>
+              </div>
 
-            {filteredPosProducts.length === 0 ? (
-              <div className="py-8 text-center border border-dashed border-line rounded-lg space-y-2">
-                <p className="text-xs text-ink-secondary">
+              {tiles.length === 0 ? (
+                <p className="py-6 text-center text-sm text-ink-secondary">
                   {sellableLoading
-                    ? 'Loading products...'
+                    ? 'Getting your products'
                     : posSearch.trim()
-                      ? `No products in ${selectedWarehouse?.name ?? 'this warehouse'} match "${posSearch.trim()}".`
-                      : `No products are stocked in ${selectedWarehouse?.name ?? 'this warehouse'} yet.`}
+                      ? `Nothing in ${selectedWarehouse?.name ?? 'this place'} is called "${posSearch.trim()}".`
+                      : `${selectedWarehouse?.name ?? 'This place'} has no products yet.`}
+                </p>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2">
+                  {tiles.map((p) => (
+                    <button
+                      key={p.key}
+                      type="button"
+                      onClick={() => addItemToCart(p)}
+                      className="p-3 flex flex-col text-left rounded-md border border-line bg-surface hover:border-brand hover:bg-surface-subtle transition-colors"
+                    >
+                      <span className="text-sm font-semibold text-ink line-clamp-2">{p.name}</span>
+                      <span className="text-xs text-ink-secondary">{p.sku}</span>
+                      <span className="mt-auto pt-2 text-base font-semibold text-ink">
+                        {formatSellingPrice(p.sellingPrice, orgCurrency)}
+                      </span>
+                      <span className={`text-xs ${p.isService || Number(p.stock) > 0 ? 'text-ink-secondary' : 'text-status-errorText'}`}>
+                        {p.isService ? 'Service' : Number(p.stock) > 0 ? `${stockText(p.stock, p)} left` : 'Out of stock'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm text-ink-secondary">
+                  {tiles.length > 0 && `${tiles.length} of ${matching.length} products`}
+                  {matching.length > tiles.length && (
+                    <button
+                      type="button"
+                      onClick={() => setTileCount((n) => n + TILES)}
+                      className="ml-2 font-semibold text-brand hover:underline underline-offset-4"
+                    >
+                      Show more
+                    </button>
+                  )}
                 </p>
                 {canAddProduct && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => {
-                      setProdInitialName(posSearch.trim());
-                      setProdQuickOpen(true);
-                    }}
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    {posSearch.trim()
-                      ? `Add "${posSearch.trim()}" as new product`
-                      : 'Add New Product'}
+                  <Button type="button" size="sm" variant="ghost" onClick={openNewProduct}>
+                    {posSearch.trim() ? `Add "${posSearch.trim()}" as a new product` : 'New product'}
                   </Button>
                 )}
               </div>
-            ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {filteredPosProducts.map((p) => (
-                  <button
-                    key={p.key}
-                    type="button"
-                    onClick={() => addItemToCart(p)}
-                    className="text-left p-3 rounded-lg border border-line bg-surface hover:border-brand hover:bg-surface-subtle transition-colors"
-                  >
-                    <div className="font-medium text-sm text-ink truncate">{p.name}</div>
-                    <div className="text-xs text-ink-secondary">{p.sku}</div>
-                    <div className="mt-1.5 flex items-center justify-between text-xs font-semibold text-brand">
-                      <span>{formatSellingPrice(p.sellingPrice, orgCurrency)}</span>
-                      <Badge variant="neutral">
-                        Stock: {formatNumber(p.stock, 3)} {p.unit}
-                      </Badge>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </Card>
+            </div>
+          </Sheet>
 
-          {/* Right Cart & Payment */}
-          <Card className="lg:col-span-5 p-4 flex flex-col justify-between space-y-4">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between border-b border-line pb-2">
-                <h2 className="text-sm font-semibold text-ink flex items-center gap-2">
-                  <ShoppingCart className="h-4 w-4 text-brand" />
-                  Current Counter Cart ({lines.length})
-                </h2>
-                {lines.length > 0 && (
-                  <button type="button" onClick={() => setLines([])} className="text-xs text-red-600 hover:underline">
-                    Clear Cart
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <Select
-                  label="Buyer (Optional)"
-                  size="sm"
-                  value={customerId}
-                  onChange={(e) => setCustomerId(e.target.value)}
-                  addNewLabel="Add New Buyer"
-                  onAddNew={
-                    canAddCustomer
-                      ? (q) => {
-                          setCustInitialName(q);
-                          setCustQuickOpen(true);
-                        }
-                      : undefined
-                  }
+          <Sheet
+            title="2. The bill"
+            className="lg:col-span-5"
+            action={
+              lines.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setLines([])}
+                  className="text-sm font-semibold underline underline-offset-4"
                 >
-                  <option value="">Walk-in Customer</option>
-                  {customersList.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </Select>
-                {!customerId && (
-                  <Input
-                    label="Walk-in Name"
-                    value={walkInName}
-                    onChange={(e) => setWalkInName(e.target.value)}
-                  />
-                )}
-              </div>
+                  Start again
+                </button>
+              )
+            }
+          >
+            <div className="p-4 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{customerFields('Buyer', 'New buyer')}</div>
 
-              {lines.length > 0 && (
-                <div className="flex items-center gap-2 text-[11px] font-semibold text-ink-secondary border-b border-line pb-1.5">
-                  <span className="flex-1">Item</span>
-                  <span className="w-16 text-right">Qty</span>
-                  <span className="w-24 text-right">Rate (₹)</span>
-                  <span className="w-[22px]" />
+              {lines.length === 0 ? (
+                <p className="py-6 text-center text-sm text-ink-secondary border-y border-line">
+                  Tap an item, or scan its barcode, to put it on the bill.
+                </p>
+              ) : (
+                <div>
+                  <div className="flex items-center gap-2 pb-1.5 text-sm font-semibold text-ink border-b border-line">
+                    <span className="flex-1">Item</span>
+                    <span className="w-24 text-right">Qty</span>
+                    <span className="w-28 text-right">Rate (₹)</span>
+                  </div>
+                  <div className="divide-y divide-line max-h-80 overflow-y-auto">
+                    {lines.map((l, idx) => {
+                      const problem = lineProblem(l);
+                      return (
+                        <div key={`${l.key}:${l.loose}`} className="py-2.5 flex items-start gap-2">
+                          <div className="flex-1 min-w-0 text-sm">
+                            <p className="font-semibold text-ink break-words">{l.name}</p>
+                            {problem && <p className="text-xs text-status-errorText">{problem}</p>}
+                            <button
+                              type="button"
+                              aria-label={`Remove ${l.name}`}
+                              onClick={() => removeLine(idx)}
+                              className="text-brand hover:underline underline-offset-4"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                          <div className="w-24">
+                            <Input
+                              {...quantityInputProps(l.unit)}
+                              aria-label={`Quantity for ${l.name}`}
+                              className="text-right"
+                              value={l.quantity}
+                              onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+                            />
+                            <UnitChoice
+                              item={sellable.find((s) => s.key === l.key)}
+                              unit={l.unit}
+                              loose={l.loose}
+                              itemLabel={l.name}
+                              onChange={(loose) => changeUnit(idx, l.key, loose)}
+                            />
+                          </div>
+                          <div className="w-28">
+                            <Input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              aria-label={`Rate for ${l.name}`}
+                              className="text-right"
+                              value={l.unitPrice}
+                              onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
-              <div className="divide-y divide-line max-h-60 overflow-y-auto">
-                {lines.length === 0 ? (
-                  <p className="text-xs text-ink-secondary py-6 text-center">
-                    Click products on the left or scan a barcode to add items.
-                  </p>
-                ) : (
-                  lines.map((l, idx) => {
-                    const problem = lineProblem(l);
-                    return (
-                      <div key={l.key} className="py-2 flex items-center gap-2 text-xs">
-                        <div className="flex-1 min-w-0">
-                          <div className="font-medium text-ink truncate">{l.name}</div>
-                          {problem ? (
-                            <div className="text-[11px] text-status-errorText">{problem}</div>
-                          ) : (
-                            <div className="text-[11px] text-ink-muted">
-                              {l.sku} · {l.unit}
-                            </div>
-                          )}
-                        </div>
-                        <input
-                          {...quantityInputProps(l.unit)}
-                          aria-label={`Quantity for ${l.name}`}
-                          value={l.quantity}
-                          onChange={(e) => updateLine(idx, { quantity: e.target.value })}
-                          className="w-16 h-8 px-2 rounded border border-line bg-surface text-ink text-right"
-                        />
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          placeholder="Rate"
-                          aria-label={`Rate for ${l.name}`}
-                          value={l.unitPrice}
-                          onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
-                          className="w-24 h-8 px-2 rounded border border-line bg-surface text-ink text-right"
-                        />
-                        <button
-                          type="button"
-                          aria-label={`Remove ${l.name}`}
-                          onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                          className="p-1 text-ink-muted hover:text-red-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
 
-            <div className="space-y-3 border-t border-line pt-3">
-              <div className="flex items-center justify-between text-base font-semibold text-ink">
-                <span>Payable Total</span>
-                <span>{formatCurrency(cartEstimatedTotal, orgCurrency)}</span>
+              <div className="pt-3 border-t border-line space-y-3">
+                {gstEnabled && (
+                  <div className="space-y-1 text-sm text-ink-secondary">
+                    <p className="flex justify-between gap-3">
+                      <span>Items</span>
+                      <span>{formatCurrency(cart.items, orgCurrency)}</span>
+                    </p>
+                    <p className="flex justify-between gap-3">
+                      <span>GST</span>
+                      <span>{formatCurrency(cart.gst, orgCurrency)}</span>
+                    </p>
+                  </div>
+                )}
+                <p className="flex items-baseline justify-between gap-3">
+                  <span className="text-base font-semibold text-ink">To pay</span>
+                  <span className="font-display text-2xl font-bold text-ink">{formatCurrency(cart.total, orgCurrency)}</span>
+                </p>
+                <Choice
+                  label="Paid by"
+                  options={[
+                    { id: 'cash', label: 'Cash' },
+                    { id: 'upi', label: 'UPI' },
+                    { id: 'card', label: 'Card' },
+                  ]}
+                  value={posTender}
+                  onChange={(tender) => {
+                    setPosTender(tender);
+                    setPosAccount('');
+                  }}
+                />
+                <AccountChoice method={posTender} moneyIn value={posAccount} onChange={setPosAccount} />
+                <Button
+                  className="w-full"
+                  disabled={lines.length === 0}
+                  isLoading={createMutation.isPending}
+                  onClick={save}
+                >
+                  {cfg.createLabel}
+                </Button>
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                {(['cash', 'upi', 'card'] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setPosTender(t)}
-                    className={`h-9 rounded-md border text-xs font-semibold uppercase transition-colors ${
-                      posTender === t
-                        ? 'bg-brand text-white border-brand'
-                        : 'bg-surface border-line text-ink hover:bg-surface-subtle'
-                    }`}
-                  >
-                    {t}
-                  </button>
-                ))}
-              </div>
-              <Button
-                className="w-full"
-                disabled={lines.length === 0}
-                isLoading={createMutation.isPending}
-                onClick={() => createMutation.mutate()}
-              >
-                {cfg.createLabel}
-              </Button>
             </div>
-          </Card>
+          </Sheet>
         </div>
       )}
 
+      {mode === 'pos_bill' && <h2 className="text-lg font-bold text-ink">Earlier counter bills</h2>}
       <DataTable
         columns={columns}
         data={docsQ.data?.items ?? []}
         rowKey={(d) => d.id}
         isLoading={docsQ.isLoading}
+        error={docsQ.isError ? apiErrorMessage(docsQ.error) : null}
         search={search}
         onSearchChange={(v) => {
           setSearch(v);
           setPage(1);
         }}
-        searchPlaceholder="Search document # or party..."
+        searchPlaceholder="Search customer or number"
         pagination={docsQ.data?.pagination}
         onPageChange={setPage}
-        emptyMessage={cfg.emptyText}
+        emptyTitle={search ? 'Nothing found' : cfg.emptyTitle}
+        emptyMessage={search ? 'Try another name or number.' : cfg.emptyText}
         filters={
           mode === 'export' ? (
-            <div className="w-48">
+            <div className="w-52">
               <Select
                 size="sm"
                 searchable={false}
+                aria-label="Kind"
                 value={exportSubFilter}
-                onChange={(e) => setExportSubFilter(e.target.value as 'export_tax' | 'export_proforma')}
+                onChange={(e) => {
+                  setExportSubFilter(e.target.value as 'export_tax' | 'export_proforma');
+                  setPage(1);
+                }}
               >
-                <option value="export_tax">Export Tax Bills</option>
-                <option value="export_proforma">Export Proforma</option>
+                <option value="export_tax">Export invoices</option>
+                <option value="export_proforma">Export proforma invoices</option>
               </Select>
             </div>
           ) : undefined
         }
       />
 
+      {freeItemsDialog}
+      <ConfirmDialog
+        open={askLut}
+        onClose={() => setAskLut(false)}
+        onConfirm={() => {
+          setAskLut(false);
+          save();
+        }}
+        title="Save without an LUT?"
+        message="No GST is charged on this bill. For that you need a letter of undertaking (LUT) or a bond. Its number goes under LUT, port and shipping bill."
+        confirmLabel="Save without it"
+        variant="primary"
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onClose={() => setDeleting(null)}
+        onConfirm={() => deleting && deleteMutation.mutate(deleting.id)}
+        title={`Move ${deleting?.invoiceNumber ?? 'it'} to the trash?`}
+        message="It can be brought back from Trash in Setup. Stock and payments stay as they are, so if the sale did not happen, open the bill and cancel it instead."
+        confirmLabel="Move to trash"
+        isLoading={deleteMutation.isPending}
+      />
+
       {mode !== 'pos_bill' && (
-          <Modal
+        <Slip
           open={createOpen}
           onClose={() => setCreateOpen(false)}
           title={cfg.createLabel}
-          maxWidth="max-w-3xl"
+          hint={cfg.subtitle}
+          width="full"
+          facts={[
+            { label: 'Customer', value: customersList.find((c) => c.id === customerId)?.name ?? walkInName },
+            { label: 'Date', value: formatDate(invoiceDate) },
+            { label: 'Products', value: lines.length },
+            { label: gstEnabled ? 'Total with GST' : 'Total', value: formatCurrency(cart.total, formCurrency) },
+          ]}
         >
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <Select
-                label="Customer"
-                value={customerId}
-                onChange={(e) => setCustomerId(e.target.value)}
-                addNewLabel="Add New Customer"
-                onAddNew={
-                  canAddCustomer
-                    ? (q) => {
-                        setCustInitialName(q);
-                        setCustQuickOpen(true);
-                      }
-                    : undefined
-                }
-              >
-                <option value="">Walk-in / Manual Party</option>
-                {customersList.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </Select>
-              {!customerId && (
-                <Input label="Party Name" value={walkInName} onChange={(e) => setWalkInName(e.target.value)} />
-              )}
-              <Input label="Document Date" type="date" value={invoiceDate} onChange={(e) => setInvoiceDate(e.target.value)} />
-              <Select
-                label="Warehouse"
-                value={warehouseId}
-                onChange={(e) => setWarehouseId(e.target.value)}
-                addNewLabel="Add New Warehouse"
-                onAddNew={
-                  canAddWarehouse
-                    ? (q) => {
-                        setWhInitialName(q);
-                        setWhQuickOpen(true);
-                      }
-                    : undefined
-                }
-              >
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {warehouseLabel(w)}
-                  </option>
-                ))}
-              </Select>
-            </div>
-
+          <form
+            className="space-y-5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (mode === 'export' && exportType === 'export_tax' && !lutBondNumber.trim()) setAskLut(true);
+              else save();
+            }}
+          >
             {mode === 'export' && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-lg bg-surface-subtle border border-line">
-                <Select
-                  label="Export Bill Type"
-                  value={exportType}
-                  onChange={(e) => setExportType(e.target.value as 'export_tax' | 'export_proforma')}
-                >
-                  <option value="export_tax">Export Tax Bill</option>
-                  <option value="export_proforma">Export Proforma</option>
-                </Select>
-                <Select label="Currency" value={currencyCode} onChange={(e) => setCurrencyCode(e.target.value)}>
-                  <option value="USD">USD ($)</option>
-                  <option value="EUR">EUR (€)</option>
-                  <option value="GBP">GBP (£)</option>
-                  <option value="INR">INR (₹)</option>
-                </Select>
-                <Input label="Exchange Rate" type="number" step="0.01" value={exchangeRate} onChange={(e) => setExchangeRate(e.target.value)} />
-                <Input label="LUT / Bond Number" value={lutBondNumber} onChange={(e) => setLutBondNumber(e.target.value)} />
-                <Input label="Port Code" value={portCode} onChange={(e) => setPortCode(e.target.value)} />
-                <Input label="Shipping Bill No." value={shippingBillNumber} onChange={(e) => setShippingBillNumber(e.target.value)} />
-                <Input label="Shipping Bill Date" type="date" value={shippingBillDate} onChange={(e) => setShippingBillDate(e.target.value)} />
-              </div>
+              <Choice
+                label="Kind"
+                options={[
+                  { id: 'export_tax', label: 'Export invoice' },
+                  { id: 'export_proforma', label: 'Export proforma invoice' },
+                ]}
+                value={exportType}
+                onChange={setExportType}
+              />
             )}
 
             {mode === 'sales_adjustment' && (
               <Select
-                label="Link to Existing Sales Invoice"
+                label="Which bill was too low?"
+                required
                 value={parentInvoiceId}
                 onChange={(e) => {
                   const id = e.target.value;
                   setParentInvoiceId(id);
-                  const found = (invoicesLookupQ.data?.items ?? []).find((x) => x.id === id);
+                  const found = finishedInvoices.find((x) => x.id === id);
                   if (found?.customerId) setCustomerId(found.customerId);
                 }}
               >
-                <option value="">Select Invoice to Adjust...</option>
-                {(invoicesLookupQ.data?.items ?? []).map((inv) => (
+                <option value="">Choose an invoice</option>
+                {finishedInvoices.map((inv) => (
                   <option key={inv.id} value={inv.id}>
-                    {inv.invoiceNumber} · {inv.customerNameSnapshot} ({formatCurrency(inv.grandTotal, orgCurrency)})
+                    {inv.customerNameSnapshot}, {inv.invoiceNumber} ({formatCurrency(inv.grandTotal, orgCurrency)})
                   </option>
                 ))}
               </Select>
             )}
 
-            {/* Shared Line Builder */}
-            <div className="space-y-2 border-t border-line pt-3">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-medium text-ink">Line Items</span>
-                <Select
-                  size="sm"
-                  value=""
-                  onChange={(e) => {
-                    const item = sellable.find((x) => x.key === e.target.value);
-                    if (item) addItemToCart(item);
-                  }}
-                  addNewLabel="Add New Product"
-                  onAddNew={
-                    canAddProduct
-                      ? (q) => {
-                          setProdInitialName(q);
-                          setProdQuickOpen(true);
-                        }
-                      : undefined
-                  }
-                >
-                  <option value="">+ Add Product...</option>
-                  {sellable.map((p) => (
-                    <option key={p.key} value={p.key}>
-                      {p.name} ({p.sku}) | Stock: {formatNumber(p.stock, 3)} {p.unit}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              {lines.length > 0 && (
-                <div className="grid grid-cols-12 gap-2 text-xs font-semibold text-ink-secondary">
-                  <span className="col-span-4">Item</span>
-                  <span className="col-span-2">Qty</span>
-                  <span className="col-span-2">Rate</span>
-                  <span className="col-span-3">GST %</span>
-                </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {customerFields('Customer', 'New customer')}
+              <Input label="Date" type="date" max={todayIso()} value={invoiceDate} onChange={(e) => setInvoiceDate(e.target.value)} />
+              {warehouseSelect('Warehouse')}
+              {mode === 'export' && (
+                <>
+                  <Select
+                    label="Currency"
+                    searchable={false}
+                    value={currencyCode}
+                    onChange={(e) => setCurrencyCode(e.target.value)}
+                  >
+                    <option value="USD">US dollar (USD)</option>
+                    <option value="EUR">Euro (EUR)</option>
+                    <option value="GBP">Pound (GBP)</option>
+                    <option value="INR">Rupee (INR)</option>
+                  </Select>
+                  {currencyCode !== 'INR' && (
+                    <Input
+                      label={`Rupees for 1 ${currencyCode}`}
+                      description="Use the rate of the bill date"
+                      type="number"
+                      required
+                      min="0.0001"
+                      step="0.0001"
+                      value={exchangeRate}
+                      onChange={(e) => setExchangeRate(e.target.value)}
+                    />
+                  )}
+                </>
               )}
-              {lines.map((l, idx) => {
-                const problem = quantityProblem(l.quantity, l.unit);
-                return (
-                  <div key={l.key} className="grid grid-cols-12 gap-2 items-center text-xs">
-                    <div className="col-span-4 min-w-0">
-                      <div className="font-medium text-ink truncate">{l.name}</div>
-                      {problem && <div className="text-[11px] text-status-errorText">{problem}</div>}
-                    </div>
-                    <div className="col-span-2">
-                      <input
-                        {...quantityInputProps(l.unit)}
-                        aria-label={`Quantity for ${l.name}`}
-                        value={l.quantity}
-                        onChange={(e) => updateLine(idx, { quantity: e.target.value })}
-                        className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
-                      />
-                    </div>
-                    <div className="col-span-2">
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        placeholder="Enter rate"
-                        aria-label={`Rate for ${l.name}`}
-                        value={l.unitPrice}
-                        onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
-                        className="w-full h-9 px-2 rounded border border-line bg-surface text-ink"
-                      />
-                    </div>
-                    <div className="col-span-3">
-                      <GstSelect
-                        size="sm"
-                        aria-label={`GST for ${l.name}`}
-                        disabled={!gstEnabled}
-                        value={l.gst}
-                        onChange={(gst) => updateLine(idx, { gst })}
-                      />
-                    </div>
-                    <div className="col-span-1 text-right">
-                      <button
-                        type="button"
-                        aria-label={`Remove ${l.name}`}
-                        onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                        className="p-1.5 text-ink-muted hover:text-red-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
             </div>
 
-            <Input label="Notes / Remarks" value={notes} onChange={(e) => setNotes(e.target.value)} />
+            {mode === 'export' && (
+              <MoreFields label="LUT, port and shipping bill">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input label="LUT or bond no." value={lutBondNumber} onChange={(e) => setLutBondNumber(e.target.value)} />
+                  <Input label="Port code" value={portCode} onChange={(e) => setPortCode(e.target.value)} />
+                  <Input
+                    label="Shipping bill no."
+                    value={shippingBillNumber}
+                    onChange={(e) => setShippingBillNumber(e.target.value)}
+                  />
+                  <Input
+                    label="Shipping bill date"
+                    type="date"
+                    value={shippingBillDate}
+                    onChange={(e) => setShippingBillDate(e.target.value)}
+                  />
+                </div>
+              </MoreFields>
+            )}
 
-            <div className="flex items-center justify-between pt-3 border-t border-line">
-              <div className="text-sm font-semibold text-ink">
-                Total: {formatCurrency(cartEstimatedTotal, mode === 'export' ? currencyCode : orgCurrency)}
-              </div>
-              <div className="flex gap-2">
-                <Button variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button>
-                <Button
-                  disabled={lines.length === 0}
-                  isLoading={createMutation.isPending}
-                  onClick={() => createMutation.mutate()}
-                >
-                  Save Document
-                </Button>
-              </div>
+            <div className="space-y-3">
+              <Select
+                label="Add an item"
+                value=""
+                onChange={(e) => {
+                  const item = sellable.find((x) => x.key === e.target.value);
+                  if (item) addItemToCart(item);
+                }}
+                addNewLabel="New product"
+                onAddNew={
+                  canAddProduct
+                    ? (q) => {
+                        setProdInitialName(q);
+                        setProdQuickOpen(true);
+                      }
+                    : undefined
+                }
+              >
+                <option value="">Choose a product</option>
+                {sellable.map((p) => (
+                  <option key={p.key} value={p.key}>
+                    {p.name} ({p.sku}), {p.isService ? 'service' : `${stockText(Math.max(Number(p.stock), 0), p)} in stock`}
+                  </option>
+                ))}
+              </Select>
+              {lines.length > 0 && (
+                <>
+                  <DataTable
+                    columns={lineColumns}
+                    data={lines.map((line, idx) => ({ line, idx }))}
+                    rowKey={({ line }) => `${line.key}:${line.loose}`}
+                  />
+                  <Sums
+                    rows={[
+                      {
+                        label: gstEnabled ? 'Total with GST' : 'Total',
+                        value: formatCurrency(cart.total, formCurrency),
+                        total: true,
+                      },
+                    ]}
+                  />
+                </>
+              )}
             </div>
-          </div>
-        </Modal>
+
+            <Input label="Note (optional)" value={notes} onChange={(e) => setNotes(e.target.value)} />
+
+            <SlipFooter>
+              <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={lines.length === 0} isLoading={createMutation.isPending}>
+                Save {salesDocName(mode === 'export' ? exportType : cfg.docTypeQuery).toLowerCase()}
+              </Button>
+            </SlipFooter>
+          </form>
+        </Slip>
       )}
       <QuickAddCustomerModal
         open={custQuickOpen}
@@ -968,8 +1132,8 @@ export function SalesDocPage({ mode }: { mode: SalesDocMode }) {
         onClose={() => setProdQuickOpen(false)}
         initialName={prodInitialName}
         onCreated={(prod) => {
-          toSellableItems(prod).forEach(addItemToCart);
-          setPosSearch('');
+          toSellableItems(prod).forEach((item) => addItemToCart(item));
+          searchFor('');
         }}
       />
     </div>

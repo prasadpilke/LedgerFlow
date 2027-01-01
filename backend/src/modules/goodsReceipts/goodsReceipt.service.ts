@@ -1,25 +1,34 @@
-import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, isNull, ne, or, sql } from 'drizzle-orm';
 import {
   goodsReceiptItems,
   goodsReceipts,
   organizations,
+  productBatches,
   products,
   productVariants,
   purchaseOrderItems,
   purchaseOrders,
   purchases,
   suppliers,
+  units,
   warehouses,
 } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
+import { assertNotFuture } from '../../utils/dateRules.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
 import { dec, getFinancialYear, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { roundStock } from '../../utils/stockUnits.js';
 import { InventoryService } from '../inventory/inventory.service.js';
-import { PurchaseService } from '../purchases/purchase.service.js';
-import { assertProductQuantities, assertProductsAccessible } from '../products/productAccess.js';
+import { landedCosts } from '../purchases/landedCosts.js';
+import { isGstClaimable, PurchaseService, type PurchaseLineInput } from '../purchases/purchase.service.js';
+import {
+  assertProductQuantities,
+  assertProductsAccessible,
+  looseUnits,
+} from '../products/productAccess.js';
 
 export interface CreateGoodsReceiptInput {
   supplierId: string;
@@ -37,10 +46,35 @@ export interface CreateGoodsReceiptInput {
     damagedQuantity?: number;
     unitCost: number;
     batchNumber?: string;
+    manufacturingDate?: string;
     expiryDate?: string;
   }>;
 }
 
+/** A delivery whose bill was cancelled can be billed again. */
+const liveBillOf = (organizationId: string, grnId: string) =>
+  and(
+    eq(purchases.goodsReceiptId, grnId),
+    eq(purchases.organizationId, organizationId),
+    ne(purchases.status, 'cancelled'),
+    isNull(purchases.deletedAt),
+  );
+
+/**
+ * The GST of a line on the bill of a delivery: what was ordered, else what the product says. A
+ * supplier without a GSTIN does not charge any.
+ */
+function deliveryGst(
+  supplier: { gstin: string | null },
+  orderItem: { taxRate: string } | undefined,
+): Pick<PurchaseLineInput, 'gstType' | 'taxRate'> {
+  if (!supplier.gstin?.trim()) return { gstType: 'NOT_APPLICABLE', taxRate: 0 };
+  return orderItem && Number(orderItem.taxRate) > 0
+    ? { gstType: 'GST', taxRate: Number(orderItem.taxRate) }
+    : {};
+}
+
+/** Goods received: puts them in stock, and makes the purchase bill from them later. */
 export class GoodsReceiptService {
   private readonly inventoryService: InventoryService;
   private readonly purchaseService: PurchaseService;
@@ -129,23 +163,29 @@ export class GoodsReceiptService {
           productId: goodsReceiptItems.productId,
           productName: products.name,
           sku: products.sku,
+          unitShortName: units.shortName,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
           variantId: goodsReceiptItems.variantId,
           variantName: productVariants.name,
           receivedQuantity: goodsReceiptItems.receivedQuantity,
           damagedQuantity: goodsReceiptItems.damagedQuantity,
           unitCost: goodsReceiptItems.unitCost,
           batchNumber: goodsReceiptItems.batchNumber,
+          manufacturingDate: goodsReceiptItems.manufacturingDate,
           expiryDate: goodsReceiptItems.expiryDate,
         })
         .from(goodsReceiptItems)
         .innerJoin(products, eq(products.id, goodsReceiptItems.productId))
+        .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .leftJoin(productVariants, eq(productVariants.id, goodsReceiptItems.variantId))
         .where(and(eq(goodsReceiptItems.organizationId, organizationId), eq(goodsReceiptItems.goodsReceiptId, grnId)));
 
       const [linkedBill] = await tx
         .select({ id: purchases.id, purchaseNumber: purchases.purchaseNumber })
         .from(purchases)
-        .where(and(eq(purchases.goodsReceiptId, grnId), eq(purchases.organizationId, organizationId)))
+        .where(liveBillOf(organizationId, grnId))
         .limit(1);
 
       return { goodsReceipt: grn, items, linkedBill: linkedBill ?? null };
@@ -170,7 +210,7 @@ export class GoodsReceiptService {
       if (!supplier) throw new NotFoundError('Supplier not found');
 
       const [org] = await tx
-        .select({ fyStart: organizations.financialYearStartMonth })
+        .select()
         .from(organizations)
         .where(eq(organizations.id, organizationId))
         .limit(1);
@@ -198,6 +238,14 @@ export class GoodsReceiptService {
         if (po.status === 'cancelled' || po.status === 'received') {
           throw new ConflictError(`Purchase order is already "${po.status}"`);
         }
+        if (po.status === 'pending_approval') {
+          throw new ConflictError(`${po.poNumber} is still waiting for approval`);
+        }
+        if (po.supplierId !== supplier.id) {
+          throw new BadRequestError(
+            `${po.poNumber} was ordered from ${po.supplierNameSnapshot}, not from ${supplier.name}`,
+          );
+        }
         poRow = po;
         const poItems = await tx
           .select()
@@ -219,14 +267,53 @@ export class GoodsReceiptService {
           { productId: i.productId, quantity: i.receivedQuantity },
           { productId: i.productId, quantity: i.damagedQuantity ?? 0 },
         ]),
-        { allowZero: true },
+        { allowZero: true, pieces: true },
       );
 
       const receiptDate = input.receiptDate || todayIsoDate();
+      assertNotFuture('receiptDate', 'The delivery date', receiptDate);
+
+      // Every line of a delivery on an order belongs to a line of that order.
+      const lines = input.items.map((line) => {
+        if (!poRow) return { ...line, orderItem: undefined };
+        const same = (i: typeof purchaseOrderItems.$inferSelect) =>
+          i.productId === line.productId && (i.variantId ?? null) === (line.variantId ?? null);
+        const orderItem = line.purchaseOrderItemId
+          ? poItemMap.get(line.purchaseOrderItemId)
+          : [...poItemMap.values()].find(same);
+        if (!orderItem || !same(orderItem)) {
+          throw new BadRequestError(
+            `One of the products is not on order ${poRow.poNumber}. Save it as a delivery of its own`,
+          );
+        }
+        return { ...line, orderItem };
+      });
+      const good = lines.filter((line) => line.receivedQuantity > 0);
+      const costs = new Map<(typeof lines)[number], ReturnType<typeof dec>>();
+      if (good.length > 0) {
+        const { computedItems, grandTotal } = await this.purchaseService.computePurchaseLines(
+          tx,
+          organizationId,
+          good.map((line) => ({
+            productId: line.productId,
+            variantId: line.variantId,
+            quantity: line.receivedQuantity,
+            unitCost: line.unitCost,
+            ...deliveryGst(supplier, line.orderItem),
+          })),
+          { headerDiscount: 0 },
+        );
+        const landed = landedCosts(
+          { grandTotal, gstClaimable: isGstClaimable(org, supplier) },
+          computedItems,
+        );
+        good.forEach((line, index) => costs.set(line, landed[index]));
+      }
+
       const grnNumber = await nextSequentialNumber(tx, {
         organizationId,
         sequenceType: 'goods_receipt',
-        financialYear: getFinancialYear(receiptDate, org?.fyStart ?? 4),
+        financialYear: getFinancialYear(receiptDate, org.financialYearStartMonth ?? 4),
         prefix: 'GRN',
       });
 
@@ -244,47 +331,54 @@ export class GoodsReceiptService {
         })
         .returning();
 
-      const insertedItems: Array<typeof goodsReceiptItems.$inferSelect & { batchId: string | null }> = [];
-      for (const line of input.items) {
+      const insertedItems: Array<
+        typeof goodsReceiptItems.$inferSelect & {
+          batchId: string | null;
+          gst: ReturnType<typeof deliveryGst>;
+        }
+      > = [];
+      for (const line of lines) {
         const recQty = dec(line.receivedQuantity);
         const dmgQty = dec(line.damagedQuantity ?? 0);
         if (recQty.lt(0) || dmgQty.lt(0) || (recQty.isZero() && dmgQty.isZero())) {
           throw new BadRequestError('Received or damaged quantity must be greater than zero');
         }
 
-        if (line.purchaseOrderItemId) {
-          const poItem = poItemMap.get(line.purchaseOrderItemId);
-          if (!poItem) {
-            throw new BadRequestError(`Purchase order item not found: ${line.purchaseOrderItemId}`);
-          }
+        const poItem = line.orderItem;
+        if (poItem) {
+          // Damaged pieces go back, so they stay open on the order.
           const remaining = dec(poItem.orderedQuantity).minus(dec(poItem.receivedQuantity));
-          const totalHandled = recQty.plus(dmgQty);
-          if (totalHandled.gt(remaining)) {
+          if (recQty.gt(remaining)) {
             throw new BadRequestError(
-              `Receipt quantity (${totalHandled.toFixed(2)}) exceeds PO remaining (${remaining.toFixed(2)}) for ${poItem.productNameSnapshot}`,
+              `Receipt quantity (${recQty.toFixed(2)}) exceeds PO remaining (${remaining.toFixed(2)}) for ${poItem.productNameSnapshot}`,
             );
           }
+          poItem.receivedQuantity = round4(dec(poItem.receivedQuantity).plus(recQty));
           await tx
             .update(purchaseOrderItems)
-            .set({
-              receivedQuantity: round4(dec(poItem.receivedQuantity).plus(totalHandled)),
-            })
+            .set({ receivedQuantity: poItem.receivedQuantity })
             .where(and(eq(purchaseOrderItems.organizationId, organizationId), eq(purchaseOrderItems.id, poItem.id)));
         }
 
         let batchId: string | null = null;
-        if (line.batchNumber && recQty.gt(0)) {
-          const batch = await this.inventoryService.createBatchInTx(tx, {
+        if (recQty.gt(0)) {
+          ({ batchId } = await this.inventoryService.receiveInTx(tx, {
             organizationId,
             productId: line.productId,
             variantId: line.variantId ?? null,
-            warehouseId,
             batchNumber: line.batchNumber,
-            expiryDate: line.expiryDate ?? null,
-            costPrice: line.unitCost,
-            quantityReceived: recQty,
-          });
-          batchId = batch.id;
+            manufacturingDate: line.manufacturingDate,
+            expiryDate: line.expiryDate,
+            warehouseId,
+            movementType: 'purchase_received',
+            quantity: recQty,
+            unitCost: costs.get(line)!,
+            referenceType: 'goods_receipt',
+            referenceId: grn.id,
+            referenceNumber: grn.grnNumber,
+            remarks: `Goods receipt ${grnNumber}${dmgQty.gt(0) ? ' (damaged goods sent back)' : ''}`,
+            userId,
+          }));
         }
 
         const [grnItem] = await tx
@@ -292,35 +386,18 @@ export class GoodsReceiptService {
           .values({
             organizationId,
             goodsReceiptId: grn.id,
-            purchaseOrderItemId: line.purchaseOrderItemId ?? null,
+            purchaseOrderItemId: poItem?.id ?? null,
             productId: line.productId,
             variantId: line.variantId ?? null,
-            receivedQuantity: round4(recQty),
-            damagedQuantity: round4(dmgQty),
+            receivedQuantity: roundStock(recQty),
+            damagedQuantity: roundStock(dmgQty),
             unitCost: round4(line.unitCost),
             batchNumber: line.batchNumber || null,
+            manufacturingDate: line.manufacturingDate || null,
             expiryDate: line.expiryDate || null,
           })
           .returning();
-        insertedItems.push({ ...grnItem, batchId });
-
-        if (recQty.gt(0)) {
-          await this.inventoryService.recordMovementInTx(tx, {
-            organizationId,
-            productId: line.productId,
-            variantId: line.variantId ?? null,
-            batchId,
-            warehouseId,
-            movementType: 'purchase_received',
-            quantityDelta: recQty,
-            unitCost: line.unitCost,
-            referenceType: 'goods_receipt',
-            referenceId: grn.id,
-            referenceNumber: grn.grnNumber,
-            remarks: `Goods receipt ${grnNumber}${dmgQty.gt(0) ? ` (damaged rejected: ${dmgQty.toFixed(2)})` : ''}`,
-            userId,
-          });
-        }
+        insertedItems.push({ ...grnItem, batchId, gst: deliveryGst(supplier, poItem) });
       }
 
       if (poRow) {
@@ -332,10 +409,11 @@ export class GoodsReceiptService {
         const allReceived = refreshedPoItems.every((i) =>
           dec(i.receivedQuantity).gte(dec(i.orderedQuantity)),
         );
+        const anyReceived = refreshedPoItems.some((i) => dec(i.receivedQuantity).gt(0));
         await tx
           .update(purchaseOrders)
           .set({
-            status: allReceived ? 'received' : 'partially_received',
+            status: allReceived ? 'received' : anyReceived ? 'partially_received' : poRow.status,
             updatedAt: new Date(),
           })
           .where(and(eq(purchaseOrders.organizationId, organizationId), eq(purchaseOrders.id, poRow.id)));
@@ -349,8 +427,12 @@ export class GoodsReceiptService {
             productId: i.productId,
             variantId: i.variantId,
             batchId: i.batchId,
+            batchNumber: i.batchNumber,
+            manufacturingDate: i.manufacturingDate,
+            expiryDate: i.expiryDate,
             quantity: Number(i.receivedQuantity),
             unitCost: Number(i.unitCost),
+            ...i.gst,
           }));
 
         if (billItems.length > 0) {
@@ -367,7 +449,7 @@ export class GoodsReceiptService {
               purchaseDate: receiptDate,
               receiveImmediately: true,
               skipStockReceipt: true,
-              notes: `Bill generated from GRN ${grnNumber}`,
+              notes: `Bill for the delivery ${grnNumber}`,
               items: billItems,
             },
           );
@@ -405,26 +487,55 @@ export class GoodsReceiptService {
       const [existingBill] = await tx
         .select({ id: purchases.id })
         .from(purchases)
-        .where(and(eq(purchases.goodsReceiptId, grnId), eq(purchases.organizationId, organizationId)))
+        .where(liveBillOf(organizationId, grnId))
         .limit(1);
       if (existingBill) {
         throw new ConflictError('A purchase bill has already been created for this goods receipt');
       }
 
-      const grnItems = await tx
+      const [supplier] = await tx
         .select()
+        .from(suppliers)
+        .where(and(eq(suppliers.id, grn.supplierId), eq(suppliers.organizationId, organizationId)))
+        .limit(1);
+      const grnItems = await tx
+        .select({
+          item: goodsReceiptItems,
+          batchId: productBatches.id,
+          orderTaxRate: purchaseOrderItems.taxRate,
+        })
         .from(goodsReceiptItems)
+        .leftJoin(purchaseOrderItems, eq(purchaseOrderItems.id, goodsReceiptItems.purchaseOrderItemId))
+        .leftJoin(
+          productBatches,
+          and(
+            eq(productBatches.organizationId, organizationId),
+            eq(productBatches.warehouseId, grn.warehouseId),
+            eq(productBatches.productId, goodsReceiptItems.productId),
+            or(
+              eq(productBatches.variantId, goodsReceiptItems.variantId),
+              and(isNull(productBatches.variantId), isNull(goodsReceiptItems.variantId)),
+            ),
+            eq(
+              productBatches.batchNumber,
+              sql`COALESCE(${goodsReceiptItems.batchNumber}, 'EXP-' || ${goodsReceiptItems.expiryDate})`,
+            ),
+          ),
+        )
         .where(and(eq(goodsReceiptItems.organizationId, organizationId), eq(goodsReceiptItems.goodsReceiptId, grnId)));
 
       const billItems = grnItems
-        .filter((i) => Number(i.receivedQuantity) > 0)
-        .map((i) => ({
+        .filter(({ item }) => Number(item.receivedQuantity) > 0)
+        .map(({ item: i, batchId, orderTaxRate }) => ({
           productId: i.productId,
           variantId: i.variantId,
-          batchNumber: i.batchNumber ?? undefined,
-          expiryDate: i.expiryDate ?? undefined,
+          batchId,
+          batchNumber: i.batchNumber,
+          manufacturingDate: i.manufacturingDate,
+          expiryDate: i.expiryDate,
           quantity: Number(i.receivedQuantity),
           unitCost: Number(i.unitCost),
+          ...deliveryGst(supplier, orderTaxRate ? { taxRate: orderTaxRate } : undefined),
         }));
 
       if (!billItems.length) {
@@ -442,7 +553,7 @@ export class GoodsReceiptService {
         purchaseDate: grn.receiptDate,
         receiveImmediately: true,
         skipStockReceipt: true,
-        notes: `Bill created from GRN ${grn.grnNumber}`,
+        notes: `Bill for the delivery ${grn.grnNumber}`,
         items: billItems,
       });
     });

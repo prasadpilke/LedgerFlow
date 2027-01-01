@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, ne, sql } from 'drizzle-orm';
 import {
   customerPriceListItems,
   customerPriceLists,
@@ -12,8 +12,60 @@ import { ConflictError, NotFoundError } from '../../utils/errors.js';
 import { round4 } from '../../utils/money.js';
 import { assertProductsAccessible } from '../products/productAccess.js';
 
+/** Special prices for some customers. The rate of a customer wins over the usual selling price. */
 export class PriceListService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
+
+  /** Two lists for one customer, or two with one name, would leave it to chance which one counts. */
+  private async assertOneList(
+    tx: AppDb,
+    organizationId: string,
+    list: { id?: string; name: string; customerId: string | null; isActive: boolean },
+  ): Promise<void> {
+    const others = await tx
+      .select({
+        name: customerPriceLists.name,
+        customerId: customerPriceLists.customerId,
+        isActive: customerPriceLists.isActive,
+      })
+      .from(customerPriceLists)
+      .where(
+        and(
+          eq(customerPriceLists.organizationId, organizationId),
+          list.id ? ne(customerPriceLists.id, list.id) : undefined,
+        ),
+      );
+    if (others.some((o) => o.name.toLowerCase() === list.name.toLowerCase())) {
+      throw new ConflictError(`Price list "${list.name}" already exists`);
+    }
+    const clash = others.find((o) => o.isActive && o.customerId && o.customerId === list.customerId);
+    if (list.isActive && clash) {
+      throw new ConflictError(
+        `This customer already has the list "${clash.name}". Add the rates there, or switch that list off`,
+      );
+    }
+  }
+
+  async ratesFor(organizationId: string, customerId: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) =>
+      tx
+        .select({
+          productId: customerPriceListItems.productId,
+          variantId: customerPriceListItems.variantId,
+          rate: customerPriceListItems.customPrice,
+        })
+        .from(customerPriceListItems)
+        .innerJoin(customerPriceLists, eq(customerPriceLists.id, customerPriceListItems.priceListId))
+        .where(
+          and(
+            eq(customerPriceLists.organizationId, organizationId),
+            eq(customerPriceLists.customerId, customerId),
+            eq(customerPriceLists.isActive, true),
+            isNotNull(customerPriceListItems.customPrice),
+          ),
+        ),
+    );
+  }
 
   async listPriceLists(organizationId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
@@ -114,19 +166,11 @@ export class PriceListService {
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const dup = await tx
-        .select({ id: customerPriceLists.id })
-        .from(customerPriceLists)
-        .where(
-          and(
-            eq(customerPriceLists.organizationId, organizationId),
-            sql`LOWER(${customerPriceLists.name}) = LOWER(${input.name})`,
-          ),
-        )
-        .limit(1);
-      if (dup.length > 0) {
-        throw new ConflictError(`Price list "${input.name}" already exists`);
-      }
+      await this.assertOneList(tx, organizationId, {
+        name: input.name,
+        customerId: input.customerId ?? null,
+        isActive: true,
+      });
 
       const [created] = await tx
         .insert(customerPriceLists)
@@ -193,6 +237,12 @@ export class PriceListService {
         )
         .limit(1);
       if (!existing) throw new NotFoundError('Price list not found');
+      await this.assertOneList(tx, organizationId, {
+        id: priceListId,
+        name: input.name ?? existing.name,
+        customerId: input.customerId === undefined ? existing.customerId : input.customerId,
+        isActive: input.isActive ?? existing.isActive,
+      });
 
       const patch: Record<string, unknown> = {};
       if (input.name !== undefined) patch.name = input.name;

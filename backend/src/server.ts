@@ -1,3 +1,5 @@
+/** Starts the API: connects to the database, makes sure the Super Admin exists, and listens on the port. */
+
 import { createApp } from './app.js';
 import { env, isPlaceholderValue } from './config/env.js';
 import { logger } from './config/logger.js';

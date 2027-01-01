@@ -1,3 +1,5 @@
+/** Makes and removes the demo business. It only ever touches the business with the demo slug. */
+
 import { eq, inArray, sql } from 'drizzle-orm';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';

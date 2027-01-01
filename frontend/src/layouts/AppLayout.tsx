@@ -1,165 +1,144 @@
-import { FilePlus2, Menu, Moon, Sun, WifiOff } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { Link, Outlet } from 'react-router-dom';
+import { Search, WifiOff } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { Link, Outlet, useLocation } from 'react-router-dom';
+import { ErrorBoundary } from '../components/ui/ErrorBoundary';
+import { AreaStrip } from '../components/layout/AreaStrip';
+import { AreaTile } from '../components/layout/AreaTile';
 import { CompanySwitcher } from '../components/layout/CompanySwitcher';
-import { GlobalSearch } from '../components/layout/GlobalSearch';
+import { MobileNav } from '../components/layout/MobileNav';
 import { NotificationsBell } from '../components/layout/NotificationsBell';
 import { ProfileMenu } from '../components/layout/ProfileMenu';
 import { QuickCreateMenu } from '../components/layout/QuickCreateMenu';
-import { Sidebar } from '../components/layout/Sidebar';
+import { SearchDialog } from '../components/layout/SearchDialog';
+import { LedgerFlowLogo } from '../components/ui/Logo';
 import { LogoutConfirmModal } from '../components/ui/LogoutConfirmModal';
-import { lockBodyScroll } from '../components/ui/Modal';
+import { SLIP_SLOT } from '../components/ui/Slip';
+import { ThemeToggle } from '../components/ui/ThemeToggle';
+import { findPlace } from '../config/appNavigation';
+import { usePageArrival } from '../hooks/usePageArrival';
 import { useRealtimeSync } from '../hooks/useRealtimeSync';
+import { useWorkAreas } from '../hooks/useWorkAreas';
 import { useAuth } from '../providers/AuthProvider';
-import { useTheme } from '../providers/ThemeProvider';
 
+/**
+ * The register: a navy bar of index tabs, one per kind of work. The open tab and the line under the bar have
+ * the colour of that work, and the row below lists its pages.
+ */
 export function AppLayout() {
-  const { activeOrg, hasPermission } = useAuth();
-  const { theme, setTheme } = useTheme();
+  const { activeOrg } = useAuth();
+  const { pathname } = useLocation();
+  const areas = useWorkAreas();
+  const pageRef = usePageArrival<HTMLDivElement>();
+  const currentArea = findPlace(pathname).area.id;
+
+  // On the whole document, because dialogs are drawn outside this layout.
+  useLayoutEffect(() => {
+    document.documentElement.dataset.area = currentArea;
+    return () => {
+      delete document.documentElement.dataset.area;
+    };
+  }, [currentArea]);
 
   useRealtimeSync(activeOrg?.organizationId, Boolean(activeOrg?.organizationId));
 
-  const [mobileOpen, setMobileOpen] = useState(false);
-  // Always starts collapsed: only the user's own click on the toggle expands it.
-  const [sidebarExpanded, setSidebarExpanded] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
   useEffect(() => {
-    if (!mobileOpen) return undefined;
-    return lockBodyScroll();
-  }, [mobileOpen]);
-
-  useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
 
-  // Stable callbacks keep the memoised sidebar from re-rendering with the page
-  const toggleSidebar = useCallback(() => setSidebarExpanded((e) => !e), []);
   const openLogout = useCallback(() => setLogoutOpen(true), []);
-  const closeMobile = useCallback(() => setMobileOpen(false), []);
-  const logoutFromMobile = useCallback(() => {
-    setMobileOpen(false);
-    setLogoutOpen(true);
-  }, []);
-
-  const toggleTheme = () => {
-    setTheme(theme === 'dark' ? 'light' : 'dark');
-  };
-
-  const ThemeIcon = theme === 'dark' ? Sun : Moon;
-  const themeLabel = theme === 'dark' ? 'Light' : 'Dark';
+  const closeSearch = useCallback(() => setSearchOpen(false), []);
 
   return (
-    <div className="min-h-screen bg-surface-bg flex">
-      {/* Desktop Sidebar */}
-      <aside
-        className={`hidden lg:block shrink-0 transition-[width] duration-200 no-print z-20 ${
-          sidebarExpanded ? 'w-60' : 'w-16'
-        }`}
-      >
-        <div className="sticky top-0 h-screen">
-          <Sidebar
-            expanded={sidebarExpanded}
-            onToggle={toggleSidebar}
-            onLogout={openLogout}
-          />
-        </div>
-      </aside>
-
-      {/* Mobile Sidebar Drawer rendered via Portal */}
-      {mobileOpen &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div className="fixed inset-0 z-[100] lg:hidden flex no-print">
-            <div className="fixed inset-0 bg-black/50" onClick={() => setMobileOpen(false)} />
-            <div className="relative w-[268px] max-w-full h-full z-10">
-              <Sidebar
-                mobile
-                expanded
-                onToggle={closeMobile}
-                onNavigate={closeMobile}
-                onLogout={logoutFromMobile}
-              />
-            </div>
-          </div>,
-          document.body,
-        )}
-
-      {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 bg-surface border-b border-line px-4 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-30 no-print">
-          <div className="flex items-center gap-3 min-w-0 flex-1">
-            <button
-              type="button"
-              onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-1.5 rounded-md text-ink-secondary hover:bg-surface-subtle"
-              aria-label="Open menu"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-
-            {hasPermission('dashboard:view') && <GlobalSearch />}
-          </div>
-
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            {/* Theme Toggle (Light / Dark only) */}
-            <button
-              type="button"
-              onClick={toggleTheme}
-              title={`Switch to ${themeLabel} mode`}
-              aria-label={`Switch to ${themeLabel} mode`}
-              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md border border-line text-xs font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap shrink-0"
-            >
-              <ThemeIcon className="h-4 w-4" strokeWidth={1.75} />
-              <span className="hidden xl:inline">{themeLabel}</span>
-            </button>
-
-            <NotificationsBell />
-
-            {hasPermission('invoices:create') && (
-              <Link
-                to="/sales/new"
-                className="hidden xl:inline-flex items-center gap-1.5 h-9 px-3.5 rounded-md bg-brand text-brand-on text-xs sm:text-sm font-medium hover:bg-brand-hover whitespace-nowrap shrink-0"
-              >
-                <FilePlus2 className="h-4 w-4" strokeWidth={1.75} />
-                New Invoice
-              </Link>
-            )}
-
-            <QuickCreateMenu />
-
+    <div className="min-h-screen bg-surface-bg flex flex-col">
+      <header className="lg:sticky lg:top-0 z-30 no-print">
+        <div className="bg-bar text-bar-on border-b-[3px] border-accent">
+          <div className="max-w-[1440px] mx-auto h-14 lg:h-[68px] px-3 sm:px-6 flex items-center gap-2 sm:gap-3">
+            <Link to={areas[0]?.links[0]?.to ?? '/notifications'} aria-label="LedgerFlow, go to Today" className="shrink-0">
+              <LedgerFlowLogo onBar />
+            </Link>
             <CompanySwitcher />
 
-            <ProfileMenu onLogout={openLogout} />
+            <nav aria-label="Work areas" className="hidden lg:flex self-stretch items-end gap-0.5 xl:gap-0 2xl:gap-1 2xl:ml-2">
+              {areas.map((a) => {
+                const active = a.id === currentArea;
+                return (
+                  <Link
+                    key={a.id}
+                    to={a.links[0]!.to}
+                    aria-current={active ? 'true' : undefined}
+                    className={`h-[62px] xl:h-[54px] px-2 xl:px-[7px] 2xl:px-3 flex flex-col xl:flex-row items-center justify-center gap-0.5 xl:gap-1.5 2xl:gap-2 rounded-t-lg text-sm 2xl:text-base font-semibold transition-colors focus-visible:outline-current focus-visible:outline-offset-[-3px] ${
+                      active ? 'bg-accent text-accent-on' : 'text-bar-on hover:bg-bar-raised'
+                    }`}
+                  >
+                    <AreaTile area={a.id} inverted={active} />
+                    {a.label}
+                  </Link>
+                );
+              })}
+            </nav>
+
+            <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                title="Search (Ctrl K)"
+                className="h-10 min-w-10 px-2.5 inline-flex items-center justify-center gap-2 rounded-md text-sm text-bar-on hover:bg-bar-raised transition-colors"
+              >
+                <Search className="h-5 w-5" strokeWidth={1.75} />
+                <span className="sr-only min-[1400px]:not-sr-only">Search</span>
+              </button>
+              <ThemeToggle className="h-10 w-10 inline-flex items-center justify-center rounded-md text-bar-on hover:bg-bar-raised transition-colors shrink-0" />
+              <NotificationsBell />
+              <QuickCreateMenu />
+              <ProfileMenu onLogout={openLogout} />
+            </div>
           </div>
-        </header>
+        </div>
+        <AreaStrip />
+      </header>
 
-        {!isOnline && (
-          <div className="bg-status-warningBg border-b border-status-warningBorder px-4 py-2 text-xs text-status-warningText flex items-center justify-between no-print">
-            <span className="flex items-center gap-2">
-              <WifiOff className="h-3.5 w-3.5" />
-              You are currently offline. Some operations may fail until reconnected.
-            </span>
-            <Link to="/offline" className="underline font-medium">
-              Offline details
-            </Link>
-          </div>
-        )}
+      {!isOnline && (
+        <div className="bg-status-warningBg border-b border-status-warningBorder px-4 sm:px-6 py-2 text-sm text-status-warningText flex items-center justify-between gap-3 no-print">
+          <span className="flex items-center gap-2">
+            <WifiOff className="h-4 w-4 shrink-0" />
+            You are offline. Wait for the connection before you save anything.
+          </span>
+          <Link to="/offline" className="underline font-medium shrink-0">
+            What to do
+          </Link>
+        </div>
+      )}
 
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
-          <Outlet />
-        </main>
-      </div>
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-24 lg:pb-12">
+        <div id={SLIP_SLOT} />
+        <div ref={pageRef} className="lf-page">
+          <ErrorBoundary page={pathname}>
+            <Outlet />
+          </ErrorBoundary>
+        </div>
+      </main>
 
+      <MobileNav onLogout={openLogout} />
+      <SearchDialog open={searchOpen} onClose={closeSearch} />
       <LogoutConfirmModal open={logoutOpen} onClose={() => setLogoutOpen(false)} />
     </div>
   );

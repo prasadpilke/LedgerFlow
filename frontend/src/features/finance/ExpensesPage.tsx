@@ -1,13 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, IndianRupee, Plus, Receipt, XCircle } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
+import {
+  AccountChoice,
+  MethodOptions,
+  newPaymentDetails,
+  PaymentFields,
+  paymentPayload,
+  type PaymentMethod,
+} from '../../components/PaymentFields';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatCard } from '../../components/ui/Card';
+import { PageHeader, Totals } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
-import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
+import { ConfirmDialog, Modal } from '../../components/ui/Modal';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
 import { Select } from '../../components/ui/Select';
 import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
@@ -15,7 +23,8 @@ import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Expense, ExpenseCategory, PaginatedData } from '../../types/api';
-import { formatCurrency, formatDate } from '../../utils/format';
+import { canChargeGst } from '../../utils/billing';
+import { formatCurrency, formatDate, todayIso } from '../../utils/format';
 
 interface ExpenseSummaryResponse {
   totalAmount: string;
@@ -29,6 +38,28 @@ interface ExpenseSummaryResponse {
   }>;
 }
 
+const DONE_MESSAGE = {
+  approve: 'Expense approved',
+  pay: 'Expense marked as paid',
+  cancel: 'Expense cancelled',
+};
+
+const emptyForm = () => ({
+  categoryId: '',
+  expenseDate: todayIso(),
+  vendorName: '',
+  vendorGstin: '',
+  title: '',
+  amount: '',
+  gstAmount: '',
+  paymentMethod: 'bank_transfer' as PaymentMethod,
+  bankAccountId: '',
+  referenceNumber: '',
+  status: 'paid' as 'draft' | 'approved' | 'paid',
+  submitForApproval: false,
+});
+
+/** The list of expenses and the form to add one. */
 export function ExpensesPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -46,17 +77,35 @@ export function ExpensesPage() {
   const [newCategoryName, setNewCategoryName] = useState('');
   const [categoryOpen, setCategoryOpen] = useState(false);
 
-  const [form, setForm] = useState({
-    categoryId: '',
-    expenseDate: new Date().toISOString().slice(0, 10),
-    vendorName: '',
-    title: '',
-    amount: '',
-    paymentMethod: 'bank_transfer' as 'cash' | 'upi' | 'card' | 'bank_transfer' | 'other',
-    referenceNumber: '',
-    status: 'paid' as 'draft' | 'approved' | 'paid',
-    submitForApproval: false,
-  });
+  const [form, setForm] = useState(emptyForm);
+  const [editing, setEditing] = useState<Expense | null>(null);
+  const [paying, setPaying] = useState<Expense | null>(null);
+  const [payDetails, setPayDetails] = useState(newPaymentDetails());
+  const [cancelling, setCancelling] = useState<Expense | null>(null);
+  const showsGst = canChargeGst(activeOrg);
+
+  /** Opens the form, empty or with a saved expense in it. */
+  const openForm = (e: Expense | null) => {
+    setEditing(e);
+    setForm(
+      e
+        ? {
+            ...emptyForm(),
+            categoryId: e.categoryId,
+            expenseDate: e.expenseDate,
+            vendorName: e.vendorName ?? '',
+            vendorGstin: e.vendorGstin ?? '',
+            title: e.title ?? '',
+            amount: String(Number(e.amount)),
+            gstAmount: Number(e.gstAmount ?? 0) ? String(Number(e.gstAmount)) : '',
+            paymentMethod: e.paymentMethod as PaymentMethod,
+            bankAccountId: e.bankAccountId ?? '',
+            referenceNumber: e.referenceNumber ?? '',
+          }
+        : emptyForm(),
+    );
+    setCreateOpen(true);
+  };
 
   const categoriesQ = useQuery({
     queryKey: ['expense-categories'],
@@ -85,80 +134,100 @@ export function ExpensesPage() {
       qc.invalidateQueries({ queryKey: ['expense-categories'] });
       setNewCategoryName('');
       setCategoryOpen(false);
-      showToast('success', 'Expense category added');
+      showToast('success', 'Category added');
     },
     onError: (err) => {
-      showToast('error', 'Failed', apiErrorMessage(err));
+      showToast('error', 'The category was not added', apiErrorMessage(err));
     },
   });
 
   const createExpenseMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/expenses', {
-        ...form,
+    mutationFn: () => {
+      const { status, submitForApproval, ...fields } = form;
+      const payload = {
+        ...fields,
         amount: Number(form.amount),
+        gstAmount: Number(form.gstAmount || 0),
         vendorName: form.vendorName || undefined,
+        vendorGstin: form.vendorGstin.trim() || undefined,
+        bankAccountId: form.bankAccountId || undefined,
         referenceNumber: form.referenceNumber || undefined,
-      }),
+      };
+      return editing
+        ? apiClient.put(`/expenses/${editing.id}`, payload)
+        : apiClient.post('/expenses', { ...payload, status, submitForApproval });
+    },
     onSuccess: () => {
       syncEntity(qc, 'expenses', { businessId: activeOrg?.organizationId });
       setCreateOpen(false);
-      setForm((p) => ({ ...p, vendorName: '', title: '', amount: '', referenceNumber: '', submitForApproval: false }));
-      showToast('success', 'Expense recorded');
+      showToast('success', 'Expense saved');
     },
     onError: (err) => {
-      showToast('error', 'Failed to save expense', apiErrorMessage(err));
+      showToast('error', 'The expense was not saved', apiErrorMessage(err));
     },
   });
 
   const actionMutation = useMutation({
     mutationFn: ({ id, action }: { id: string; action: 'approve' | 'pay' | 'cancel' }) =>
-      apiClient.post(`/expenses/${id}/${action}`, {}),
+      apiClient.post(`/expenses/${id}/${action}`, action === 'pay' ? paymentPayload(payDetails) : {}),
     onSuccess: (_, vars) => {
       syncEntity(qc, 'expenses', { businessId: activeOrg?.organizationId });
-      showToast('success', `Expense ${vars.action}d`);
+      setPaying(null);
+      setCancelling(null);
+      showToast('success', DONE_MESSAGE[vars.action]);
     },
     onError: (err) => {
-      showToast('error', 'Action failed', apiErrorMessage(err));
+      showToast('error', 'The expense was not changed', apiErrorMessage(err));
     },
   });
 
   const columns: ColumnDef<Expense>[] = [
-    { key: 'expenseNumber', header: 'Expense #', render: (e) => <span className="font-mono font-medium">{e.expenseNumber}</span> },
-    { key: 'expenseDate', header: 'Date', render: (e) => formatDate(e.expenseDate) },
-    { key: 'categoryName', header: 'Category', render: (e) => <span className="text-xs font-medium">{e.categoryName}</span> },
     {
       key: 'title',
-      header: 'Description / Vendor',
+      header: 'What for',
       render: (e) => (
-        <div>
-          <p className="font-medium text-ink">{e.title}</p>
-          {e.vendorName && <p className="text-xs text-ink-muted">{e.vendorName}</p>}
-        </div>
+        <>
+          <span className="font-semibold">{e.title}</span>
+          {e.vendorName && <span className="block text-ink-secondary">{e.vendorName}</span>}
+        </>
       ),
     },
+    { key: 'expenseNumber', header: 'No.', render: (e) => e.expenseNumber },
+    { key: 'expenseDate', header: 'Date', render: (e) => formatDate(e.expenseDate) },
+    { key: 'categoryName', header: 'Category', render: (e) => e.categoryName },
     { key: 'amount', header: 'Amount', align: 'right', render: (e) => <span className="font-semibold">{formatCurrency(e.amount, currency)}</span> },
     { key: 'status', header: 'Status', render: (e) => <StatusBadge status={e.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (e) => (
         <div className="flex justify-end gap-1">
           {canApprove && ['draft', 'pending_approval'].includes(e.status) && (
             <Button size="sm" variant="secondary" onClick={() => actionMutation.mutate({ id: e.id, action: 'approve' })}>
-              <Check className="w-3.5 h-3.5 mr-1" />
               Approve
             </Button>
           )}
           {hasPermission('expenses:edit') && ['draft', 'approved'].includes(e.status) && (
-            <Button size="sm" variant="primary" onClick={() => actionMutation.mutate({ id: e.id, action: 'pay' })}>
-              Mark Paid
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setPayDetails(newPaymentDetails(e.paymentMethod as PaymentMethod));
+                setPaying(e);
+              }}
+            >
+              Mark as paid
+            </Button>
+          )}
+          {hasPermission('expenses:edit') && e.status !== 'cancelled' && (
+            <Button size="sm" variant="ghost" onClick={() => openForm(e)}>
+              Edit
             </Button>
           )}
           {hasPermission('expenses:delete') && ['draft', 'pending_approval', 'approved'].includes(e.status) && (
-            <Button size="sm" variant="ghost" onClick={() => actionMutation.mutate({ id: e.id, action: 'cancel' })}>
-              <XCircle className="w-3.5 h-3.5 text-status-danger" />
+            <Button size="sm" variant="ghost" onClick={() => setCancelling(e)}>
+              Cancel
             </Button>
           )}
         </div>
@@ -168,108 +237,113 @@ export function ExpensesPage() {
 
   const categories = categoriesQ.data ?? [];
 
-  useCreateParam(() => setCreateOpen(true));
+  useCreateParam(() => openForm(null));
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Operating Expenses"
-        subtitle="Track overheads, rent, utilities, transport, and salaries for operating profit visibility"
+        title="Expenses"
+        subtitle="Rent, salaries, transport and the other costs of running the business."
         actions={
           canCreate ? (
-            <div className="flex gap-2">
+            <>
               <Button variant="secondary" onClick={() => setCategoryOpen(true)}>
-                + Category
+                New category
               </Button>
-              <Button onClick={() => setCreateOpen(true)}>
-                <Plus className="w-4 h-4 mr-1.5" />
-                Record Expense
+              <Button onClick={() => openForm(null)}>
+                <Plus className="h-4 w-4" />
+                New expense
               </Button>
-            </div>
+            </>
           ) : undefined
         }
       />
 
       {summaryQ.data && (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <StatCard
-            label="Total Recorded Expenses"
-            value={formatCurrency(summaryQ.data.totalAmount, currency)}
-            icon={IndianRupee}
-          />
-          <StatCard
-            label="Total Paid Out"
-            value={formatCurrency(summaryQ.data.totalPaid, currency)}
-            icon={Receipt}
-            tone="success"
-          />
-          <StatCard
-            label="Top Spend Category"
-            value={summaryQ.data.byCategory[0]?.categoryName ?? '-'}
-            subtext={
-              summaryQ.data.byCategory[0]
-                ? formatCurrency(summaryQ.data.byCategory[0].totalAmount, currency)
-                : 'No expenses recorded'
-            }
-            icon={Receipt}
-          />
-        </div>
+        <Totals
+          items={[
+            { label: 'All expenses', value: formatCurrency(summaryQ.data.totalAmount, currency) },
+            { label: 'Paid so far', value: formatCurrency(summaryQ.data.totalPaid, currency) },
+            {
+              label: 'Biggest cost',
+              value: summaryQ.data.byCategory[0]?.categoryName ?? '-',
+              note:
+                summaryQ.data.byCategory[0] &&
+                formatCurrency(summaryQ.data.byCategory[0].totalAmount, currency),
+            },
+          ]}
+        />
       )}
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data?.items ?? []}
-          rowKey={(e) => e.id}
-          isLoading={listQ.isLoading}
-          search={search}
-          onSearchChange={(v) => {
-            setSearch(v);
-            setPage(1);
-          }}
-          searchPlaceholder="Search expense #, description, or vendor..."
-          pagination={listQ.data?.pagination}
-          onPageChange={setPage}
-          filters={
-            <div className="flex flex-wrap gap-2">
-              <div className="w-44">
-                <Select
-                  value={categoryFilter}
-                  onChange={(e) => {
-                    setCategoryFilter(e.target.value);
-                    setPage(1);
-                  }}
-                >
-                  <option value="">All Categories</option>
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div className="w-40">
-                <Select
-                  value={statusFilter}
-                  onChange={(e) => {
-                    setStatusFilter(e.target.value);
-                    setPage(1);
-                  }}
-                >
-                  <option value="">All Statuses</option>
-                  <option value="draft">Draft</option>
-                  <option value="pending_approval">Pending Approval</option>
-                  <option value="approved">Approved</option>
-                  <option value="paid">Paid</option>
-                  <option value="cancelled">Cancelled</option>
-                </Select>
-              </div>
+      <DataTable
+        columns={columns}
+        data={listQ.data?.items ?? []}
+        rowKey={(e) => e.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        search={search}
+        onSearchChange={(v) => {
+          setSearch(v);
+          setPage(1);
+        }}
+        searchPlaceholder="Search number, reason or who was paid"
+        emptyTitle="No expenses here"
+        emptyMessage="Add one with New expense, or try another filter."
+        pagination={listQ.data?.pagination}
+        onPageChange={setPage}
+        filters={
+          <>
+            <div className="w-44">
+              <Select
+                aria-label="Category"
+                value={categoryFilter}
+                onChange={(e) => {
+                  setCategoryFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="">All categories</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </Select>
             </div>
-          }
-        />
-      </Card>
+            <div className="w-40">
+              <Select
+                aria-label="Status"
+                searchable={false}
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="">Any status</option>
+                <option value="draft">Draft</option>
+                <option value="pending_approval">Waiting for approval</option>
+                <option value="approved">Approved</option>
+                <option value="paid">Paid</option>
+                <option value="cancelled">Cancelled</option>
+              </Select>
+            </div>
+          </>
+        }
+      />
 
-      <SlideOverDrawer open={createOpen} onClose={() => setCreateOpen(false)} title="Record Operating Expense">
+      <Slip
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title={editing ? `Edit expense ${editing.expenseNumber}` : 'New expense'}
+        hint="Something the business paid for, other than stock."
+        facts={[
+          { label: 'What for', value: form.title },
+          { label: 'Amount', value: form.amount && formatCurrency(form.amount, currency) },
+          { label: 'Paid to', value: form.vendorName },
+          { label: 'Date', value: formatDate(form.expenseDate) },
+        ]}
+      >
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -284,7 +358,7 @@ export function ExpensesPage() {
               value={form.categoryId}
               onChange={(e) => setForm((p) => ({ ...p, categoryId: e.target.value }))}
             >
-              <option value="">Select category...</option>
+              <option value="">Choose a category</option>
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -292,17 +366,18 @@ export function ExpensesPage() {
               ))}
             </Select>
             <Input
-              label="Expense Date"
+              label="Date"
               type="date"
               required
+              max={todayIso()}
               value={form.expenseDate}
               onChange={(e) => setForm((p) => ({ ...p, expenseDate: e.target.value }))}
             />
           </div>
           <Input
-            label="Title / Description"
+            label="What was it for?"
             required
-            placeholder="e.g. Warehouse electricity bill"
+            placeholder="Electricity bill for the shop"
             value={form.title}
             onChange={(e) => setForm((p) => ({ ...p, title: e.target.value }))}
           />
@@ -317,63 +392,124 @@ export function ExpensesPage() {
               onChange={(e) => setForm((p) => ({ ...p, amount: e.target.value }))}
             />
             <Input
-              label="Vendor / Payee"
+              label="Paid to"
               value={form.vendorName}
               onChange={(e) => setForm((p) => ({ ...p, vendorName: e.target.value }))}
             />
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Select
-              label="Payment Method"
+              label="Paid by"
+              searchable={false}
               value={form.paymentMethod}
               onChange={(e) =>
-                setForm((p) => ({ ...p, paymentMethod: e.target.value as typeof form.paymentMethod }))
+                setForm((p) => ({ ...p, paymentMethod: e.target.value as PaymentMethod, bankAccountId: '' }))
               }
             >
-              <option value="bank_transfer">Bank Transfer</option>
-              <option value="upi">UPI</option>
-              <option value="cash">Cash</option>
-              <option value="card">Card</option>
-              <option value="other">Other</option>
+              {MethodOptions()}
             </Select>
-            <Select
-              label="Initial Status"
-              disabled={form.submitForApproval}
-              value={form.status}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, status: e.target.value as typeof form.status }))
-              }
-            >
-              <option value="paid">Paid Immediately</option>
-              <option value="approved">Approved (Unpaid)</option>
-              <option value="draft">Draft</option>
-            </Select>
+            {!editing && (
+              <Select
+                label="Is it paid?"
+                searchable={false}
+                disabled={form.submitForApproval}
+                value={form.status}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, status: e.target.value as typeof form.status }))
+                }
+              >
+                <option value="paid">Yes, already paid</option>
+                <option value="approved">No, to be paid</option>
+                <option value="draft">Not sure, keep as draft</option>
+              </Select>
+            )}
+            {(editing ? editing.status === 'paid' : form.status === 'paid' && !form.submitForApproval) && (
+              <AccountChoice
+                method={form.paymentMethod}
+                moneyIn={false}
+                value={form.bankAccountId}
+                onChange={(bankAccountId) => setForm((p) => ({ ...p, bankAccountId }))}
+              />
+            )}
           </div>
+          {showsGst && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input
+                label="GST inside this amount (optional)"
+                description="Only if you claim it back"
+                type="number"
+                min="0"
+                step="0.01"
+                value={form.gstAmount}
+                onChange={(e) => setForm((p) => ({ ...p, gstAmount: e.target.value }))}
+              />
+              <Input
+                label="GSTIN of who you paid"
+                required={Number(form.gstAmount) > 0}
+                maxLength={15}
+                value={form.vendorGstin}
+                onChange={(e) => setForm((p) => ({ ...p, vendorGstin: e.target.value.toUpperCase() }))}
+              />
+            </div>
+          )}
           <Input
-            label="Reference / Voucher #"
+            label="Reference or voucher no."
             value={form.referenceNumber}
             onChange={(e) => setForm((p) => ({ ...p, referenceNumber: e.target.value }))}
           />
-          <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.submitForApproval}
-              onChange={(e) => setForm((p) => ({ ...p, submitForApproval: e.target.checked }))}
-            />
-            Submit to Approval Queue before payment
-          </label>
-          <DrawerFooter>
+          {!editing && (
+            <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.submitForApproval}
+                onChange={(e) => setForm((p) => ({ ...p, submitForApproval: e.target.checked }))}
+              />
+              Ask for approval before it is paid
+            </label>
+          )}
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={createExpenseMutation.isPending}>
-              Save Expense
+              Save expense
             </Button>
-          </DrawerFooter>
+          </SlipFooter>
         </form>
-      </SlideOverDrawer>
+      </Slip>
 
-      <Modal open={categoryOpen} onClose={() => setCategoryOpen(false)} title="New Expense Category">
+      <Modal open={Boolean(paying)} onClose={() => setPaying(null)} title={`Pay ${paying?.title ?? 'expense'}`}>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (paying) actionMutation.mutate({ id: paying.id, action: 'pay' });
+          }}
+        >
+          <p className="text-sm text-ink">{formatCurrency(paying?.amount, currency)} is paid in full.</p>
+          <PaymentFields value={payDetails} onChange={setPayDetails} moneyIn={false} />
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" onClick={() => setPaying(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" isLoading={actionMutation.isPending}>
+              Mark as paid
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(cancelling)}
+        onClose={() => setCancelling(null)}
+        onConfirm={() => cancelling && actionMutation.mutate({ id: cancelling.id, action: 'cancel' })}
+        title={`Cancel expense ${cancelling?.expenseNumber ?? ''}?`}
+        message="It stays in the list as cancelled and cannot be paid or changed any more."
+        confirmLabel="Cancel expense"
+        isLoading={actionMutation.isPending}
+      />
+
+      <Modal open={categoryOpen} onClose={() => setCategoryOpen(false)} title="New expense category">
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -382,9 +518,9 @@ export function ExpensesPage() {
           }}
         >
           <Input
-            label="Category Name"
+            label="Name"
             required
-            placeholder="e.g. Packaging Materials"
+            placeholder="Packing material"
             value={newCategoryName}
             onChange={(e) => setNewCategoryName(e.target.value)}
           />
@@ -393,7 +529,7 @@ export function ExpensesPage() {
               Cancel
             </Button>
             <Button type="submit" isLoading={createCategoryMutation.isPending}>
-              Add Category
+              Add category
             </Button>
           </div>
         </form>

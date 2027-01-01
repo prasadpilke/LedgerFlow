@@ -25,6 +25,7 @@ function suggestWarehouseCode(name: string): string {
   return cleaned.slice(0, 12);
 }
 
+/** Adds a warehouse. */
 export function QuickAddWarehouseModal({
   open,
   onClose,
@@ -64,17 +65,17 @@ export function QuickAddWarehouseModal({
       }),
     onSuccess: (created) => {
       invalidateEntityQueries(qc, 'warehouses');
-      showToast('success', 'Warehouse created');
+      showToast('success', 'Warehouse saved');
       onCreated?.(created);
       onClose();
     },
     onError: (err) => {
-      showToast('error', 'Failed to create warehouse', apiErrorMessage(err));
+      showToast('error', 'The warehouse was not saved', apiErrorMessage(err));
     },
   });
 
   return (
-    <Modal open={open} onClose={onClose} title="Add New Warehouse" maxWidth="max-w-lg">
+    <Modal open={open} onClose={onClose} title="New warehouse" maxWidth="max-w-lg">
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -86,9 +87,9 @@ export function QuickAddWarehouseModal({
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Input
-            label="Warehouse Name"
+            label="Warehouse name"
             required
-            placeholder="e.g. City Annex"
+            placeholder="City godown"
             value={name}
             onChange={(e) => {
               const v = e.target.value;
@@ -100,9 +101,9 @@ export function QuickAddWarehouseModal({
             autoFocus
           />
           <Input
-            label="Code"
+            label="Short code"
             required
-            placeholder="e.g. ANNEX-01"
+            placeholder="CITY"
             value={code}
             onChange={(e) => {
               setCodeEdited(true);
@@ -110,12 +111,12 @@ export function QuickAddWarehouseModal({
             }}
           />
           <Input
-            label="Contact Person"
+            label="Who runs it"
             value={contactPerson}
             onChange={(e) => setContactPerson(e.target.value)}
           />
           <Input
-            label="Contact Number"
+            label="Their phone"
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
           />
@@ -126,13 +127,13 @@ export function QuickAddWarehouseModal({
           value={address}
           onChange={(e) => setAddress(e.target.value)}
         />
-        <label className="flex items-center gap-2 text-xs text-ink cursor-pointer">
+        <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
           <input
             type="checkbox"
             checked={isDefault}
             onChange={(e) => setIsDefault(e.target.checked)}
           />
-          Set as default stock warehouse
+          Use this one first for stock
         </label>
         <div className="flex justify-end gap-2 pt-3 border-t border-line">
           <Button type="button" variant="secondary" onClick={onClose}>
@@ -143,7 +144,7 @@ export function QuickAddWarehouseModal({
             isLoading={saveMutation.isPending}
             disabled={!name.trim() || !code.trim()}
           >
-            Create Warehouse
+            Save warehouse
           </Button>
         </div>
       </form>

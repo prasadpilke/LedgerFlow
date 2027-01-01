@@ -6,7 +6,7 @@ const SIZES = {
   lg: 'h-20 w-20 text-2xl',
 };
 
-/** Round profile picture: the photo when there is one, otherwise initials on navy. */
+/** Round profile picture: the photo when there is one, otherwise initials on the brand colour. */
 export function Avatar({
   name,
   initials,

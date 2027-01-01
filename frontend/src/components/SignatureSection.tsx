@@ -1,3 +1,5 @@
+/** Picks the signature or stamp for a document, or uploads a new one. */
+
 import { Upload } from 'lucide-react';
 import { useState } from 'react';
 import { IMAGE_ACCEPT, useBusinessImages } from '../hooks/useBusinessImages';
@@ -13,7 +15,7 @@ export interface SavedSignature {
 }
 
 /**
- * Signature & Stamp of one document. Until the user changes something it follows the saved
+ * Signature and stamp of one document. Until the user changes something it follows the saved
  * defaults of the business: on when there is a default image, off otherwise. A document that is
  * being edited starts from its own `initial` signature.
  */
@@ -70,7 +72,7 @@ export function SignatureSection({
           {saved.map((i) => (
             <option key={i.id} value={i.url}>
               {i.name}
-              {i.isDefault ? ' (Default)' : ''}
+              {i.isDefault ? ' (usual one)' : ''}
             </option>
           ))}
           {selected && !saved.some((i) => i.url === selected) && (
@@ -86,11 +88,11 @@ export function SignatureSection({
                 className="max-h-full max-w-full object-contain"
               />
             ) : (
-              <span className="text-[11px] text-slate-500">No image</span>
+              <span className="text-xs text-slate-500">No image</span>
             )}
           </div>
-          <label className="inline-flex items-center gap-1.5 text-xs font-medium text-brand cursor-pointer hover:underline">
-            <Upload className="h-3.5 w-3.5" />
+          <label className="inline-flex items-center gap-1.5 text-sm font-semibold text-brand cursor-pointer hover:underline underline-offset-4">
+            <Upload className="h-4 w-4" strokeWidth={1.75} />
             Upload {label.toLowerCase()}
             <input
               type="file"
@@ -115,22 +117,18 @@ export function SignatureSection({
   };
 
   return (
-    <section className="p-4 bg-surface-bg border border-line rounded-md space-y-3">
-      <div className="flex items-center justify-between gap-3">
+    <section className="space-y-3">
+      <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
-            Signature &amp; Stamp
-          </p>
-          <p className="text-xs text-ink-secondary mt-0.5">
-            Printed in the Authorized Signatory block of the bill, PDF and shared link.
-          </p>
+          <h3 className="text-sm font-semibold text-ink">Signature and stamp</h3>
+          <p className="text-sm text-ink-secondary">Printed at the foot of the paper and on the shared link.</p>
         </div>
-        <ToggleSwitch checked={value.showSignature} onChange={toggle} label="Signature & Stamp" />
+        <ToggleSwitch checked={value.showSignature} onChange={toggle} label="Signature and stamp" />
       </div>
       {value.showSignature && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {picker('signature', 'Signature')}
-          {picker('stamp', 'Company Stamp')}
+          {picker('stamp', 'Company stamp')}
         </div>
       )}
     </section>

@@ -3,16 +3,17 @@ import { useNavigate } from 'react-router-dom';
 import { Button } from '../../components/ui/Button';
 import { ErrorPageTemplate } from './ErrorPageTemplate';
 
+/** 404: there is no such page. */
 export function NotFoundPage() {
   const navigate = useNavigate();
   return (
     <ErrorPageTemplate
-      code="404 | Page Not Found"
-      title="We couldn't find that page"
-      description="The page you requested does not exist or may have been moved."
+      code="Page not found"
+      title="There is nothing at this address"
+      description="The link may be old, or a letter in it may be wrong."
       icon={FileQuestion}
       actions={
-        <Button onClick={() => navigate('/dashboard')}>Return to Dashboard</Button>
+        <Button onClick={() => navigate('/dashboard')}>Go to the start page</Button>
       }
     />
   );

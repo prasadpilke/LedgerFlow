@@ -8,7 +8,9 @@ import type { DatabaseProvider, FileStorageProvider } from '../../providers/inte
 import { GST_TYPES, isStandardGstRate } from '../../utils/gstOptions.js';
 import { validateAndSanitizeImage } from '../../utils/imageValidation.js';
 import { ForbiddenError } from '../../utils/errors.js';
+import { isoDate } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import { canViewProductCosts } from './productAccess.js';
 import { ProductService } from './product.service.js';
 
 const nullableOptionalPrice = z.preprocess(
@@ -54,6 +56,16 @@ const createProductSchema = z.object({
   minStockLevel: z.coerce.number().min(0).optional().default(0),
   hasVariants: z.boolean().optional().default(false),
   trackBatches: z.boolean().optional().default(false),
+  /** Work such as fitting or delivery: sold without stock. */
+  isService: z.boolean().optional().default(false),
+  openingBatchNumber: z.string().trim().max(100).optional(),
+  /** The expiry date of the opening stock, or of the stock in hand when dates are turned on. */
+  openingExpiryDate: isoDate.optional(),
+  openingManufacturingDate: isoDate.optional(),
+  looseUnitId: nullableOptionalUuid,
+  piecesPerUnit: z.coerce.number().int().min(2).max(10000).nullable().optional(),
+  loosePrice: nullableOptionalPrice,
+  looseBarcode: z.string().trim().max(120).nullable().optional(),
   warehouseId: z.string().uuid().optional(),
 });
 
@@ -69,11 +81,20 @@ const createVariantSchema = z.object({
   purchasePrice: z.coerce.number().min(0).nullable().optional(),
   sellingPrice: nullableOptionalPrice,
   openingStock: z.coerce.number().min(0).optional().default(0),
+  openingBatchNumber: z.string().trim().max(100).optional(),
+  openingExpiryDate: isoDate.optional(),
+  openingManufacturingDate: isoDate.optional(),
   warehouseId: z.string().uuid().optional(),
 });
 
 const updateVariantSchema = createVariantSchema
-  .omit({ openingStock: true, warehouseId: true })
+  .omit({
+    openingStock: true,
+    openingBatchNumber: true,
+    openingExpiryDate: true,
+    openingManufacturingDate: true,
+    warehouseId: true,
+  })
   .partial()
   .extend({ isActive: z.boolean().optional() });
 
@@ -81,17 +102,6 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
 });
-
-function canViewProductCosts(req: Request): boolean {
-  const tenant = req.tenant;
-  if (!tenant) return false;
-  return (
-    tenant.isOwner ||
-    tenant.permissions.has('purchase_bills:view') ||
-    tenant.permissions.has('purchase_orders:view') ||
-    tenant.permissions.has('reports:view')
-  );
-}
 
 function assertOpeningStockAllowed(req: Request): void {
   const { isOwner, permissions } = req.tenant!;
@@ -120,6 +130,7 @@ function redactProductCost<T extends Record<string, any>>(product: T, allowed: b
   return copy as T;
 }
 
+/** Routes of products, their variants, barcodes and pictures. */
 export function createProductRouter(
   dbProvider: DatabaseProvider,
   storageProvider: FileStorageProvider,
@@ -135,6 +146,10 @@ export function createProductRouter(
           warehouseId: z.string().uuid().optional(),
           status: z.enum(['active', 'archived', 'all']).optional(),
           lowStockOnly: z
+            .string()
+            .optional()
+            .transform((v) => v === 'true'),
+          withVariants: z
             .string()
             .optional()
             .transform((v) => v === 'true'),
@@ -193,7 +208,7 @@ export function createProductRouter(
 
   router.get(
     '/:id',
-    requirePermission('products:view'),
+    requirePermission('products:view', 'stock_adjustments:create'),
     async (req: Request, res: Response, next) => {
       try {
         const product = await service.getProductById(
@@ -342,6 +357,23 @@ export function createProductRouter(
     async (req: Request, res: Response, next) => {
       try {
         const product = await service.archiveProduct(
+          req.tenant!.organizationId,
+          req.auth!.userId,
+          String(req.params.id),
+        );
+        res.json({ success: true, data: product });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/:id/restore',
+    requirePermission('products:edit'),
+    async (req: Request, res: Response, next) => {
+      try {
+        const product = await service.restoreProduct(
           req.tenant!.organizationId,
           req.auth!.userId,
           String(req.params.id),

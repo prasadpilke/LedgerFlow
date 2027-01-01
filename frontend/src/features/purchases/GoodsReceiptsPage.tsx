@@ -1,28 +1,33 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Eye, FileText, Plus, Trash2 } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  QuickAddProductModal,
   QuickAddSupplierModal,
   QuickAddWarehouseModal,
 } from '../../components/quick-add';
+import { ExpiryMark, ExpiryPopup, NO_DATES, packPayload, type PackDates } from '../../components/ExpiryPopup';
+import { ItemPicker } from '../../components/ItemPicker';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, OpenRow, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { Line, LineField, Lines } from '../../components/ui/Lines';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { StockQuantity } from '../../components/ui/StockQuantity';
 import { Textarea } from '../../components/ui/Textarea';
+import { useCreateParam } from '../../hooks/useCreateParam';
+import { sellableKey, useCatalogItems, type SellableItem } from '../../hooks/useSellableItems';
 import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { PaginatedData, Product, Supplier } from '../../types/api';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
+import type { PaginatedData, Supplier } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
-import { quantityInputProps } from '../../utils/unitPrecision';
+import { stockNumber, stockProblem, stockText, toStockInput } from '../../utils/stockUnits';
 
 interface GrnRow {
   id: string;
@@ -43,6 +48,9 @@ interface GrnDetail {
     id: string;
     productName: string;
     sku: string;
+    unitShortName: string;
+    looseUnitShortName: string | null;
+    piecesPerUnit: number | null;
     receivedQuantity: string;
     damagedQuantity: string;
     unitCost: string;
@@ -54,18 +62,26 @@ interface GrnDetail {
 
 interface GrnLineDraft {
   purchaseOrderItemId?: string | null;
-  productId: string;
+  item: SellableItem | null;
+  /** Typed as in utils/stockUnits: "4", or "4+3" for 4 boxes and 3 pieces. */
   receivedQuantity: string;
   damagedQuantity: string;
   unitCost: string;
-  batchNumber: string;
-  expiryDate: string;
+  dates: PackDates;
 }
+
+const EMPTY_LINE: GrnLineDraft = {
+  item: null,
+  receivedQuantity: '1',
+  damagedQuantity: '0',
+  unitCost: '0',
+  dates: NO_DATES,
+};
 
 export function GoodsReceiptsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const canCreate = hasPermission('goods_receipts:create');
@@ -82,19 +98,15 @@ export function GoodsReceiptsPage() {
   const [notes, setNotes] = useState('');
   const [createPurchaseBill, setCreatePurchaseBill] = useState(true);
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState('');
-  const [lines, setLines] = useState<GrnLineDraft[]>([
-    { productId: '', receivedQuantity: '1', damagedQuantity: '0', unitCost: '0', batchNumber: '', expiryDate: '' },
-  ]);
+  const [lines, setLines] = useState<GrnLineDraft[]>([EMPTY_LINE]);
+  /** The line whose expiry date is being asked for. */
+  const [datesFor, setDatesFor] = useState<number | null>(null);
   const [supQuickOpen, setSupQuickOpen] = useState(false);
   const [supInitialName, setSupInitialName] = useState('');
   const [whQuickOpen, setWhQuickOpen] = useState(false);
   const [whInitialName, setWhInitialName] = useState('');
-  const [prodQuickOpen, setProdQuickOpen] = useState(false);
-  const [prodInitialName, setProdInitialName] = useState('');
-  const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraSuppliers, setExtraSuppliers] = useState<Supplier[]>([]);
   const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice('stock');
-  const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   useEffect(() => {
     const qPo = searchParams.get('poId');
@@ -118,16 +130,19 @@ export function GoodsReceiptsPage() {
     queryFn: () => apiClient.get<GrnDetail>(`/goods-receipts/${detailId}`),
   });
 
+  const catalog = useCatalogItems(createOpen);
+
   const poDetailQ = useQuery({
     queryKey: ['po-for-grn', purchaseOrderId],
     enabled: createOpen && Boolean(purchaseOrderId),
     queryFn: () =>
       apiClient.get<{
-        purchaseOrder: { id: string; supplierId: string; warehouseId: string };
+        purchaseOrder: { id: string; poNumber: string; supplierId: string; warehouseId: string };
         items: Array<{
           id: string;
           productId: string;
-          quantity: string;
+          variantId: string | null;
+          orderedQuantity: string;
           receivedQuantity: string;
           unitCost: string;
         }>;
@@ -135,139 +150,238 @@ export function GoodsReceiptsPage() {
   });
 
   useEffect(() => {
-    if (poDetailQ.data && purchaseOrderId) {
+    if (poDetailQ.data && purchaseOrderId && catalog.length > 0) {
       setSupplierId(poDetailQ.data.purchaseOrder.supplierId);
       setWarehouseId(poDetailQ.data.purchaseOrder.warehouseId);
       const poLines = poDetailQ.data.items
-        .map((it) => ({
-          purchaseOrderItemId: it.id,
-          productId: it.productId,
-          receivedQuantity: String(Math.max(0, Number(it.quantity) - Number(it.receivedQuantity))),
-          damagedQuantity: '0',
-          unitCost: it.unitCost,
-          batchNumber: '',
-          expiryDate: '',
-        }))
-        .filter((l) => Number(l.receivedQuantity) > 0);
+        .filter((it) => Number(it.orderedQuantity) > Number(it.receivedQuantity))
+        .map((it) => {
+          const item = catalog.find((c) => c.key === sellableKey(it.productId, it.variantId)) ?? null;
+          return {
+            ...EMPTY_LINE,
+            purchaseOrderItemId: it.id,
+            item,
+            receivedQuantity: toStockInput(Number(it.orderedQuantity) - Number(it.receivedQuantity), item ?? undefined),
+            unitCost: it.unitCost,
+          };
+        });
       if (poLines.length > 0) setLines(poLines);
     }
-  }, [poDetailQ.data, purchaseOrderId]);
+  }, [poDetailQ.data, purchaseOrderId, catalog]);
 
   const suppliersQ = useQuery({
     queryKey: ['suppliers-lookup-grn'],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Supplier>>('/suppliers?limit=100'),
+    queryFn: () => apiClient.getAll<Supplier>('/suppliers?status=active'),
   });
 
-  const productsQ = useQuery({
-    queryKey: ['products-lookup-grn'],
-    enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
-  });
+  const lacksDate = (l: GrnLineDraft) =>
+    Boolean(l.item?.trackBatches && !l.dates.expiryDate && stockNumber(l.receivedQuantity, l.item) > 0);
+
+  /** Saves the dates of one line and goes on to the next line that has none yet. */
+  const saveDates = (dates: PackDates) => {
+    if (datesFor === null) return;
+    updateLine(datesFor, { dates });
+    const next = lines.findIndex((l, i) => i !== datesFor && lacksDate(l));
+    setDatesFor(next >= 0 ? next : null);
+  };
+
+  /** An empty form for the next delivery, which has nothing to do with the last order. */
+  const closeForm = () => {
+    setCreateOpen(false);
+    setPurchaseOrderId('');
+    setSupplierId('');
+    setNotes('');
+    setSupplierInvoiceNumber('');
+    setCreatePurchaseBill(true);
+    setLines([EMPTY_LINE]);
+    setDatesFor(null);
+    if (searchParams.has('poId')) setSearchParams({}, { replace: true });
+  };
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/goods-receipts', {
+    mutationFn: async () => {
+      const arrived = lines.flatMap(({ item, ...l }) =>
+        item && (stockNumber(l.receivedQuantity, item) > 0 || stockNumber(l.damagedQuantity, item) > 0)
+          ? [{ ...l, item }]
+          : [],
+      );
+      if (arrived.length === 0) throw new FormError('Add at least one product that arrived');
+      for (const l of arrived) {
+        const problem =
+          stockProblem(l.receivedQuantity || '0', l.item, { allowZero: true }) ??
+          stockProblem(l.damagedQuantity || '0', l.item, { allowZero: true });
+        if (problem) throw new FormError(`${l.item.name}: ${problem}`);
+      }
+      const undated = lines.findIndex(lacksDate);
+      if (undated >= 0) {
+        setDatesFor(undated);
+        throw new FormError(`Enter the expiry date of ${lines[undated].item?.name}`);
+      }
+      return apiClient.post<{ linkedBill: { purchaseNumber: string } | null }>('/goods-receipts', {
         supplierId,
         purchaseOrderId: purchaseOrderId || null,
         warehouseId: warehouseId || undefined,
         notes: notes || undefined,
-        createPurchaseBill,
+        createPurchaseBill: createPurchaseBill && canCreateBill,
         supplierInvoiceNumber: supplierInvoiceNumber || undefined,
-        items: lines
-          .filter((l) => l.productId && (Number(l.receivedQuantity) > 0 || Number(l.damagedQuantity) > 0))
-          .map((l) => ({
-            purchaseOrderItemId: l.purchaseOrderItemId || null,
-            productId: l.productId,
-            receivedQuantity: Number(l.receivedQuantity || 0),
-            damagedQuantity: Number(l.damagedQuantity || 0),
-            unitCost: Number(l.unitCost || 0),
-            batchNumber: l.batchNumber || undefined,
-            expiryDate: l.expiryDate || undefined,
-          })),
-      }),
-    onSuccess: () => {
+        items: arrived.map((l) => ({
+          purchaseOrderItemId: l.purchaseOrderItemId || null,
+          productId: l.item.productId,
+          variantId: l.item.variantId,
+          receivedQuantity: stockNumber(l.receivedQuantity, l.item),
+          damagedQuantity: stockNumber(l.damagedQuantity, l.item),
+          unitCost: Number(l.unitCost || 0),
+          ...(l.item.trackBatches && packPayload(l.dates)),
+        })),
+      });
+    },
+    onSuccess: ({ linkedBill: bill }) => {
       syncEntity(qc, 'purchases', { businessId: activeOrg?.organizationId });
       syncEntity(qc, 'purchaseOrders', { businessId: activeOrg?.organizationId });
-      setCreateOpen(false);
-      setPurchaseOrderId('');
-      setNotes('');
-      showToast('success', 'Goods receipt posted & stock updated');
+      const anyGood = lines.some((l) => l.item && stockNumber(l.receivedQuantity, l.item) > 0);
+      closeForm();
+      showToast(
+        'success',
+        anyGood ? 'Goods added to stock' : 'Delivery saved. Nothing was added to stock',
+        bill ? `Purchase bill ${bill.purchaseNumber} is ready.` : undefined,
+      );
     },
     onError: (err) => {
-      showToast('error', 'GRN failed', apiErrorMessage(err));
+      showToast('error', 'The goods were not saved', apiErrorMessage(err));
     },
   });
 
   const createBillMutation = useMutation({
     mutationFn: (id: string) =>
-      apiClient.post<{ id: string; purchaseNumber: string }>(`/goods-receipts/${id}/create-bill`, {}),
-    onSuccess: (bill) => {
+      apiClient.post<{ purchase: { id: string; purchaseNumber: string } }>(`/goods-receipts/${id}/create-bill`, {}),
+    onSuccess: ({ purchase: bill }) => {
       syncEntity(qc, 'purchases', { businessId: activeOrg?.organizationId });
       qc.invalidateQueries({ queryKey: ['goods-receipt', detailId] });
-      showToast('success', `Purchase Bill ${bill.purchaseNumber} created`);
+      showToast('success', `Purchase bill ${bill.purchaseNumber} saved`);
       navigate(`/purchases/${bill.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Bill creation failed', apiErrorMessage(err));
+      showToast('error', 'The bill was not made', apiErrorMessage(err));
     },
   });
 
-  const products = mergeCreated(productsQ.data?.items, extraProducts);
-  const unitOf = (productId: string) => products.find((p) => p.id === productId)?.unitShortName;
+  const suppliers = mergeCreated(suppliersQ.data?.items, extraSuppliers);
 
   const columns: ColumnDef<GrnRow>[] = [
-    { key: 'grnNumber', header: 'GRN #', render: (g) => <span className="font-mono font-medium">{g.grnNumber}</span> },
-    { key: 'receiptDate', header: 'Date', render: (g) => formatDate(g.receiptDate) },
-    { key: 'poNumber', header: 'PO Ref', render: (g) => <span className="font-mono text-xs">{g.poNumber || 'Direct'}</span> },
-    { key: 'supplierName', header: 'Supplier', render: (g) => g.supplierName },
-    { key: 'warehouseName', header: 'Warehouse', render: (g) => g.warehouseName },
     {
-      key: 'actions',
-      header: 'Actions',
-      align: 'right',
+      key: 'supplierName',
+      header: 'Supplier',
       render: (g) => (
-        <Button size="sm" variant="ghost" onClick={() => setDetailId(g.id)}>
-          <Eye className="w-3.5 h-3.5 mr-1" />
-          Details
-        </Button>
+        <>
+          <OpenRow onClick={() => setDetailId(g.id)}>{g.supplierName}</OpenRow>
+          <span className="block text-ink-secondary">{g.grnNumber}</span>
+        </>
+      ),
+    },
+    { key: 'receiptDate', header: 'Arrived on', render: (g) => formatDate(g.receiptDate) },
+    { key: 'poNumber', header: 'Purchase order', render: (g) => g.poNumber || 'None' },
+    { key: 'warehouseName', header: 'Put in', render: (g) => g.warehouseName },
+  ];
+
+  const itemColumns: ColumnDef<GrnDetail['items'][number]>[] = [
+    {
+      key: 'productName',
+      header: 'Product',
+      render: (it) => (
+        <>
+          <span className="font-semibold">{it.productName}</span>
+          <span className="block text-ink-secondary">{it.sku}</span>
+        </>
+      ),
+    },
+    { key: 'receivedQuantity', header: 'Good', align: 'right', render: (it) => stockText(it.receivedQuantity, it) },
+    {
+      key: 'damagedQuantity',
+      header: 'Damaged',
+      align: 'right',
+      render: (it) => (
+        <span className={Number(it.damagedQuantity) > 0 ? 'font-semibold text-status-errorText' : ''}>
+          {stockText(it.damagedQuantity, it)}
+        </span>
+      ),
+    },
+    { key: 'unitCost', header: 'Rate', align: 'right', render: (it) => formatCurrency(it.unitCost, currency) },
+    {
+      key: 'batchNumber',
+      header: 'Batch',
+      render: (it) => (
+        <>
+          {it.batchNumber || '-'}
+          {it.expiryDate && <span className="block text-ink-secondary">expires {formatDate(it.expiryDate)}</span>}
+        </>
       ),
     },
   ];
 
+  const receipt = detailQ.data?.goodsReceipt;
+  const linkedBill = detailQ.data?.linkedBill;
+
+  const updateLine = (index: number, change: Partial<GrnLineDraft>) =>
+    setLines((p) => p.map((x, i) => (i === index ? { ...x, ...change } : x)));
+
+  useCreateParam(() => setCreateOpen(true));
+
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Goods Receipts (GRN)"
-        subtitle="Receive supplier shipments into warehouses, record damaged quantities & batch/expiry details"
+        title="Goods received"
+        subtitle="Check deliveries into a warehouse, and note damaged pieces, batch and expiry."
         actions={
           canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
-              <Plus className="w-4 h-4 mr-1.5" />
-              Record Goods Receipt
+              <Plus className="h-4 w-4" />
+              Receive goods
             </Button>
           ) : undefined
         }
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data?.items ?? []}
-          rowKey={(g) => g.id}
-          isLoading={listQ.isLoading}
-          search={search}
-          onSearchChange={(v) => {
-            setSearch(v);
-            setPage(1);
-          }}
-          searchPlaceholder="Search GRN # or supplier..."
-          pagination={listQ.data?.pagination}
-          onPageChange={setPage}
-        />
-      </Card>
+      <DataTable
+        columns={columns}
+        data={listQ.data?.items ?? []}
+        rowKey={(g) => g.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        emptyTitle="No deliveries here"
+        emptyMessage="Check one in with Receive goods when a supplier delivers."
+        search={search}
+        onSearchChange={(v) => {
+          setSearch(v);
+          setPage(1);
+        }}
+        searchPlaceholder="Search supplier or number"
+        pagination={listQ.data?.pagination}
+        onPageChange={setPage}
+      />
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Record Goods Receipt Note (GRN)" maxWidth="max-w-5xl">
+      <Slip
+        open={createOpen}
+        onClose={closeForm}
+        title="Receive goods"
+        hint="Count the delivery in. Only the good pieces are added to stock."
+        width="full"
+        facts={[
+          ...(purchaseOrderId
+            ? [{ label: 'For order', value: poDetailQ.data?.purchaseOrder.poNumber ?? 'Opening it' }]
+            : []),
+          { label: 'Supplier', value: suppliers.find((s) => s.id === supplierId)?.name },
+          { label: 'Put them in', value: warehouses.find((w) => w.id === warehouseId)?.name },
+          { label: 'Products', value: lines.filter((l) => l.item).length },
+          {
+            label: 'Value of the good pieces',
+            value: formatCurrency(
+              lines.reduce((sum, l) => sum + stockNumber(l.receivedQuantity, l.item ?? undefined) * Number(l.unitCost), 0),
+              currency,
+            ),
+          },
+        ]}
+      >
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -279,9 +393,11 @@ export function GoodsReceiptsPage() {
             <Select
               label="Supplier"
               required
+              // The order says who delivers.
+              disabled={Boolean(purchaseOrderId)}
               value={supplierId}
               onChange={(e) => setSupplierId(e.target.value)}
-              addNewLabel="Add New Supplier"
+              addNewLabel="New supplier"
               onAddNew={
                 hasPermission('vendors:create')
                   ? (q) => {
@@ -291,18 +407,18 @@ export function GoodsReceiptsPage() {
                   : undefined
               }
             >
-              <option value="">Select supplier...</option>
-              {mergeCreated(suppliersQ.data?.items, extraSuppliers).map((s) => (
+              <option value="">Choose a supplier</option>
+              {suppliers.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                 </option>
               ))}
             </Select>
             <Select
-              label="Warehouse"
+              label="Put them in"
               value={warehouseId}
               onChange={(e) => setWarehouseId(e.target.value)}
-              addNewLabel="Add New Warehouse"
+              addNewLabel="New warehouse"
               onAddNew={
                 hasPermission('warehouses:create')
                   ? (q) => {
@@ -319,223 +435,161 @@ export function GoodsReceiptsPage() {
               ))}
             </Select>
             <Input
-              label="Supplier Bill Ref (Optional)"
+              label="Their bill no. (optional)"
               value={supplierInvoiceNumber}
               onChange={(e) => setSupplierInvoiceNumber(e.target.value)}
             />
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-ink">Received Items &amp; Batches</label>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() =>
-                  setLines((p) => [
-                    ...p,
-                    { productId: '', receivedQuantity: '1', damagedQuantity: '0', unitCost: '0', batchNumber: '', expiryDate: '' },
-                  ])
-                }
-              >
-                + Add Line
-              </Button>
-            </div>
+          <Lines
+            title="What arrived"
+            onAdd={() => setLines((p) => [...p, EMPTY_LINE])}
+          >
             {lines.map((line, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-end bg-canvas p-2 rounded border border-line">
-                <div className="col-span-4">
-                  <Select
-                    label={idx === 0 ? 'Product' : undefined}
-                    value={line.productId}
-                    onChange={(e) => {
-                      const prod = products.find((pr) => pr.id === e.target.value);
-                      setLines((p) =>
-                        p.map((x, i) =>
-                          i === idx
-                            ? { ...x, productId: e.target.value, unitCost: prod?.purchasePrice ?? '0' }
-                            : x,
-                        ),
-                      );
+              <Line
+                key={idx}
+                number={idx + 1}
+                long
+                onRemove={lines.length > 1 ? () => setLines((p) => p.filter((_, i) => i !== idx)) : undefined}
+              >
+                <div className="w-full">
+                  <ItemPicker
+                    label="Product"
+                    items={catalog}
+                    value={line.item}
+                    onChange={(item) => {
+                      updateLine(idx, {
+                        item,
+                        purchaseOrderItemId: null,
+                        dates: NO_DATES,
+                        unitCost: String(Number(item?.purchasePrice ?? 0)),
+                      });
+                      if (item?.trackBatches) setDatesFor(idx);
                     }}
-                    addNewLabel="Add New Product"
-                    onAddNew={
-                      hasPermission('products:create')
-                        ? (q) => {
-                            setProdInitialName(q);
-                            setPendingProdLineIdx(idx);
-                            setProdQuickOpen(true);
-                          }
-                        : undefined
-                    }
-                  >
-                    <option value="">Select product...</option>
-                    {products.map((pr) => (
-                      <option key={pr.id} value={pr.id}>
-                        {pr.name} ({pr.sku})
-                      </option>
-                    ))}
-                  </Select>
+                  />
                 </div>
-                <div className="col-span-2">
-                  <Input
-                    label={idx === 0 ? 'Good Qty' : undefined}
-                    {...quantityInputProps(unitOf(line.productId), { allowZero: true })}
+                <LineField size="stock">
+                  <StockQuantity
+                    label="Good"
+                    allowZero
+                    item={line.item ?? undefined}
                     value={line.receivedQuantity}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, receivedQuantity: e.target.value } : x)),
-                      )
-                    }
+                    onChange={(receivedQuantity) => updateLine(idx, { receivedQuantity })}
                   />
-                </div>
-                <div className="col-span-1">
-                  <Input
-                    label={idx === 0 ? 'Dmg' : undefined}
-                    {...quantityInputProps(unitOf(line.productId), { allowZero: true })}
+                </LineField>
+                <LineField size="stock">
+                  <StockQuantity
+                    label="Damaged"
+                    allowZero
+                    item={line.item ?? undefined}
                     value={line.damagedQuantity}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, damagedQuantity: e.target.value } : x)),
-                      )
-                    }
+                    onChange={(damagedQuantity) => updateLine(idx, { damagedQuantity })}
                   />
-                </div>
-                <div className="col-span-2">
+                </LineField>
+                <LineField size="money">
                   <Input
-                    label={idx === 0 ? 'Cost' : undefined}
+                    label="Rate"
                     type="number"
                     min="0"
                     step="0.01"
                     value={line.unitCost}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, unitCost: e.target.value } : x)),
-                      )
-                    }
+                    onChange={(e) => updateLine(idx, { unitCost: e.target.value })}
                   />
-                </div>
-                <div className="col-span-2">
-                  <Input
-                    label={idx === 0 ? 'Batch #' : undefined}
-                    placeholder="Optional"
-                    value={line.batchNumber}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, batchNumber: e.target.value } : x)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="col-span-1 flex justify-end">
-                  {lines.length > 1 && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
-                    >
-                      <Trash2 className="w-4 h-4 text-status-danger" />
-                    </Button>
-                  )}
-                </div>
-              </div>
+                </LineField>
+                {line.item?.trackBatches && (
+                  <div className="w-full">
+                    <ExpiryMark value={line.dates} product={line.item.name} onOpen={() => setDatesFor(idx)} />
+                  </div>
+                )}
+              </Line>
             ))}
-          </div>
+          </Lines>
 
-          <Textarea label="Notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+          <Textarea label="Note (optional)" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
 
-          <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
-            <input
-              type="checkbox"
-              checked={createPurchaseBill}
-              onChange={(e) => setCreatePurchaseBill(e.target.checked)}
-            />
-            Automatically create supplier Purchase Bill for received quantities
-          </label>
+          {canCreateBill && (
+            <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={createPurchaseBill}
+                onChange={(e) => setCreatePurchaseBill(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Make the purchase bill too</span>
+                <span className="block text-ink-secondary">
+                  For the good pieces. If you leave it out, you can make it later from this delivery.
+                </span>
+              </span>
+            </label>
+          )}
 
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={closeForm}>
               Cancel
             </Button>
             <Button type="submit" isLoading={createMutation.isPending}>
-              Post Goods Receipt
+              Add to stock
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
 
-      <Modal
+      <Slip
         open={Boolean(detailId)}
         onClose={() => setDetailId(null)}
-        title={detailQ.data ? `GRN ${detailQ.data.goodsReceipt.grnNumber}` : 'GRN Details'}
-        maxWidth="max-w-3xl"
+        title={receipt ? `Delivery ${receipt.grnNumber}` : 'Delivery'}
+        reading
+        width="full"
+        facts={
+          receipt && [
+            { label: 'Supplier', value: receipt.supplierName },
+            { label: 'Arrived on', value: formatDate(receipt.receiptDate) },
+            { label: 'Put in', value: receipt.warehouseName },
+            { label: 'Purchase order', value: receipt.poNumber || 'None' },
+            { label: 'Purchase bill', value: linkedBill ? linkedBill.purchaseNumber : 'Not made yet' },
+          ]
+        }
       >
-        {detailQ.isLoading || !detailQ.data ? (
-          <p className="py-8 text-center text-sm text-ink-secondary">Loading GRN...</p>
-        ) : (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-canvas border border-line rounded-md p-3 text-xs">
-              <div>
-                <p className="text-ink-muted">Supplier</p>
-                <p className="font-semibold text-ink">{detailQ.data.goodsReceipt.supplierName}</p>
-              </div>
-              <div>
-                <p className="text-ink-muted">Warehouse</p>
-                <p className="font-semibold text-ink">{detailQ.data.goodsReceipt.warehouseName}</p>
-              </div>
-              <div>
-                <p className="text-ink-muted">PO Ref</p>
-                <p className="font-mono font-medium">{detailQ.data.goodsReceipt.poNumber || 'Direct'}</p>
-              </div>
-              <div>
-                <p className="text-ink-muted">Linked Bill</p>
-                <p className="font-mono font-medium">
-                  {detailQ.data.linkedBill ? detailQ.data.linkedBill.purchaseNumber : 'Not billed yet'}
-                </p>
-              </div>
-            </div>
+        {receipt ? (
+          <div className="space-y-5">
+            {receipt.notes && <p className="text-sm text-ink-secondary">{receipt.notes}</p>}
+            <DataTable columns={itemColumns} data={detailQ.data!.items} rowKey={(it) => it.id} />
 
-            <div className="border border-line rounded-md overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-canvas text-xs text-ink-secondary uppercase">
-                  <tr>
-                    <th className="px-3 py-2 text-left">Product</th>
-                    <th className="px-3 py-2 text-right">Received</th>
-                    <th className="px-3 py-2 text-right">Damaged</th>
-                    <th className="px-3 py-2 text-right">Unit Cost</th>
-                    <th className="px-3 py-2 text-left">Batch</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {detailQ.data.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="px-3 py-2">{it.productName}</td>
-                      <td className="px-3 py-2 text-right font-mono">{it.receivedQuantity}</td>
-                      <td className="px-3 py-2 text-right font-mono text-status-danger">{it.damagedQuantity}</td>
-                      <td className="px-3 py-2 text-right">{formatCurrency(it.unitCost, currency)}</td>
-                      <td className="px-3 py-2 font-mono text-xs">{it.batchNumber || '-'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {canCreateBill && !detailQ.data.linkedBill && (
-              <div className="flex justify-end">
+            {canCreateBill && !linkedBill && (
+              <SlipFooter>
                 <Button
-                  size="sm"
-                  onClick={() => createBillMutation.mutate(detailQ.data!.goodsReceipt.id)}
+                  onClick={() => createBillMutation.mutate(receipt.id)}
                   isLoading={createBillMutation.isPending}
                 >
-                  <FileText className="w-3.5 h-3.5 mr-1" />
-                  Create Supplier Purchase Bill
+                  Make the purchase bill
                 </Button>
-              </div>
+              </SlipFooter>
             )}
           </div>
+        ) : (
+          <p className="text-sm text-ink-secondary">
+            {detailQ.isError ? apiErrorMessage(detailQ.error) : 'Opening the delivery'}
+          </p>
         )}
-      </Modal>
+      </Slip>
+
+      <ExpiryPopup
+        open={createOpen && datesFor !== null}
+        onClose={() => setDatesFor(null)}
+        product={(datesFor !== null && lines[datesFor]?.item?.name) || 'This product'}
+        about={
+          datesFor !== null && lines[datesFor]?.item
+            ? stockText(stockNumber(lines[datesFor].receivedQuantity, lines[datesFor].item), lines[datesFor].item)
+            : undefined
+        }
+        value={(datesFor !== null && lines[datesFor]?.dates) || NO_DATES}
+        onSave={saveDates}
+      >
+        <p className="text-sm text-ink-secondary">
+          Packs with different dates? Add the product once for each date.
+        </p>
+      </ExpiryPopup>
 
       <QuickAddSupplierModal
         open={supQuickOpen}
@@ -551,27 +605,6 @@ export function GoodsReceiptsPage() {
         onClose={() => setWhQuickOpen(false)}
         initialName={whInitialName}
         onCreated={addWarehouse}
-      />
-      <QuickAddProductModal
-        open={prodQuickOpen}
-        onClose={() => {
-          setProdQuickOpen(false);
-          setPendingProdLineIdx(null);
-        }}
-        initialName={prodInitialName}
-        onCreated={(prod) => {
-          setExtraProducts((p) => [...p, prod]);
-          if (pendingProdLineIdx !== null) {
-            setLines((prev) =>
-              prev.map((x, i) =>
-                i === pendingProdLineIdx
-                  ? { ...x, productId: prod.id, unitCost: String(prod.purchasePrice) }
-                  : x,
-              ),
-            );
-          }
-          setPendingProdLineIdx(null);
-        }}
       />
     </div>
   );

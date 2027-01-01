@@ -1,119 +1,145 @@
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { PageHeader, StatusBadge } from '../../components/ui/Card';
+import { PageHeader } from '../../components/ui/Card';
 import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
 import { useAuth } from '../../providers/AuthProvider';
-import { apiClient } from '../../services/apiClient';
-import type { PaginatedData } from '../../types/api';
-import { formatDate, formatNumber } from '../../utils/format';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
+import type { PaginatedData, Warehouse } from '../../types/api';
+import { STOCK_MOVES, stockRegisterColumns, type StockMove } from './stockRegister';
 
-interface MovementItem {
-  id: string;
+interface MovementItem extends StockMove {
   productId: string;
   productName: string;
   sku: string;
-  warehouseName?: string;
-  businessName?: string | null;
-  movementType: string;
-  quantityChange: string;
-  previousBalance: string;
-  newBalance: string;
-  referenceNumber: string | null;
-  remarks: string | null;
-  createdByName: string;
-  createdAt: string;
 }
 
+/** Every item that came in or went out, and why. */
 export function StockHistoryPage() {
   const { activeOrg } = useAuth();
   const [page, setPage] = useState(1);
   const [movementType, setMovementType] = useState('');
+  const [search, setSearch] = useState('');
+  const [warehouseId, setWarehouseId] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+
+  const warehousesQ = useQuery({
+    queryKey: ['warehouses-active'],
+    queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
+  });
+  /** A new filter starts on the first page again. */
+  const filter = (set: (value: string) => void) => (value: string) => {
+    set(value);
+    setPage(1);
+  };
+  const filtered = Boolean(movementType || search || warehouseId || from || to);
 
   const movementsQ = useQuery({
-    queryKey: ['inventory-movements', activeOrg?.organizationId, page, movementType],
+    queryKey: ['inventory-movements', activeOrg?.organizationId, page, movementType, search, warehouseId, from, to],
     queryFn: () => {
       const params = new URLSearchParams({ page: String(page), limit: '25' });
-      if (movementType) params.set('movementType', movementType);
+      for (const [name, value] of Object.entries({ movementType, search, warehouseId, from, to })) {
+        if (value) params.set(name, value);
+      }
       return apiClient.get<PaginatedData<MovementItem>>(`/inventory/movements?${params.toString()}`);
     },
   });
 
   const columns: ColumnDef<MovementItem>[] = [
-    { key: 'createdAt', header: 'Date', render: (m) => formatDate(m.createdAt) },
     {
       key: 'productName',
       header: 'Product',
       render: (m) => (
-        <Link to={`/inventory/products/${m.productId}`} className="font-medium text-brand hover:underline">
-          {m.productName} <span className="text-xs text-ink-secondary">({m.sku})</span>
-        </Link>
+        <>
+          <Link to={`/inventory/products/${m.productId}`} className="font-semibold text-brand hover:underline">
+            {m.productName}
+          </Link>
+          <span className="block text-ink-secondary">{m.sku}</span>
+        </>
       ),
     },
-    {
-      key: 'warehouseName',
-      header: 'Inventory / Business',
-      render: (m) => (
-        <div className="text-xs">
-          <div className="font-medium text-ink">{m.warehouseName || 'Main Warehouse'}</div>
-          {m.businessName && <div className="text-ink-muted">{m.businessName}</div>}
-        </div>
-      ),
-    },
-    { key: 'movementType', header: 'Movement', render: (m) => <StatusBadge status={m.movementType} /> },
-    {
-      key: 'quantityChange',
-      header: 'Qty Change',
-      align: 'right',
-      render: (m) => (
-        <span className={Number(m.quantityChange) >= 0 ? 'text-status-successText font-medium' : 'text-status-errorText font-medium'}>
-          {Number(m.quantityChange) >= 0 ? '+' : ''}
-          {formatNumber(m.quantityChange)}
-        </span>
-      ),
-    },
-    { key: 'previousBalance', header: 'Prev', align: 'right', render: (m) => formatNumber(m.previousBalance) },
-    { key: 'newBalance', header: 'Balance', align: 'right', render: (m) => formatNumber(m.newBalance) },
-    { key: 'referenceNumber', header: 'Reference', render: (m) => m.referenceNumber || '-' },
-    { key: 'remarks', header: 'Remarks', render: (m) => m.remarks || '-' },
-    { key: 'createdByName', header: 'User', render: (m) => m.createdByName },
+    ...stockRegisterColumns<MovementItem>(),
   ];
 
   return (
     <div>
       <PageHeader
-        title="Stock Movement Ledger"
-        subtitle="Immutable audit trail of every stock change across your business"
+        title="Stock history"
+        subtitle="Every item that came in or went out, and why."
       />
       <DataTable
         columns={columns}
         data={movementsQ.data?.items ?? []}
         rowKey={(m) => m.id}
         isLoading={movementsQ.isLoading}
+        error={movementsQ.isError ? apiErrorMessage(movementsQ.error) : null}
+        search={search}
+        onSearchChange={filter(setSearch)}
+        searchPlaceholder="Search product or item code"
+        emptyTitle={filtered ? 'Nothing found' : 'Nothing has moved yet'}
+        emptyMessage={
+          filtered
+            ? 'Try other dates, another place or another search.'
+            : 'Every purchase, sale, transfer and correction is written down here.'
+        }
         pagination={movementsQ.data?.pagination}
         onPageChange={setPage}
         filters={
+          <>
           <div className="w-52">
             <Select
               size="sm"
               searchable={false}
-              aria-label="Filter by movement type"
+              aria-label="What happened"
               value={movementType}
-              onChange={(e) => {
-                setMovementType(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) => filter(setMovementType)(e.target.value)}
             >
-              <option value="">All Movement Types</option>
-              <option value="opening_stock">Opening Stock</option>
-              <option value="purchase_received">Purchase Received</option>
-              <option value="sales_dispatched">Sales Dispatched</option>
-              <option value="positive_adjustment">Positive Adjustment</option>
-              <option value="negative_adjustment">Negative Adjustment</option>
-              <option value="sale_cancelled">Sale Cancelled</option>
+              <option value="">Everything</option>
+              {Object.entries(STOCK_MOVES).map(([code, label]) => (
+                <option key={code} value={code}>
+                  {label}
+                </option>
+              ))}
             </Select>
           </div>
+          <div className="w-48">
+            <Select
+              size="sm"
+              aria-label="Warehouse"
+              value={warehouseId}
+              onChange={(e) => filter(setWarehouseId)(e.target.value)}
+            >
+              <option value="">All warehouses</option>
+              {(warehousesQ.data ?? []).map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <label className="flex items-center gap-2 text-sm text-ink">
+            From
+            <input
+              type="date"
+              className="h-10 rounded-md border border-line-strong bg-surface px-2 text-sm text-ink"
+              value={from}
+              max={to || undefined}
+              onChange={(e) => filter(setFrom)(e.target.value)}
+            />
+          </label>
+          <label className="flex items-center gap-2 text-sm text-ink">
+            To
+            <input
+              type="date"
+              className="h-10 rounded-md border border-line-strong bg-surface px-2 text-sm text-ink"
+              value={to}
+              min={from || undefined}
+              onChange={(e) => filter(setTo)(e.target.value)}
+            />
+          </label>
+          </>
         }
       />
     </div>

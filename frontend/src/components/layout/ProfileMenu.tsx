@@ -5,7 +5,7 @@ import { useDismiss } from '../../hooks/useDismiss';
 import { useAuth } from '../../providers/AuthProvider';
 import { formatMobile } from '../../utils/format';
 import { Avatar } from '../ui/Avatar';
-import { EditProfileDrawer } from './EditProfileDrawer';
+import { EditProfileForm } from './EditProfileForm';
 
 const itemClass =
   'w-full flex items-center gap-2.5 px-4 py-2.5 text-sm text-ink hover:bg-surface-subtle transition-colors focus:outline-none focus-visible:bg-surface-subtle';
@@ -22,7 +22,6 @@ export function ProfileMenu({ onLogout }: { onLogout: () => void }) {
   if (!data) return null;
   const { user } = data;
   const role = activeOrg?.isOwner ? 'Business Owner' : data.roles[0]?.replace(/_/g, ' ') || 'Staff';
-  const title = activeOrg?.designation || role;
   const contact = formatMobile(user.mobileNumber) || user.email;
   const avatar = { name: user.fullName, initials: user.avatarInitials, photo: user.avatarUrl };
 
@@ -34,12 +33,8 @@ export function ProfileMenu({ onLogout }: { onLogout: () => void }) {
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="flex items-center gap-2.5 rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 focus-visible:ring-offset-2"
+        className="flex items-center gap-2.5 rounded-full border-2 border-bar-muted hover:border-bar-on transition-colors"
       >
-        <span className="text-right hidden xl:block max-w-[170px]">
-          <span className="block text-xs font-medium text-ink leading-tight truncate">{user.fullName}</span>
-          <span className="block text-[11px] text-ink-secondary leading-tight capitalize truncate">{title}</span>
-        </span>
         <Avatar {...avatar} />
       </button>
 
@@ -47,13 +42,13 @@ export function ProfileMenu({ onLogout }: { onLogout: () => void }) {
         <div
           role="menu"
           aria-label="Profile"
-          className="absolute right-0 mt-1.5 w-64 rounded-lg border border-line bg-surface-elevated shadow-modal z-50 overflow-hidden lf-pop-in"
+          className="absolute right-0 mt-2 w-64 rounded-md border border-line bg-surface-elevated shadow-modal z-50 overflow-hidden lf-pop-in"
         >
           <div className="flex items-center gap-3 px-4 py-3.5 border-b border-line">
             <Avatar {...avatar} size="md" />
             <div className="min-w-0">
               <p className="text-sm font-semibold text-ink truncate">{user.fullName}</p>
-              <p className="text-xs text-ink-secondary capitalize truncate">{role}</p>
+              <p className="text-xs text-ink-secondary capitalize truncate">{activeOrg?.designation || role}</p>
               {contact && <p className="text-xs text-ink-secondary tabular-nums truncate">{contact}</p>}
             </div>
           </div>
@@ -68,12 +63,12 @@ export function ProfileMenu({ onLogout }: { onLogout: () => void }) {
               }}
             >
               <UserPen className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} />
-              Edit Profile
+              Edit profile
             </button>
             {hasPermission('settings:view') && (
               <Link to="/settings/profile" role="menuitem" className={itemClass} onClick={() => setOpen(false)}>
                 <Building2 className="h-4 w-4 text-ink-secondary" strokeWidth={1.75} />
-                Business Settings
+                Business settings
               </Link>
             )}
           </div>
@@ -88,13 +83,13 @@ export function ProfileMenu({ onLogout }: { onLogout: () => void }) {
               }}
             >
               <LogOut className="h-4 w-4" strokeWidth={1.75} />
-              Log Out
+              Log out
             </button>
           </div>
         </div>
       )}
 
-      <EditProfileDrawer open={editing} onClose={closeEditor} />
+      <EditProfileForm open={editing} onClose={closeEditor} />
     </div>
   );
 }

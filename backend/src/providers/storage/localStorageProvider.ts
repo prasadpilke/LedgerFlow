@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { FileStorageProvider, FileUploadInput } from '../interfaces.js';
 
+/** Keeps uploaded files in a folder on this computer. */
 export class LocalStorageProvider implements FileStorageProvider {
   private readonly baseDir: string;
 

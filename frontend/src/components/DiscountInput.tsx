@@ -31,14 +31,14 @@ export function DiscountInput({
         aria-label={`Discount for ${itemLabel}`}
         value={value}
         onChange={(e) => onChange({ discount: e.target.value })}
-        className="w-full min-w-0 h-9 px-2.5 rounded-l-md border border-r-0 border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
+        className="w-full min-w-0 h-11 px-3 rounded-l-md border border-r-0 border-line-strong bg-surface text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
       />
       <button
         type="button"
         aria-label={`Discount for ${itemLabel} is in ${isPercent ? 'percent' : 'rupees'}, switch to ${isPercent ? 'rupees' : 'percent'}`}
         title={isPercent ? 'Switch to ₹' : 'Switch to %'}
         onClick={() => onChange({ discountType: isPercent ? 'amount' : 'percent' })}
-        className="h-9 w-9 shrink-0 rounded-r-md border border-line-strong bg-surface-subtle text-sm font-medium text-ink hover:bg-surface-bg"
+        className="h-11 w-10 shrink-0 rounded-r-md border border-line-strong bg-surface-subtle text-sm font-semibold text-ink hover:border-brand hover:text-brand"
       >
         {isPercent ? '%' : '₹'}
       </button>

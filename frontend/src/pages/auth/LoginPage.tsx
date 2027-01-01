@@ -5,6 +5,7 @@ import { useToast } from '../../providers/ToastProvider';
 import { apiClient } from '../../services/apiClient';
 import { MobileOtpForm } from './MobileOtpForm';
 
+/** Login with a mobile number, for owners and staff. */
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -15,21 +16,21 @@ export function LoginPage() {
   const handleVerify = async (mobileNumber: string, otp: string) => {
     const res = await apiClient.post<{ requiresOnboarding: boolean }>('/auth/verify-otp', { mobileNumber, otp });
     await refreshSession();
-    showToast('success', 'Signed in successfully');
+    showToast('success', 'You are logged in');
     const target = fromPath && !fromPath.startsWith('/admin') ? fromPath : '/dashboard';
     navigate(res.requiresOnboarding ? '/onboarding' : target, { replace: true });
   };
 
   return (
     <AuthLayout
-      title="Login or start free"
-      subtitle="Enter your mobile number. Owners and staff sign in the same way, no password needed."
+      title="Log in or start free"
+      subtitle="Owners and staff use the same page. There is no password."
     >
       <MobileOtpForm onVerify={handleVerify} />
-      <p className="text-center text-xs text-ink-secondary mt-6 pt-4 border-t border-line">
-        Have an older email account?{' '}
-        <Link to="/login/email" className="font-medium text-brand hover:underline">
-          Sign in with email
+      <p className="text-sm text-ink-secondary mt-6 pt-4 border-t border-line">
+        Your account has an email and password?{' '}
+        <Link to="/login/email" className="font-semibold text-brand hover:underline">
+          Log in with email
         </Link>
       </p>
     </AuthLayout>

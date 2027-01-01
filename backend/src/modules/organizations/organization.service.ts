@@ -21,7 +21,8 @@ import {
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
-import { GSTIN_REGEX, stateFromGstin } from '../../utils/gst.js';
+import { GSTIN_REGEX, gstinProblem, knownState, stateFromGstin } from '../../utils/gst.js';
+import { todayIsoDate } from '../../utils/money.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import {
   ALL_PERMISSIONS,
@@ -29,8 +30,10 @@ import {
   DEFAULT_ROLE_TEMPLATES,
   DEFAULT_UNITS,
   PERMISSION_FEATURES,
+  SALES_SERIES,
   withImpliedView,
   type PermissionCode,
+  type SalesSeries,
 } from './constants.js';
 import { isPermissionCode, loadEffectiveAccess, saveStaffPermissions } from './effectivePermissions.js';
 
@@ -55,6 +58,19 @@ export type UpdateStaffInput = Partial<AddStaffInput> & { isActive?: boolean };
 
 export { GSTIN_REGEX };
 
+const CURRENCIES = ['INR', 'USD'];
+/** GST allows 16 characters in a bill number, and INV/2026-27/0001 already has 16. */
+const MAX_BILL_NUMBER = 16;
+
+/** The letters in front of a number. GST allows only letters, digits, - and /. */
+export const lettersSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .min(1, 'Enter the letters the number starts with')
+  .max(10, 'Use at most 10 letters')
+  .regex(/^[A-Z0-9/-]+$/, 'Use only letters, digits, - and /');
+
 const optionalText = (max: number) => z.string().trim().max(max).optional().or(z.literal(''));
 
 /** Only the business name is required; everything else can be completed later in Settings. */
@@ -66,7 +82,10 @@ export const onboardingSchema = z
       .string()
       .trim()
       .toUpperCase()
-      .regex(GSTIN_REGEX, 'Invalid 15-character GSTIN format')
+      .superRefine((gstin, ctx) => {
+        const problem = gstin && gstinProblem(gstin);
+        if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+      })
       .optional()
       .or(z.literal('')),
     ownerFullName: optionalText(200),
@@ -76,10 +95,10 @@ export const onboardingSchema = z
     state: optionalText(100),
     pinCode: optionalText(20),
     country: z.string().trim().min(2).max(100).default('India'),
-    currency: z.string().trim().min(3).max(10).default('INR'),
+    currency: z.enum(['INR', 'USD']).default('INR'),
     timezone: z.string().trim().min(2).max(100).default('Asia/Kolkata'),
     financialYearStartMonth: z.coerce.number().int().min(1).max(12).default(4),
-    invoicePrefix: z.string().trim().min(1).max(20).default('INV'),
+    invoicePrefix: lettersSchema.pipe(z.string().max(3, 'Use at most 3 letters')).default('INV'),
     defaultPaymentTerms: z.string().trim().max(100).optional().default('Due on Receipt'),
     sharedInventoryIds: z.array(z.string().uuid()).optional(),
   });
@@ -96,6 +115,7 @@ function slugify(name: string): string {
   return `${base || 'business'}-${suffix}`;
 }
 
+/** Businesses, their settings, staff and roles. One owner can have several businesses, and they never share data. */
 export class OrganizationService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -117,6 +137,7 @@ export class OrganizationService {
         isOwner: organizationMemberships.isOwner,
         isActive: organizationMemberships.isActive,
         designation: organizationMemberships.designation,
+        assignedWarehouseId: organizationMemberships.assignedWarehouseId,
       })
       .from(organizationMemberships)
       .innerJoin(organizations, eq(organizations.id, organizationMemberships.organizationId))
@@ -132,13 +153,21 @@ export class OrganizationService {
     return rows;
   }
 
-  async hasAnyMembership(userId: string): Promise<boolean> {
+  /**
+   * Why somebody with a business cannot open any: their access was switched off, or the business
+   * itself is on hold. Null when they never had one.
+   */
+  async closedAccess(userId: string): Promise<'staff_off' | 'business_on_hold' | null> {
     const rows = await this.dbProvider.db
-      .select({ id: organizationMemberships.id })
+      .select({
+        memberActive: organizationMemberships.isActive,
+        orgActive: organizations.isActive,
+      })
       .from(organizationMemberships)
-      .where(eq(organizationMemberships.userId, userId))
-      .limit(1);
-    return rows.length > 0;
+      .innerJoin(organizations, eq(organizations.id, organizationMemberships.organizationId))
+      .where(eq(organizationMemberships.userId, userId));
+    if (rows.length === 0 || rows.some((r) => r.memberActive && r.orgActive)) return null;
+    return rows.some((r) => r.memberActive) ? 'business_on_hold' : 'staff_off';
   }
 
   async createOrganizationFromOnboarding(
@@ -165,7 +194,7 @@ export class OrganizationService {
           addressLine1: input.addressLine1 || null,
           addressLine2: input.addressLine2 || null,
           city: input.city || null,
-          state: input.state || stateFromGstin(input.gstin),
+          state: stateFromGstin(input.gstin) ?? knownState(input.state) ?? (input.state || null),
           pinCode: input.pinCode || null,
           country: input.country,
           gstRegistered: Boolean(input.gstin),
@@ -375,8 +404,47 @@ export class OrganizationService {
         organization: org,
         settings: orgSettings,
         invoiceSettings: invSettings,
+        /** The amounts already saved are in this currency, so it stays. */
+        currencyFixed: await this.hasMoneyEntries(tx, organizationId),
       };
     });
+  }
+
+  private async hasMoneyEntries(tx: AppDb, organizationId: string): Promise<boolean> {
+    const res = await tx.execute(sql`
+      SELECT EXISTS (SELECT 1 FROM sales_invoices WHERE organization_id = ${organizationId})
+          OR EXISTS (SELECT 1 FROM purchases WHERE organization_id = ${organizationId})
+          OR EXISTS (SELECT 1 FROM payments WHERE organization_id = ${organizationId})
+          OR EXISTS (SELECT 1 FROM expenses WHERE organization_id = ${organizationId}) AS found
+    `);
+    return Boolean((res.rows[0] as { found: boolean }).found);
+  }
+
+  /** With GST the state comes from the GSTIN. Without, it must be one of the list, or be empty. */
+  private stateAfter(
+    before: typeof organizations.$inferSelect,
+    patch: { state?: string | null; gstRegistered?: boolean; gstin?: string | null; country?: string },
+  ): string | null | undefined {
+    const registered = patch.gstRegistered ?? before.gstRegistered;
+    const gstin = patch.gstin === undefined ? before.gstin : patch.gstin;
+    if (registered && !gstin && (patch.gstRegistered !== undefined || patch.gstin !== undefined)) {
+      throw new BadRequestError('Enter your GSTIN, or switch GST off');
+    }
+    const fromGstin = registered ? stateFromGstin(gstin) : null;
+    const wanted = knownState(patch.state);
+    if (fromGstin) {
+      if (patch.state && wanted !== fromGstin) {
+        throw new BadRequestError(
+          `Your GSTIN starts with ${gstin!.slice(0, 2)}, which is ${fromGstin}. Change the GSTIN first if you moved`,
+        );
+      }
+      return fromGstin;
+    }
+    if (!patch.state) return patch.state === undefined ? undefined : null;
+    if (!wanted && (patch.country ?? before.country) === 'India') {
+      throw new BadRequestError('Choose the state from the list');
+    }
+    return wanted ?? patch.state;
   }
 
   async updateCurrentOrganization(
@@ -396,27 +464,36 @@ export class OrganizationService {
       gstRegistered?: boolean;
       gstin?: string | null;
       currency?: string;
-      timezone?: string;
-      financialYearStartMonth?: number;
+      logoUrl?: string | null;
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [before] = await tx
+        .select()
+        .from(organizations)
+        .where(eq(organizations.id, organizationId))
+        .limit(1);
+      if (!before) throw new NotFoundError('Organization not found');
+      if (patch.currency && patch.currency !== before.currency) {
+        if (!CURRENCIES.includes(patch.currency)) {
+          throw new BadRequestError('Choose the currency from the list');
+        }
+        if (await this.hasMoneyEntries(tx, organizationId)) {
+          throw new ConflictError(
+            `Your bills are already in ${before.currency}, so the currency cannot change any more`,
+          );
+        }
+      }
       const [updated] = await tx
         .update(organizations)
         .set({
           ...patch,
-          // Saving only the GSTIN also tells the state, which decides CGST/SGST or IGST.
-          ...(patch.gstin && patch.state === undefined
-            ? {
-                state: sql`COALESCE(NULLIF(${organizations.state}, ''), ${stateFromGstin(patch.gstin)})`,
-              }
-            : {}),
+          // The state decides between CGST with SGST, and IGST.
+          state: this.stateAfter(before, patch),
           updatedAt: new Date(),
         })
         .where(eq(organizations.id, organizationId))
         .returning();
-
-      if (!updated) throw new NotFoundError('Organization not found');
 
       await writeAuditLog(tx, {
         organizationId,
@@ -435,17 +512,10 @@ export class OrganizationService {
     userId: string,
     patch: {
       allowNegativeStock?: boolean;
-      defaultTaxRate?: string;
-      dateFormat?: string;
-      language?: string;
       blockExpiredSales?: boolean;
       discountApprovalThreshold?: string;
-      valuationMethod?: 'weighted_average';
       employeeIdPrefix?: string;
       periodLockDate?: string | null;
-      modulePreferences?: Record<string, unknown>;
-      dashboardPreferences?: Record<string, unknown>;
-      notificationPreferences?: Record<string, unknown>;
       invoicePrefix?: string;
       purchasePrefix?: string;
       defaultPaymentTerms?: string | null;
@@ -460,32 +530,33 @@ export class OrganizationService {
       printTemplate?: string;
       paperSize?: string;
       visibleFields?: Record<string, boolean>;
-      seriesConfig?: Record<string, unknown>;
+      counterPaperSize?: string | null;
+      seriesConfig?: Partial<Record<SalesSeries, { prefix?: string; fyReset?: boolean }>>;
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      if (patch.periodLockDate && patch.periodLockDate >= todayIsoDate()) {
+        throw new BadRequestError('Lock the books up to yesterday at the latest, or nobody can bill today');
+      }
+      if (patch.seriesConfig || patch.invoicePrefix) {
+        await this.assertSeries(tx, organizationId, patch);
+      }
+      const [oldSettings] = await tx
+        .select({ periodLockDate: organizationSettings.periodLockDate })
+        .from(organizationSettings)
+        .where(eq(organizationSettings.organizationId, organizationId))
+        .limit(1);
       const orgSettingsPatch: Record<string, unknown> = { updatedAt: new Date() };
       if (patch.allowNegativeStock !== undefined)
         orgSettingsPatch.allowNegativeStock = patch.allowNegativeStock;
-      if (patch.defaultTaxRate !== undefined) orgSettingsPatch.defaultTaxRate = patch.defaultTaxRate;
-      if (patch.dateFormat !== undefined) orgSettingsPatch.dateFormat = patch.dateFormat;
-      if (patch.language !== undefined) orgSettingsPatch.language = patch.language;
       if (patch.blockExpiredSales !== undefined)
         orgSettingsPatch.blockExpiredSales = patch.blockExpiredSales;
       if (patch.discountApprovalThreshold !== undefined)
         orgSettingsPatch.discountApprovalThreshold = patch.discountApprovalThreshold;
-      if (patch.valuationMethod !== undefined)
-        orgSettingsPatch.valuationMethod = patch.valuationMethod;
       if (patch.employeeIdPrefix !== undefined)
         orgSettingsPatch.employeeIdPrefix = patch.employeeIdPrefix.toUpperCase();
       if (patch.periodLockDate !== undefined)
         orgSettingsPatch.periodLockDate = patch.periodLockDate;
-      if (patch.modulePreferences !== undefined)
-        orgSettingsPatch.modulePreferences = patch.modulePreferences;
-      if (patch.dashboardPreferences !== undefined)
-        orgSettingsPatch.dashboardPreferences = patch.dashboardPreferences;
-      if (patch.notificationPreferences !== undefined)
-        orgSettingsPatch.notificationPreferences = patch.notificationPreferences;
 
       const invSettingsPatch: Record<string, unknown> = { updatedAt: new Date() };
       if (patch.invoicePrefix !== undefined) invSettingsPatch.invoicePrefix = patch.invoicePrefix;
@@ -507,6 +578,8 @@ export class OrganizationService {
       if (patch.showSignature !== undefined) invSettingsPatch.showSignature = patch.showSignature;
       if (patch.printTemplate !== undefined) invSettingsPatch.printTemplate = patch.printTemplate;
       if (patch.paperSize !== undefined) invSettingsPatch.paperSize = patch.paperSize;
+      if (patch.counterPaperSize !== undefined)
+        invSettingsPatch.counterPaperSize = patch.counterPaperSize;
       if (patch.visibleFields !== undefined) invSettingsPatch.visibleFields = patch.visibleFields;
       if (patch.seriesConfig !== undefined) invSettingsPatch.seriesConfig = patch.seriesConfig;
 
@@ -528,10 +601,61 @@ export class OrganizationService {
         action: 'settings.updated',
         entityType: 'organization_settings',
         entityId: organizationId,
+        metadata: {
+          fields: Object.keys(patch),
+          ...(patch.periodLockDate !== undefined
+            ? { lockedUpTo: { from: oldSettings?.periodLockDate ?? null, to: patch.periodLockDate } }
+            : {}),
+        },
       });
 
       return { settings: updatedSettings, invoiceSettings: updatedInv };
     });
+  }
+
+  /** All sales papers share one list of numbers, so no two kinds may start with the same letters. */
+  private async assertSeries(
+    tx: AppDb,
+    organizationId: string,
+    patch: {
+      invoicePrefix?: string;
+      seriesConfig?: Partial<Record<SalesSeries, { prefix?: string; fyReset?: boolean }>>;
+    },
+  ) {
+    const [saved] = await tx
+      .select({
+        invoicePrefix: invoiceSettings.invoicePrefix,
+        seriesConfig: invoiceSettings.seriesConfig,
+      })
+      .from(invoiceSettings)
+      .where(eq(invoiceSettings.organizationId, organizationId))
+      .limit(1);
+    const config = (patch.seriesConfig ?? saved?.seriesConfig ?? {}) as NonNullable<
+      typeof patch.seriesConfig
+    >;
+    const usedBy = new Map<string, string>();
+    for (const [key, { name, letters }] of Object.entries(SALES_SERIES)) {
+      const own = config[key as SalesSeries];
+      const prefix = (
+        own?.prefix ||
+        (key === 'tax_invoice' ? (patch.invoicePrefix ?? saved?.invoicePrefix) : '') ||
+        letters
+      ).toUpperCase();
+      const other = usedBy.get(prefix);
+      if (other) {
+        throw new ConflictError(
+          `${other} and ${name.toLowerCase()} both start with ${prefix}. Give each its own letters`,
+        );
+      }
+      usedBy.set(prefix, name);
+      const example = own?.fyReset === false ? `${prefix}-0001` : `${prefix}/2026-27/0001`;
+      if (example.length > MAX_BILL_NUMBER) {
+        const room = prefix.length - (example.length - MAX_BILL_NUMBER);
+        throw new BadRequestError(
+          `${name}: ${example} is too long. GST allows ${MAX_BILL_NUMBER} characters, so use at most ${room} letters`,
+        );
+      }
+    }
   }
 
   async listStaff(organizationId: string) {
@@ -970,6 +1094,18 @@ export class OrganizationService {
       if (role.code === 'business_owner') {
         throw new BadRequestError('Business Owner permissions cannot be restricted');
       }
+      // Taking access away from a stronger role is refused just like handing it out.
+      const now = await tx
+        .select({ code: permissions.code })
+        .from(rolePermissions)
+        .innerJoin(permissions, eq(permissions.id, rolePermissions.permissionId))
+        .where(
+          and(
+            eq(rolePermissions.organizationId, organizationId),
+            eq(rolePermissions.roleId, roleId),
+          ),
+        );
+      this.assertCanGrant(actor, now.map((p) => p.code).filter(isPermissionCode));
 
       const permRows =
         permissionCodes.length > 0

@@ -6,6 +6,9 @@ const WHOLE_UNITS = new Set([
   'PC', 'PCS', 'PIECE', 'PIECES', 'NO', 'NOS', 'UNIT', 'UNITS', 'BOX', 'BOXES', 'PKT', 'PACKET', 'PACKETS',
   'PACK', 'PACKS', 'SET', 'SETS', 'PAIR', 'PAIRS', 'DOZ', 'DOZEN', 'DOZENS', 'BAG', 'BAGS', 'BOTTLE',
   'BOTTLES', 'ROLL', 'ROLLS', 'CARTON', 'CARTONS',
+  'CTN', 'CTNS', 'CASE', 'CASES', 'CRATE', 'CRATES', 'TIN', 'TINS', 'CAN', 'CANS', 'JAR', 'JARS', 'TUBE', 'TUBES',
+  'BUNDLE', 'BUNDLES', 'BDL', 'STRIP', 'STRIPS', 'TABLET', 'TABLETS', 'SHEET', 'SHEETS', 'REAM', 'REAMS', 'TRAY',
+  'TRAYS', 'POUCH', 'SACHET', 'KIT', 'KITS', 'BAR', 'BARS', 'BTL', 'DRUM', 'DRUMS',
 ]);
 
 const MAX_QUANTITY_DECIMALS = 3;
@@ -62,21 +65,4 @@ export function assertQuantities(
     const problem = quantityProblem(line.quantity, line.unit, options);
     if (problem) throw new FormError(`${line.name}: ${problem}`);
   }
-}
-
-/** The same check for form lines that only hold a product id. Lines without a product are skipped. */
-export function assertLineQuantities(
-  lines: Array<{ productId: string; quantity: string }>,
-  products: Array<{ id: string; name: string; unitShortName: string }>,
-  options?: { allowZero?: boolean },
-): void {
-  assertQuantities(
-    lines
-      .filter((l) => l.productId)
-      .map((l) => {
-        const product = products.find((p) => p.id === l.productId);
-        return { name: product?.name ?? 'Item', quantity: l.quantity, unit: product?.unitShortName };
-      }),
-    options,
-  );
 }

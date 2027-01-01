@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Sidebar } from '../components/layout/Sidebar';
+import { AreaStrip } from '../components/layout/AreaStrip';
 import { QuickAddCustomerModal, QuickAddProductModal } from '../components/quick-add';
 import { CreateInvoicePage } from '../features/sales/CreateInvoicePage';
 import { InvoicesListPage } from '../features/sales/InvoicesListPage';
@@ -17,7 +17,9 @@ import { quantityInputProps, quantityProblem } from '../utils/unitPrecision';
 
 vi.mock('../services/apiClient', async () => {
   const actual = await vi.importActual<typeof import('../services/apiClient')>('../services/apiClient');
-  return { ...actual, apiClient: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() } };
+  // getAll asks for the same lists, page by page
+  const get = vi.fn();
+  return { ...actual, apiClient: { get, getAll: get, post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() } };
 });
 
 const PRODUCT = {
@@ -135,11 +137,11 @@ describe('Quantity and GST rules', () => {
   });
 });
 
-describe('Counter POS', () => {
+describe('Counter sale', () => {
   const addBolt = async () => {
     show(<SalesDocPage mode="pos_bill" />);
     const tile = await screen.findByRole('button', { name: /Steel Bolt/ });
-    expect(tile).toHaveTextContent('Stock: 5 PCS');
+    expect(tile).toHaveTextContent('5 PCS left');
     fireEvent.click(tile);
   };
 
@@ -156,11 +158,11 @@ describe('Counter POS', () => {
     expect(screen.queryByText('₹118.00')).not.toBeInTheDocument();
 
     fireEvent.change(qty, { target: { value: '9' } });
-    expect(screen.getByText('Only 5 PCS available')).toBeInTheDocument();
+    expect(screen.getByText('Only 5 PCS in stock')).toBeInTheDocument();
     fireEvent.change(qty, { target: { value: '2' } });
     expect(screen.getAllByText('₹200.00').length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByRole('button', { name: /Complete|Finalize|Charge|Checkout|Generate/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save bill' }));
     await waitFor(() => expect(apiClient.post).toHaveBeenCalled());
     const [url, body] = vi.mocked(apiClient.post).mock.calls[0] as [string, Record<string, any>];
     expect(url).toBe('/sales/invoices');
@@ -170,7 +172,7 @@ describe('Counter POS', () => {
   });
 
   it('adds GST on top of the rate once a GSTIN is saved', async () => {
-    gstin = '27ABCDE1234F1Z5';
+    gstin = '27ABCDE1234F1Z0';
     await addBolt();
     await waitFor(() => expect(screen.getAllByText('₹118.00').length).toBeGreaterThan(0));
   });
@@ -184,19 +186,19 @@ describe('Invoice form', () => {
   });
 
   it('opens a draft prefilled and saves it in place', async () => {
-    gstin = '27ABCDE1234F1Z5';
+    gstin = '27ABCDE1234F1Z0';
     showDraft();
-    expect(await screen.findByText('Edit Draft INV-7')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Edit draft INV-7' })).toBeInTheDocument();
     expect(screen.getByLabelText('Quantity for Steel Bolt')).toHaveValue(2);
     expect(screen.getByLabelText('Discount for Steel Bolt')).toHaveValue(25);
     expect(screen.getByDisplayValue('Handle with care')).toBeInTheDocument();
     expect(screen.getByLabelText('Company')).toBeInTheDocument();
-    // 2 x 100 - 25 on the item - 10 on the bill + 10 shipping, exempt from GST
+    // 2 x 100 - 25 on the item - 10 on the bill + 10 delivery, exempt from GST
     expect(screen.getAllByText('₹175.00').length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole('button', { name: /switch to percent/ }));
     fireEvent.change(screen.getByLabelText('Discount for Steel Bolt'), { target: { value: '10' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
 
     await screen.findByText('Saved');
     expect(apiClient.post).not.toHaveBeenCalled();
@@ -217,9 +219,9 @@ describe('Invoice form', () => {
 
   it('clears a due date that the invoice date moves past', async () => {
     showDraft();
-    const due = await screen.findByLabelText('Due Date');
+    const due = await screen.findByLabelText('Due on (optional)');
     expect(due).toHaveAttribute('min', '2026-12-01');
-    fireEvent.change(screen.getByLabelText('Invoice Date'), { target: { value: '2026-12-25' } });
+    fireEvent.change(screen.getByLabelText('Invoice date'), { target: { value: '2026-12-25' } });
     expect(due).toHaveValue('');
     expect(due).toHaveAttribute('min', '2026-12-25');
   });
@@ -227,52 +229,56 @@ describe('Invoice form', () => {
   it('switches GST on after the GSTIN is added from the bill', async () => {
     const user = userEvent.setup();
     show(<CreateInvoicePage />);
-    await user.click(await screen.findByRole('button', { name: 'Add Business GSTIN' }));
-    expect(screen.queryByText('GST %')).not.toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: 'Add business GSTIN' }));
+    expect(screen.queryByRole('columnheader', { name: 'GST' })).not.toBeInTheDocument();
     expect(screen.queryByText('CGST')).not.toBeInTheDocument();
     vi.mocked(apiClient.put).mockImplementation(async () => {
-      gstin = '27ABCDE1234F1Z5';
+      gstin = '27ABCDE1234F1Z0';
       return {};
     });
-    await user.type(screen.getByLabelText('Business GSTIN'), '27abcde1234f1z5');
+    await user.type(screen.getByLabelText('Business GSTIN'), '27abcde1234f1z0');
     await user.click(screen.getByRole('button', { name: 'Save GSTIN' }));
-    expect(await screen.findByText('GST %')).toBeInTheDocument();
+    expect(await screen.findByRole('columnheader', { name: 'GST' })).toBeInTheDocument();
     expect(screen.getByText('CGST')).toBeInTheDocument();
-    expect(apiClient.put).toHaveBeenCalledWith('/organizations/current', { gstRegistered: true, gstin: '27ABCDE1234F1Z5' });
+    expect(apiClient.put).toHaveBeenCalledWith('/organizations/current', { gstRegistered: true, gstin: '27ABCDE1234F1Z0' });
   });
 });
 
 describe('Party and product forms', () => {
-  it('asks a POS buyer for name, mobile and email only', async () => {
+  it('asks a counter buyer for name, mobile and email only', async () => {
     show(<QuickAddCustomerModal open variant="pos" onClose={() => undefined} />);
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getAllByRole('textbox')).toHaveLength(3);
-    expect(within(dialog).queryByText(/Opening Balance|Payment Terms|GSTIN/)).not.toBeInTheDocument();
+    const form = await screen.findByRole('region', { name: 'New buyer' });
+    expect(within(form).getAllByRole('textbox')).toHaveLength(3);
+    expect(within(form).queryByText(/Opening balance|Payment terms|GSTIN/i)).not.toBeInTheDocument();
   });
 
   it('asks an invoice company for its logo, and no form for opening balance or terms', async () => {
     show(<QuickAddCustomerModal open variant="company" onClose={() => undefined} />);
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog).toHaveTextContent('Company Name');
-    expect(dialog).toHaveTextContent(/Logo/);
-    expect(dialog).not.toHaveTextContent(/Opening Balance|Payment Terms/);
+    const form = await screen.findByRole('region', { name: 'New company' });
+    expect(form).toHaveTextContent('Company name');
+    expect(form).toHaveTextContent(/Logo/);
+    expect(form).not.toHaveTextContent(/Opening balance|Payment terms/i);
   });
 
   it('refuses a product without a selling price', async () => {
     show(<QuickAddProductModal open onClose={() => undefined} initialName="Bolt" />);
-    fireEvent.submit((await screen.findByLabelText(/^Selling Price/)).closest('form')!);
+    fireEvent.submit((await screen.findByLabelText(/^Selling price/)).closest('form')!);
     expect(await screen.findByText(/Selling price is required/)).toBeInTheDocument();
     expect(apiClient.post).not.toHaveBeenCalled();
   });
 });
 
-describe('Digital Signature navigation', () => {
-  it('has its own entry in the collapsed rail with a hover flyout', async () => {
-    show(<Sidebar expanded={false} onToggle={() => undefined} onLogout={() => undefined} />);
-    const [entry] = await screen.findAllByRole('link', { name: 'Digital Signature' });
-    expect(entry).toHaveAttribute('href', '/digital-signature');
-    fireEvent.mouseEnter(entry);
-    const flyout = await screen.findByRole('menu', { name: 'Digital Signature' });
-    expect(within(flyout).getByText('Digital Signature')).toBeInTheDocument();
+describe('Navigation strip', () => {
+  it('shows the pages of the area being worked in, and brings a page from "More" into the row', async () => {
+    show(<AreaStrip />, '/digital-signature');
+    const strip = await screen.findByRole('navigation', { name: 'Setup pages' });
+    await waitFor(() => expect(within(strip).getAllByRole('link', { name: 'Digital signature' })).not.toHaveLength(0));
+    for (const link of within(strip).getAllByRole('link', { name: 'Digital signature' })) {
+      expect(link).toHaveAttribute('href', '/digital-signature');
+      expect(link).toHaveAttribute('aria-current', 'page');
+    }
+    fireEvent.click(within(strip).getByRole('button', { name: 'More' }));
+    const more = within(strip).getByRole('menu', { name: 'More Setup pages' });
+    expect(within(more).getByRole('menuitem', { name: /^Numbering/ })).toHaveAttribute('href', '/settings/numbering');
   });
 });

@@ -36,6 +36,7 @@ function buildDashboardScope(req: Request): DashboardScope {
   };
 }
 
+/** Routes of the Today page and of the search box. */
 export function createDashboardRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new DashboardService(dbProvider);
@@ -87,12 +88,15 @@ export function createDashboardRouter(dbProvider: DatabaseProvider): Router {
 
   router.get(
     '/search',
-    requirePermission('dashboard:view'),
     async (req: Request, res: Response, next) => {
       try {
         const q = typeof req.query.q === 'string' ? req.query.q : '';
-        const scope = buildDashboardScope(req);
-        const data = await service.globalSearch(req.tenant!.organizationId, q, scope);
+        const { organizationId, isOwner, permissions } = req.tenant!;
+        const data = await service.globalSearch(
+          organizationId,
+          q,
+          (...codes) => isOwner || codes.some((code) => permissions.has(code)),
+        );
         res.json({ success: true, data });
       } catch (err) {
         next(err);

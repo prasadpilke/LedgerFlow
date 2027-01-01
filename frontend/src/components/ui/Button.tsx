@@ -1,12 +1,30 @@
 import React from 'react';
 import { Loader2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+
+const BASE =
+  'inline-flex items-center justify-center gap-2 font-semibold rounded-md whitespace-nowrap transition duration-150 active:translate-y-px disabled:opacity-50 disabled:cursor-not-allowed';
+
+const VARIANTS = {
+  primary: 'bg-accent text-accent-on hover:bg-accent-hover border border-transparent shadow-button',
+  secondary: 'bg-surface text-ink border border-line-strong hover:border-brand hover:text-brand',
+  danger:
+    'bg-surface text-status-errorText border border-status-errorText hover:bg-status-errorBg',
+  ghost: 'bg-transparent text-brand hover:bg-brand-light border border-transparent',
+};
+
+const SIZES = {
+  sm: 'h-9 px-3 text-sm',
+  md: 'h-11 px-5 text-sm',
+};
 
 interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
-  size?: 'sm' | 'md';
+  variant?: keyof typeof VARIANTS;
+  size?: keyof typeof SIZES;
   isLoading?: boolean;
 }
 
+/** The button of the app. The colour of the main one is that of the open module. */
 export function Button({
   variant = 'primary',
   size = 'md',
@@ -16,30 +34,29 @@ export function Button({
   children,
   ...props
 }: ButtonProps) {
-  const base =
-    'inline-flex items-center justify-center gap-2 font-medium rounded-md whitespace-nowrap transition-colors focus:outline-none focus:ring-2 focus:ring-brand/30 disabled:opacity-50 disabled:cursor-not-allowed';
-
-  const variants = {
-    primary: 'bg-brand text-brand-on hover:bg-brand-hover border border-brand',
-    secondary: 'bg-surface text-ink border border-line-strong hover:bg-surface-subtle',
-    danger:
-      'bg-status-errorBg text-status-errorText border border-status-errorBorder hover:opacity-90',
-    ghost: 'bg-transparent text-ink-secondary hover:bg-surface-subtle hover:text-ink border border-transparent',
-  };
-
-  const sizes = {
-    sm: 'h-9 px-3.5 text-xs sm:text-sm',
-    md: 'h-10 px-4 text-sm',
-  };
-
   return (
     <button
       disabled={disabled || isLoading}
-      className={`${base} ${variants[variant]} ${sizes[size]} ${className}`}
+      className={`${BASE} ${VARIANTS[variant]} ${SIZES[size]} ${className}`}
       {...props}
     >
       {isLoading && <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />}
       {children}
     </button>
+  );
+}
+
+/** A link that looks like a button, for a step that opens another page. */
+export function LinkButton({
+  to,
+  variant = 'primary',
+  size = 'md',
+  children,
+  ...props
+}: Pick<ButtonProps, 'variant' | 'size' | 'children' | 'aria-label'> & { to: string }) {
+  return (
+    <Link to={to} className={`${BASE} ${VARIANTS[variant]} ${SIZES[size]}`} {...props}>
+      {children}
+    </Link>
   );
 }

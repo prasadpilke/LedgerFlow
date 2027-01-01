@@ -1,22 +1,25 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Archive, Edit2, Eye, Plus } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { QuickAddProductModal } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { PageHeader, StatusBadge } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { useCanSeeCosts } from '../../hooks/useCanSeeCosts';
 import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Category, PaginatedData, Product } from '../../types/api';
-import { formatCurrency, formatNumber, formatSellingPrice } from '../../utils/format';
+import { formatCurrency, formatSellingPrice, hasSellingPrice } from '../../utils/format';
 import { gstLabel } from '../../utils/gstOptions';
+import { stockText } from '../../utils/stockUnits';
 
+/** The list of products. */
 export function ProductsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -77,8 +80,18 @@ export function ProductsPage() {
       setArchiving(null);
     },
     onError: (err) => {
-      showToast('error', 'Archive failed', apiErrorMessage(err));
+      setArchiving(null);
+      showToast('error', 'The product was not archived', apiErrorMessage(err));
     },
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: (id: string) => apiClient.post(`/products/${id}/restore`),
+    onSuccess: () => {
+      syncEntity(qc, 'products', { businessId: activeOrg?.organizationId });
+      showToast('success', 'The product is back');
+    },
+    onError: (err) => showToast('error', 'The product was not brought back', apiErrorMessage(err)),
   });
 
   const handleSort = (key: string) => {
@@ -90,9 +103,7 @@ export function ProductsPage() {
     }
   };
 
-  const canViewCosts =
-    Boolean(activeOrg?.isOwner) ||
-    hasPermission('purchase_bills:view', 'purchase_orders:view', 'reports:view');
+  const canSeeCosts = useCanSeeCosts();
 
   const columns: ColumnDef<Product>[] = [
     {
@@ -100,23 +111,23 @@ export function ProductsPage() {
       header: 'Product',
       sortable: true,
       render: (p) => (
-        <div>
-          <Link to={`/inventory/products/${p.id}`} className="font-medium text-brand hover:underline">
+        <>
+          <Link to={`/inventory/products/${p.id}`} className="font-semibold text-brand hover:underline">
             {p.name}
           </Link>
-          <p className="text-xs text-ink-secondary">
-            SKU: {p.sku}
-            {p.categoryName ? ` · ${p.categoryName}` : ''}
-            {p.preferredSupplierName ? ` · ${p.preferredSupplierName}` : ''}
-          </p>
-        </div>
+          <span className="block text-ink-secondary">
+            {[p.sku, p.categoryName, p.preferredSupplierName && `from ${p.preferredSupplierName}`]
+              .filter(Boolean)
+              .join(', ')}
+          </span>
+        </>
       ),
     },
-    ...(canViewCosts
+    ...(canSeeCosts
       ? [
           {
             key: 'purchasePrice',
-            header: 'Purchase',
+            header: 'Purchase price',
             align: 'right' as const,
             render: (p: Product) =>
               p.purchasePrice !== null && p.purchasePrice !== undefined
@@ -127,24 +138,18 @@ export function ProductsPage() {
       : []),
     {
       key: 'sellingPrice',
-      header: 'Selling',
+      header: 'Selling price',
       align: 'right',
       sortable: true,
       render: (p) => (
-        <span
-          className={
-            p.sellingPrice !== null && p.sellingPrice !== ''
-              ? 'text-ink'
-              : 'text-xs italic text-ink-muted'
-          }
-        >
+        <span className={hasSellingPrice(p.sellingPrice) ? '' : 'text-ink-secondary'}>
           {formatSellingPrice(p.sellingPrice, currency)}
         </span>
       ),
     },
     {
       key: 'taxRate',
-      header: 'Tax',
+      header: 'GST',
       align: 'right',
       render: (p) => gstLabel(p),
     },
@@ -153,13 +158,14 @@ export function ProductsPage() {
       header: 'Stock',
       align: 'right',
       render: (p) => {
-        const low = Number(p.currentStock) <= Number(p.minStockLevel);
+        if (p.isService) return <span className="text-ink-secondary">Service</span>;
+        const low = Number(p.minStockLevel) > 0 && Number(p.currentStock) <= Number(p.minStockLevel);
         return (
-          <div className="flex items-center justify-end gap-1.5">
-            <span className={`font-medium ${low ? 'text-status-warningText' : 'text-ink'}`}>
-              {formatNumber(p.currentStock)} {p.unitShortName}
-            </span>
+          <div className="flex flex-wrap items-center justify-end gap-x-2">
             {low && <StatusBadge status="low_stock" />}
+            <span className="font-semibold">
+              {stockText(p.currentStock, p)}
+            </span>
           </div>
         );
       },
@@ -171,38 +177,31 @@ export function ProductsPage() {
     },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (p) => (
-        <div className="flex items-center justify-end gap-1">
-          <Link
-            to={`/inventory/products/${p.id}`}
-            className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg hover:text-ink"
-            title="View product details"
-          >
-            <Eye className="h-4 w-4" />
-          </Link>
+        <RowActions>
           {hasPermission('products:edit') && (
-            <button
-              type="button"
-              onClick={() => openEdit(p)}
-              className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg hover:text-ink"
-              title="Edit product"
+            <Button size="sm" variant="ghost" onClick={() => openEdit(p)}>
+              Edit
+            </Button>
+          )}
+          {p.status === 'archived' && hasPermission('products:edit') && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => restoreMutation.mutate(p.id)}
+              disabled={restoreMutation.isPending}
             >
-              <Edit2 className="h-4 w-4" />
-            </button>
+              Bring back
+            </Button>
           )}
           {p.status === 'active' && hasPermission('products:delete') && (
-            <button
-              type="button"
-              onClick={() => setArchiving(p)}
-              className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
-              title="Archive product"
-            >
-              <Archive className="h-4 w-4" />
-            </button>
+            <Button size="sm" variant="ghost" onClick={() => setArchiving(p)}>
+              Archive
+            </Button>
           )}
-        </div>
+        </RowActions>
       ),
     },
   ];
@@ -211,12 +210,12 @@ export function ProductsPage() {
     <div>
       <PageHeader
         title="Products"
-        subtitle="Manage your item catalog, pricing, GST rates, and reorder levels"
+        subtitle="Everything you buy and sell, with prices and GST rates."
         actions={
           hasPermission('products:create') && (
             <Button onClick={openCreate}>
               <Plus className="h-4 w-4" />
-              Add Product
+              New product
             </Button>
           )
         }
@@ -227,13 +226,15 @@ export function ProductsPage() {
         data={productsQ.data?.items ?? []}
         rowKey={(p) => p.id}
         isLoading={productsQ.isLoading}
-        error={productsQ.isError ? 'Failed to load products' : null}
+        error={productsQ.isError ? 'The products could not be loaded' : null}
         search={search}
         onSearchChange={(v) => {
           setSearch(v);
           setPage(1);
         }}
-        searchPlaceholder="Search by name, SKU, or barcode..."
+        searchPlaceholder="Search name, item code or barcode"
+        emptyTitle="No products here"
+        emptyMessage="Add one with New product, or try another search."
         sortBy={sortBy}
         sortOrder={sortOrder}
         onSortChange={handleSort}
@@ -244,14 +245,14 @@ export function ProductsPage() {
             <div className="w-44">
               <Select
                 size="sm"
-                aria-label="Filter by category"
+                aria-label="Category"
                 value={categoryId}
                 onChange={(e) => {
                   setCategoryId(e.target.value);
                   setPage(1);
                 }}
               >
-                <option value="">All Categories</option>
+                <option value="">All categories</option>
                 {categoriesQ.data?.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -259,11 +260,11 @@ export function ProductsPage() {
                 ))}
               </Select>
             </div>
-            <div className="w-32">
+            <div className="w-36">
               <Select
                 size="sm"
                 searchable={false}
-                aria-label="Filter by status"
+                aria-label="Status"
                 value={status}
                 onChange={(e) => {
                   setStatus(e.target.value);
@@ -272,10 +273,10 @@ export function ProductsPage() {
               >
                 <option value="active">Active</option>
                 <option value="archived">Archived</option>
-                <option value="all">All</option>
+                <option value="all">All products</option>
               </Select>
             </div>
-            <label className="inline-flex items-center gap-1.5 text-xs text-ink cursor-pointer px-2">
+            <label className="h-10 flex items-center gap-2 text-sm text-ink cursor-pointer">
               <input
                 type="checkbox"
                 checked={lowStockOnly}
@@ -283,7 +284,6 @@ export function ProductsPage() {
                   setLowStockOnly(e.target.checked);
                   setPage(1);
                 }}
-                className="h-3.5 w-3.5 rounded border-line-strong"
               />
               Low stock only
             </label>
@@ -301,8 +301,8 @@ export function ProductsPage() {
         open={Boolean(archiving)}
         onClose={() => setArchiving(null)}
         onConfirm={() => archiving && archiveMutation.mutate(archiving.id)}
-        title="Archive Product"
-        message={`Archive "${archiving?.name}"? Historical invoices and stock movements will remain intact.`}
+        title="Archive this product?"
+        message={`${archiving?.name} will no longer be offered on new bills. Old bills and its stock history stay as they are. It can be brought back later.`}
         confirmLabel="Archive"
         isLoading={archiveMutation.isPending}
       />

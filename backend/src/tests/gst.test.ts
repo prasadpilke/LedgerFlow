@@ -99,8 +99,8 @@ describe('Quantity and GST rules', () => {
 
   it('charges GST only with a GSTIN and knows state codes', () => {
     expect(canChargeGst({ gstRegistered: true, gstin: null })).toBe(false);
-    expect(canChargeGst({ gstRegistered: true, gstin: '29ABCDE1234F1Z5' })).toBe(true);
-    expect(gstStateCode({ gstin: '29ABCDE1234F1Z5' })).toBe(29);
+    expect(canChargeGst({ gstRegistered: true, gstin: '29ABCDE1234F1ZW' })).toBe(true);
+    expect(gstStateCode({ gstin: '29ABCDE1234F1ZW' })).toBe(29);
     expect(gstStateCode({ state: 'maharashtra' })).toBe(27);
     expect(gstStateCode({ state: 'Atlantis' })).toBeNull();
   });

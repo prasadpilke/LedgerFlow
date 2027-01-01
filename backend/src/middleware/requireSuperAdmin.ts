@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 
+/** Lets only the Super Admin of the platform through. */
 export function requireSuperAdmin(req: Request, _res: Response, next: NextFunction): void {
   if (!req.auth) {
     return next(new UnauthorizedError('Authentication required'));

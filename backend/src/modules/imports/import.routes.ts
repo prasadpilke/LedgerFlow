@@ -13,6 +13,7 @@ const importPayloadSchema = z.object({
   message: 'Either csvText or rows array is required',
 });
 
+/** Routes to check a CSV file first and to save it afterwards. */
 export function createImportRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ImportService(dbProvider);

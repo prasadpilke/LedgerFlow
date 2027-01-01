@@ -37,6 +37,7 @@ function mapSupabaseAuthError(error: AuthError | null, action: string, fallbackM
   throw new BadRequestError(error.message || fallbackMessage);
 }
 
+/** Login with email and password through Supabase. */
 export class SupabaseAuthProvider implements AuthProvider {
   public readonly providerName = 'supabase';
   private readonly anonClient: SupabaseClient;

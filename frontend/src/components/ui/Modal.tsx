@@ -66,6 +66,7 @@ export function useOverlayLayer(open: boolean, onClose: () => void): number {
   return 100 + stackIndex * 10;
 }
 
+/** A popup over the page. Escape and a click outside close it. */
 export function Modal({
   open,
   onClose,
@@ -89,26 +90,26 @@ export function Modal({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4 sm:p-6 overflow-y-auto lf-fade-in"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-[#0F2030]/60 p-4 sm:p-6 overflow-y-auto lf-fade-in"
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`w-full ${maxWidth} bg-surface border border-line rounded-xl shadow-modal my-auto max-h-[calc(100vh-2rem)] sm:max-h-[calc(100vh-3rem)] flex flex-col overflow-hidden lf-pop-in`}
+        className={`w-full ${maxWidth} bg-surface-elevated border border-line border-t-[3px] border-t-brand rounded-lg shadow-modal my-auto max-h-[calc(100vh-2rem)] sm:max-h-[calc(100vh-3rem)] flex flex-col overflow-hidden lf-pop-in`}
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-line bg-surface shrink-0">
-          <h2 className="text-base sm:text-lg font-semibold text-ink truncate pr-3">{title}</h2>
+        <div className="flex items-center justify-between px-5 sm:px-7 pt-5 shrink-0">
+          <h2 className="text-xl font-bold pr-3 text-ink">{title}</h2>
           <button
             type="button"
             onClick={onClose}
-            className="text-ink-muted hover:text-ink hover:bg-surface-subtle p-1.5 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-brand/25"
+            className="p-2 -mr-2 rounded-md text-ink hover:bg-surface-subtle transition-colors"
             aria-label="Close modal"
           >
-            <X className="h-4 w-4" strokeWidth={1.75} />
+            <X className="h-5 w-5" strokeWidth={1.75} />
           </button>
         </div>
-        <div className="p-5 sm:p-6 overflow-y-auto">{children}</div>
+        <div className="px-5 sm:px-7 pt-3 pb-5 sm:pb-7 overflow-y-auto">{children}</div>
       </div>
     </div>,
     document.body,

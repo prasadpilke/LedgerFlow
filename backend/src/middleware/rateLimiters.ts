@@ -1,3 +1,5 @@
+/** Limits how often one address may call, with a much lower limit for logging in. */
+
 import rateLimit from 'express-rate-limit';
 import { env } from '../config/env.js';
 

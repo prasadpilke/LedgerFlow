@@ -24,8 +24,9 @@ export class PgliteDatabaseProvider implements DatabaseProvider {
   public readonly client: PGlite;
   public readonly db: AppDb;
 
-  constructor() {
-    this.client = new PGlite();
+  /** Without a folder the data lives in memory and is gone afterwards. */
+  constructor(dataDir?: string) {
+    this.client = new PGlite(dataDir);
     this.db = drizzle(this.client, { schema }) as unknown as AppDb;
   }
 

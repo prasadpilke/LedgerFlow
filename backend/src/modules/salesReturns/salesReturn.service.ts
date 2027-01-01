@@ -1,7 +1,6 @@
 import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import {
   creditNotes,
-  customers,
   organizations,
   salesInvoiceItems,
   salesInvoices,
@@ -10,12 +9,15 @@ import {
 } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
+import { assertNotBefore, assertNotFuture } from '../../utils/dateRules.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
-import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
+import { dec, getFinancialYear, headerDiscountShare, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
+import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { assertQuantity } from '../../utils/unitPrecision.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { applyNote, lockBill } from '../payments/settlement.js';
 
 export interface CreateSalesReturnInput {
   salesInvoiceId: string;
@@ -29,6 +31,7 @@ export interface CreateSalesReturnInput {
   }>;
 }
 
+/** Goods brought back: puts them in stock again and makes the credit note, which can pay another bill. */
 export class SalesReturnService {
   private readonly inventoryService: InventoryService;
 
@@ -123,6 +126,7 @@ export class SalesReturnService {
           variantId: salesReturnItems.variantId,
           productName: salesInvoiceItems.productNameSnapshot,
           sku: salesInvoiceItems.skuSnapshot,
+          unitName: salesInvoiceItems.unitNameSnapshot,
           quantity: salesReturnItems.quantity,
           unitPrice: salesReturnItems.unitPrice,
           taxAmount: salesReturnItems.taxAmount,
@@ -168,8 +172,12 @@ export class SalesReturnService {
             eq(salesInvoices.organizationId, organizationId),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .for('update');
       if (!inv) throw new NotFoundError('Sales invoice not found');
+      if (!['tax_invoice', 'pos_bill', 'export_tax'].includes(inv.docType)) {
+        throw new BadRequestError('Goods can only be returned against an invoice or a counter bill');
+      }
       if (inv.status === 'draft' || inv.status === 'cancelled') {
         throw new ConflictError(`Cannot create return for a "${inv.status}" invoice`);
       }
@@ -195,7 +203,13 @@ export class SalesReturnService {
 
       const warehouseId = input.warehouseId || inv.warehouseId;
       const returnDate = input.returnDate || todayIsoDate();
+      assertNotFuture('returnDate', 'The return date', returnDate);
+      assertNotBefore('returnDate', 'The return date', returnDate, inv.invoiceDate, 'bill date');
+      await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'write');
+      await assertNotPeriodLocked(tx, organizationId, returnDate);
       const fy = getFinancialYear(returnDate, org?.financialYearStartMonth ?? 4);
+      // A discount on the whole bill was given on these goods too, so it is not paid back.
+      const billShare = headerDiscountShare(inv.discountAmount, invItems);
 
       let subtotal = dec(0);
       let cgstTotal = dec(0);
@@ -238,12 +252,13 @@ export class SalesReturnService {
         }
 
         const ratio = qty.div(dec(invItem.quantity));
-        const lineTaxable = dec(invItem.taxableAmount).mul(ratio);
+        const billDiscount = dec(invItem.lineTotal).mul(billShare).mul(ratio);
+        const lineTaxable = dec(invItem.taxableAmount).mul(ratio).minus(billDiscount);
         const lineCgst = dec(invItem.cgstAmount).mul(ratio);
         const lineSgst = dec(invItem.sgstAmount).mul(ratio);
         const lineIgst = dec(invItem.igstAmount).mul(ratio);
         const lineTax = dec(invItem.taxAmount).mul(ratio);
-        const lineTotal = dec(invItem.lineTotal).mul(ratio);
+        const lineTotal = dec(invItem.lineTotal).mul(ratio).minus(billDiscount);
 
         subtotal = subtotal.plus(lineTaxable);
         cgstTotal = cgstTotal.plus(lineCgst);
@@ -305,15 +320,15 @@ export class SalesReturnService {
         });
 
         if (line.condition === 'saleable') {
-          await this.inventoryService.recordMovementInTx(tx, {
+          await this.inventoryService.putBackInTx(tx, {
             organizationId,
             productId: line.invItem.productId,
             variantId: line.invItem.variantId,
-            batchId: line.invItem.batchId,
+            from: await this.inventoryService.notReturnedYet(tx, organizationId, inv, line.invItem),
             warehouseId,
             movementType: 'customer_return',
-            quantityDelta: line.qty,
-            unitCost: line.invItem.costPriceSnapshot,
+            quantity: line.qty.div(line.invItem.piecesPerUnit),
+            unitCost: dec(line.invItem.costPriceSnapshot).mul(line.invItem.piecesPerUnit),
             referenceType: 'sales_return',
             referenceId: ret.id,
             referenceNumber: ret.returnNumber,
@@ -360,17 +375,38 @@ export class SalesReturnService {
         },
       });
 
-      return { salesReturn: ret, creditNote: cn };
+      // What the customer still has to pay for the returned goods goes off their bill at once. Only
+      // what they paid already stays open on the note.
+      const bill = await lockBill(tx, organizationId, 'customer', inv.id);
+      const due = dec(bill.balance_due);
+      const off = due.lt(dec(cn.totalAmount)) ? due : dec(cn.totalAmount);
+      if (off.gt(0)) {
+        await applyNote(tx, organizationId, userId, 'customer', cn.id, inv.id, off);
+      }
+      const [creditNote] = await tx.select().from(creditNotes).where(eq(creditNotes.id, cn.id));
+      return { salesReturn: ret, creditNote, takenOffBill: round2(off) };
     });
   }
 
   async listCreditNotes(
     organizationId: string,
-    query: { page: number; limit: number; status?: string; customerId?: string },
+    query: { page: number; limit: number; search?: string; status?: string; customerId?: string },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const conditions = [eq(creditNotes.organizationId, organizationId)];
-      if (query.status && query.status !== 'all') {
+      if (query.search) {
+        const p = `%${query.search}%`;
+        conditions.push(
+          or(
+            ilike(creditNotes.creditNoteNumber, p),
+            ilike(salesInvoices.invoiceNumber, p),
+            ilike(salesInvoices.customerNameSnapshot, p),
+          )!,
+        );
+      }
+      if (query.status === 'open') {
+        conditions.push(sql`${creditNotes.remainingAmount} > 0 AND ${creditNotes.status} <> 'void'`);
+      } else if (query.status && query.status !== 'all') {
         conditions.push(eq(creditNotes.status, query.status));
       }
       if (query.customerId) {
@@ -381,6 +417,7 @@ export class SalesReturnService {
       const [{ count }] = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(creditNotes)
+        .leftJoin(salesInvoices, eq(salesInvoices.id, creditNotes.salesInvoiceId))
         .where(whereClause);
 
       const rows = await tx
@@ -393,16 +430,18 @@ export class SalesReturnService {
           remainingAmount: creditNotes.remainingAmount,
           status: creditNotes.status,
           customerId: creditNotes.customerId,
-          customerName: customers.name,
-          customerPhone: customers.phone,
+          customerName: salesInvoices.customerNameSnapshot,
+          customerPhone: salesInvoices.customerPhoneSnapshot,
+          currencyCode: salesInvoices.currencyCode,
           salesInvoiceId: creditNotes.salesInvoiceId,
+          invoiceNumber: salesInvoices.invoiceNumber,
           salesReturnId: creditNotes.salesReturnId,
           returnNumber: salesReturns.returnNumber,
           createdAt: creditNotes.createdAt,
         })
         .from(creditNotes)
         .leftJoin(salesReturns, eq(salesReturns.id, creditNotes.salesReturnId))
-        .leftJoin(customers, eq(customers.id, creditNotes.customerId))
+        .leftJoin(salesInvoices, eq(salesInvoices.id, creditNotes.salesInvoiceId))
         .where(whereClause)
         .orderBy(desc(creditNotes.issueDate), desc(creditNotes.createdAt))
         .limit(query.limit)
@@ -419,91 +458,39 @@ export class SalesReturnService {
     input: { salesInvoiceId: string; amount: number },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      await tx.execute(sql`
-        SELECT id FROM credit_notes
-        WHERE id = ${creditNoteId} AND organization_id = ${organizationId}
-        FOR UPDATE
-      `);
-
-      const [cn] = await tx
+      await applyNote(
+        tx,
+        organizationId,
+        userId,
+        'customer',
+        creditNoteId,
+        input.salesInvoiceId,
+        round2(input.amount),
+      );
+      const [creditNote] = await tx
         .select()
         .from(creditNotes)
-        .where(and(eq(creditNotes.id, creditNoteId), eq(creditNotes.organizationId, organizationId)))
-        .limit(1);
-      if (!cn) throw new NotFoundError('Credit note not found');
-      if (!['issued', 'partially_applied'].includes(cn.status) || dec(cn.remainingAmount).lte(0)) {
-        throw new ConflictError('Credit note has no remaining open balance');
-      }
-
-      const [inv] = await tx
+        .where(eq(creditNotes.id, creditNoteId));
+      const [invoice] = await tx
         .select()
         .from(salesInvoices)
-        .where(
-          and(
-            eq(salesInvoices.id, input.salesInvoiceId),
-            eq(salesInvoices.organizationId, organizationId),
-          ),
-        )
-        .limit(1);
-      if (!inv) throw new NotFoundError('Sales invoice not found');
-      if (!['finalized', 'partially_paid'].includes(inv.status)) {
-        throw new ConflictError('Credit note can only be applied to an unpaid finalized invoice');
-      }
-      if (cn.customerId && inv.customerId && cn.customerId !== inv.customerId) {
-        throw new BadRequestError('Credit note belongs to a different customer');
-      }
-
-      const applyAmt = dec(input.amount);
-      if (applyAmt.lte(0)) throw new BadRequestError('Amount must be positive');
-      if (applyAmt.gt(dec(cn.remainingAmount))) {
-        throw new BadRequestError('Amount exceeds credit note remaining balance');
-      }
-      if (applyAmt.gt(dec(inv.balanceDue))) {
-        throw new BadRequestError('Amount exceeds invoice balance due');
-      }
-
-      const newApplied = dec(cn.appliedAmount).plus(applyAmt);
-      const newRemaining = dec(cn.remainingAmount).minus(applyAmt);
-      const newPaid = dec(inv.paidAmount).plus(applyAmt);
-      const newDue = dec(inv.balanceDue).minus(applyAmt);
-      const newInvStatus = newDue.lte(0) ? 'paid' : 'partially_paid';
-
-      const [updatedCn] = await tx
-        .update(creditNotes)
-        .set({
-          appliedAmount: round2(newApplied),
-          remainingAmount: round2(newRemaining),
-          status: newRemaining.lte(0) ? 'applied' : 'partially_applied',
-        })
-        .where(and(eq(creditNotes.organizationId, organizationId), eq(creditNotes.id, cn.id)))
-        .returning();
-
-      const [updatedInv] = await tx
-        .update(salesInvoices)
-        .set({
-          paidAmount: round2(newPaid),
-          balanceDue: round2(newDue),
-          status: newInvStatus,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(salesInvoices.organizationId, organizationId), eq(salesInvoices.id, inv.id)))
-        .returning();
+        .where(eq(salesInvoices.id, input.salesInvoiceId));
 
       await writeAuditLog(tx, {
         organizationId,
         userId,
         action: 'credit_note.applied',
         entityType: 'credit_note',
-        entityId: cn.id,
+        entityId: creditNote.id,
         metadata: {
-          creditNoteNumber: cn.creditNoteNumber,
-          invoiceId: inv.id,
-          invoiceNumber: inv.invoiceNumber,
-          amount: round2(applyAmt),
+          creditNoteNumber: creditNote.creditNoteNumber,
+          invoiceId: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          amount: round2(input.amount),
         },
       });
 
-      return { creditNote: updatedCn, invoice: updatedInv };
+      return { creditNote, invoice };
     });
   }
 }

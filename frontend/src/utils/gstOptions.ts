@@ -1,3 +1,5 @@
+/** The choices of the GST dropdown, and how they are saved. */
+
 export type GstType = 'NOT_APPLICABLE' | 'GST' | 'EXEMPTED' | 'NON_GST';
 
 export interface GstChoice {

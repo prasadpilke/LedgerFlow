@@ -24,6 +24,7 @@ const UPLOADERS: Record<ImageKind, PermissionCode[]> = {
   signature: SIGNATURE_UPLOADERS,
   stamp: SIGNATURE_UPLOADERS,
   company_logo: ['customers:create', 'customers:edit'],
+  business_logo: ['settings:edit'],
 };
 
 const upload = multer({
@@ -36,6 +37,7 @@ const uploadFieldsSchema = z.object({
   name: z.string().trim().max(120).optional(),
 });
 
+/** Routes for the pictures of a business, such as its signature, stamp and buyer logos. */
 export function createBusinessImageRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new BusinessImageService(dbProvider);
@@ -45,7 +47,14 @@ export function createBusinessImageRouter(dbProvider: DatabaseProvider): Router 
 
   router.get(
     '/',
-    requirePermission('settings:view', ...DOCUMENT_EDITORS),
+    requirePermission(
+      'settings:view',
+      ...DOCUMENT_EDITORS,
+      'pos:create',
+      'proforma:create',
+      'delivery_challans:create',
+      'sales_orders:create',
+    ),
     async (req: Request, res: Response, next) => {
       try {
         res.json({ success: true, data: await service.list(req.tenant!.organizationId) });

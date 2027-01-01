@@ -27,6 +27,7 @@ const loginSchema = z.object({
 
 type LoginForm = z.infer<typeof loginSchema>;
 
+/** Login with email and password, for accounts that have a password. The Super Admin has AdminLoginPage. */
 export function EmailLoginPage() {
   const navigate = useNavigate();
   const { refreshSession } = useAuth();
@@ -57,7 +58,7 @@ export function EmailLoginPage() {
         password: values.password,
       });
       await refreshSession();
-      showToast('success', 'Signed in successfully');
+      showToast('success', 'You are logged in');
       const role = res.role || res.user?.role;
       if (role === 'SUPER_ADMIN') {
         navigate('/admin', { replace: true });
@@ -71,35 +72,35 @@ export function EmailLoginPage() {
       if (err instanceof ApiClientError) {
         if (err.isNetworkError) {
           setError('root', {
-            message: 'Unable to reach LedgerFlow servers. Check your internet connection and try again.',
+            message: 'We cannot reach LedgerFlow. Check your internet connection and try again.',
           });
         } else if (err.status === 503) {
           setError('root', {
-            message: err.message || 'Authentication service is temporarily unavailable. Please retry in a moment.',
+            message: err.message || 'LedgerFlow is not answering right now. Try again in a minute.',
           });
         } else {
           setError('root', { message: err.message });
         }
       } else {
-        setError('root', { message: 'Unable to sign in right now. Please try again.' });
+        setError('root', { message: 'We could not log you in. Please try again.' });
       }
     }
   };
 
   return (
-    <AuthLayout title="Sign in with email" subtitle="For existing email accounts and platform administrators">
+    <AuthLayout title="Log in with email" subtitle="For older accounts that have a password">
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
         {errors.root?.message && (
           <div
             role="alert"
-            className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-xs text-status-errorText"
+            className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-sm text-status-errorText"
           >
             {errors.root.message}
           </div>
         )}
 
         <Input
-          label="Email Address or Employee ID"
+          label="Email or employee ID"
           type="text"
           required
           autoComplete="username"
@@ -110,11 +111,11 @@ export function EmailLoginPage() {
 
         {isEmployeeIdMode && (
           <Input
-            label="Business Name (Optional for Employee ID)"
+            label="Business name (optional)"
             type="text"
             autoComplete="organization"
             disabled={isSubmitting}
-            description="Only needed if multiple organizations use the same Employee ID"
+            description="Only if another business uses the same employee ID"
             error={errors.organizationName?.message}
             {...register('organizationName')}
           />
@@ -131,18 +132,18 @@ export function EmailLoginPage() {
         />
 
         <div className="flex items-center justify-end">
-          <Link to="/forgot-password" className="text-xs font-medium text-brand hover:underline">
+          <Link to="/forgot-password" className="text-sm font-semibold text-brand hover:underline">
             Forgot password?
           </Link>
         </div>
 
         <Button type="submit" className="w-full" isLoading={isSubmitting}>
-          Sign In
+          Log in
         </Button>
 
-        <p className="text-center text-xs text-ink-secondary pt-2">
-          <Link to="/login" className="font-medium text-brand hover:underline">
-            Use mobile number &amp; OTP instead
+        <p className="text-center text-sm pt-2">
+          <Link to="/login" className="font-semibold text-brand hover:underline">
+            Use mobile number and OTP
           </Link>
         </p>
       </form>

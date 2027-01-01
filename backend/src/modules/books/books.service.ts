@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import {
   accounts,
   bankAccounts,
@@ -11,9 +11,22 @@ import {
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
-import { BadRequestError, NotFoundError } from '../../utils/errors.js';
-import { dec, getFinancialYear, round2, todayIsoDate } from '../../utils/money.js';
-import { assertNotPeriodLocked } from '../../utils/periodLock.js';
+import { assertNotFuture } from '../../utils/dateRules.js';
+import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
+import {
+  accountEntries,
+  customerEntries,
+  duesTotals,
+  expenseFlow,
+  indianDay,
+  purchaseFlow,
+  salesFlow,
+  stockWorth,
+  supplierEntries,
+} from '../../utils/ledger.js';
+import { dec, financialYearStart, getFinancialYear, round2, todayIsoDate } from '../../utils/money.js';
+import { buildPaginatedResult } from '../../utils/pagination.js';
+import { assertNotPeriodLocked, assertOpeningMayChange } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 
 const DEFAULT_COA = [
@@ -26,6 +39,7 @@ const DEFAULT_COA = [
   { code: '2000', name: 'Accounts Payable (Sundry Creditors)', accountGroup: 'liabilities', subGroup: 'Payables', normalBalance: 'credit' },
   { code: '2100', name: 'Output GST Payable', accountGroup: 'liabilities', subGroup: 'Tax Liabilities', normalBalance: 'credit' },
   { code: '2110', name: 'TDS Payable', accountGroup: 'liabilities', subGroup: 'Tax Liabilities', normalBalance: 'credit' },
+  { code: '2200', name: 'Loans', accountGroup: 'liabilities', subGroup: 'Loans', normalBalance: 'credit' },
   { code: '3000', name: 'Owner Capital', accountGroup: 'equity', subGroup: 'Capital Account', normalBalance: 'credit' },
   { code: '3100', name: 'Opening & Retained Earnings', accountGroup: 'equity', subGroup: 'Reserves', normalBalance: 'credit' },
   { code: '4000', name: 'Sales Revenue', accountGroup: 'income', subGroup: 'Direct Income', normalBalance: 'credit' },
@@ -34,29 +48,64 @@ const DEFAULT_COA = [
   { code: '5100', name: 'Operating & Admin Expenses', accountGroup: 'expenses', subGroup: 'Indirect Expenses', normalBalance: 'debit' },
 ] as const;
 
+export interface BankAccountInput {
+  accountName: string;
+  accountType: 'bank' | 'cash' | 'upi';
+  bankName?: string;
+  accountNumber?: string;
+  ifscCode?: string;
+  branch?: string;
+  upiId?: string;
+  /** What is in the account today. What came in and went out until now is taken off it. */
+  openingBalance?: number;
+  isDefault?: boolean;
+}
+
+export interface JournalInput {
+  voucherDate?: string;
+  narration: string;
+  lines: Array<{
+    accountId: string;
+    customerId?: string | null;
+    supplierId?: string | null;
+    bankAccountId?: string | null;
+    debitAmount: number;
+    creditAmount: number;
+    description?: string;
+  }>;
+}
+
+export type MoneyMove = 'transfer' | 'owner_in' | 'owner_out' | 'loan_in' | 'loan_out' | 'gst_paid';
+
+/** The head on the other side of the cash or bank account, and what the voucher is called. */
+const MONEY_MOVES: Record<Exclude<MoneyMove, 'transfer'>, { head: string; comesIn: boolean; text: string }> = {
+  owner_in: { head: '3000', comesIn: true, text: 'Owner put money in' },
+  owner_out: { head: '3000', comesIn: false, text: 'Owner took money out' },
+  loan_in: { head: '2200', comesIn: true, text: 'Loan received' },
+  loan_out: { head: '2200', comesIn: false, text: 'Loan paid back' },
+  gst_paid: { head: '2100', comesIn: false, text: 'GST paid to the government' },
+};
+
+const CASH_HEADS = ['1001', '1010'];
+
+/**
+ * The books: chart of accounts, bank and cash, journals, matching with the bank, and the statements made from
+ * them.
+ */
 export class BooksService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
   private async ensureDefaultAccounts(tx: AppDb, organizationId: string) {
     const existing = await tx
-      .select({ id: accounts.id })
+      .select({ code: accounts.code })
       .from(accounts)
-      .where(eq(accounts.organizationId, organizationId))
-      .limit(1);
-    if (existing.length === 0) {
+      .where(eq(accounts.organizationId, organizationId));
+    const known = new Set(existing.map((a) => a.code));
+    const missing = DEFAULT_COA.filter((a) => !known.has(a.code));
+    if (missing.length > 0) {
       await tx
         .insert(accounts)
-        .values(
-          DEFAULT_COA.map((a) => ({
-            organizationId,
-            code: a.code,
-            name: a.name,
-            accountGroup: a.accountGroup,
-            subGroup: a.subGroup,
-            normalBalance: a.normalBalance,
-            isSystem: true,
-          })),
-        )
+        .values(missing.map((a) => ({ organizationId, ...a, isSystem: true })))
         .onConflictDoNothing();
     }
   }
@@ -109,6 +158,9 @@ export class BooksService {
       const normal =
         input.normalBalance ||
         (input.accountGroup === 'assets' || input.accountGroup === 'expenses' ? 'debit' : 'credit');
+      await this.ensureDefaultAccounts(tx, organizationId);
+      await this.assertHeadFree(tx, organizationId, input);
+      if (input.openingBalance) await assertOpeningMayChange(tx, organizationId);
       const [created] = await tx
         .insert(accounts)
         .values({
@@ -137,7 +189,116 @@ export class BooksService {
     });
   }
 
+  private async assertHeadFree(
+    tx: AppDb,
+    organizationId: string,
+    input: { code?: string; name: string },
+    ownId?: string,
+  ) {
+    const heads = await tx
+      .select({ id: accounts.id, code: accounts.code, name: accounts.name })
+      .from(accounts)
+      .where(eq(accounts.organizationId, organizationId));
+    for (const head of heads) {
+      if (head.id === ownId) continue;
+      if (input.code && head.code === input.code.trim().toUpperCase()) {
+        throw new ConflictError(`Code ${head.code} is already used by ${head.name}`);
+      }
+      if (head.name.toLowerCase() === input.name.trim().toLowerCase()) {
+        throw new ConflictError(`You already have an account head called ${head.name}`);
+      }
+    }
+  }
+
+  private async ownHead(tx: AppDb, organizationId: string, accountId: string) {
+    const [head] = await tx
+      .select()
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.id, accountId),
+          eq(accounts.organizationId, organizationId),
+          isNull(accounts.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!head) throw new NotFoundError('This account head was not found');
+    if (head.isSystem) {
+      throw new ConflictError(`${head.name} is filled by LedgerFlow itself and cannot be changed`);
+    }
+    return head;
+  }
+
+  async renameAccount(organizationId: string, userId: string, accountId: string, name: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const head = await this.ownHead(tx, organizationId, accountId);
+      await this.assertHeadFree(tx, organizationId, { name }, accountId);
+      const [updated] = await tx
+        .update(accounts)
+        .set({ name: name.trim(), updatedAt: new Date() })
+        .where(eq(accounts.id, accountId))
+        .returning();
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'account.renamed',
+        entityType: 'account',
+        entityId: accountId,
+        metadata: { from: head.name, to: updated.name },
+      });
+      return updated;
+    });
+  }
+
+  async deleteAccount(organizationId: string, userId: string, accountId: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const head = await this.ownHead(tx, organizationId, accountId);
+      const [used] = await tx
+        .select({ id: journalVoucherLines.id })
+        .from(journalVoucherLines)
+        .where(
+          and(
+            eq(journalVoucherLines.accountId, accountId),
+            eq(journalVoucherLines.organizationId, organizationId),
+          ),
+        )
+        .limit(1);
+      if (used || Number(head.openingBalance) !== 0) {
+        throw new ConflictError(`${head.name} has entries, so it cannot be deleted`);
+      }
+      await tx.delete(accounts).where(eq(accounts.id, accountId));
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'account.deleted',
+        entityType: 'account',
+        entityId: accountId,
+        metadata: { code: head.code, name: head.name },
+      });
+      return { id: accountId };
+    });
+  }
+
   // ---------- BANK ACCOUNTS & RECONCILIATION ----------
+
+  /** What came in less what went out, for every account, and the same for the ticked entries. */
+  private async accountMovement(tx: AppDb, organizationId: string) {
+    const res = await tx.execute(sql`
+      SELECT e.account_id, SUM(e.money_in - e.money_out)::text AS net,
+             COALESCE(SUM(e.money_in - e.money_out) FILTER (WHERE br.id IS NOT NULL), 0)::text AS ticked
+      FROM ${accountEntries(organizationId)} e
+      LEFT JOIN bank_reconciliations br
+        ON br.organization_id = ${organizationId} AND br.bank_account_id = e.account_id
+       AND br.transaction_type = e.kind AND br.transaction_id = e.document_id
+      GROUP BY e.account_id
+    `);
+    return new Map(
+      (res.rows as Array<{ account_id: string; net: string; ticked: string }>).map((r) => [
+        r.account_id,
+        { net: dec(r.net), ticked: dec(r.ticked) },
+      ]),
+    );
+  }
 
   async listBankAccounts(organizationId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
@@ -147,75 +308,50 @@ export class BooksService {
         .from(bankAccounts)
         .where(and(eq(bankAccounts.organizationId, organizationId), isNull(bankAccounts.deletedAt)))
         .orderBy(desc(bankAccounts.isDefault), asc(bankAccounts.accountName));
-
-      const enriched = await Promise.all(
-        rows.map(async (b) => {
-          const methodFilter =
-            b.accountType === 'cash'
-              ? sql`(p.bank_account_id = ${b.id} OR (p.bank_account_id IS NULL AND p.payment_method = 'cash'))`
-              : b.accountType === 'upi'
-                ? sql`(p.bank_account_id = ${b.id} OR (p.bank_account_id IS NULL AND p.payment_method = 'upi'))`
-                : sql`(p.bank_account_id = ${b.id} OR (p.bank_account_id IS NULL AND p.payment_method IN ('bank_transfer', 'card', 'cheque')))`;
-
-          const payRes = await tx.execute(sql`
-            SELECT
-              COALESCE(SUM(CASE WHEN direction = 'incoming' THEN amount ELSE 0 END), 0)::numeric(14,2) AS total_in,
-              COALESCE(SUM(CASE WHEN direction = 'outgoing' THEN amount ELSE 0 END), 0)::numeric(14,2) AS total_out
-            FROM payments p
-            WHERE p.organization_id = ${organizationId}
-              AND p.deleted_at IS NULL
-              AND ${methodFilter}
-          `);
-          const expMethod =
-            b.accountType === 'cash'
-              ? sql`(e.bank_account_id = ${b.id} OR (e.bank_account_id IS NULL AND e.payment_method = 'cash'))`
-              : sql`(e.bank_account_id = ${b.id} OR (e.bank_account_id IS NULL AND e.payment_method != 'cash'))`;
-          const expRes = await tx.execute(sql`
-            SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS total_exp
-            FROM expenses e
-            WHERE e.organization_id = ${organizationId}
-              AND e.deleted_at IS NULL
-              AND e.status = 'paid'
-              AND ${expMethod}
-          `);
-
-          const pr = payRes.rows[0] as { total_in: string; total_out: string };
-          const er = expRes.rows[0] as { total_exp: string };
-          const currentBalance = round2(
-            dec(b.openingBalance)
-              .plus(dec(pr.total_in))
-              .minus(dec(pr.total_out))
-              .minus(dec(er.total_exp)),
-          );
-          return { ...b, currentBalance };
+      const movement = await this.accountMovement(tx, organizationId);
+      return {
+        items: rows.map((b) => {
+          const moved = movement.get(b.id);
+          return {
+            ...b,
+            currentBalance: round2(dec(b.openingBalance).plus(moved?.net ?? 0)),
+            tickedBalance: round2(dec(b.openingBalance).plus(moved?.ticked ?? 0)),
+          };
         }),
-      );
-
-      return { items: enriched };
+      };
     });
   }
 
-  async createBankAccount(
+  private async assertAccountNameFree(
+    tx: AppDb,
     organizationId: string,
-    input: {
-      accountName: string;
-      accountType: 'bank' | 'cash' | 'upi';
-      bankName?: string;
-      accountNumber?: string;
-      ifscCode?: string;
-      branch?: string;
-      upiId?: string;
-      openingBalance?: number;
-      isDefault?: boolean;
-    },
+    name: string,
+    ownId?: string,
   ) {
+    const [same] = await tx
+      .select({ name: bankAccounts.accountName })
+      .from(bankAccounts)
+      .where(
+        and(
+          eq(bankAccounts.organizationId, organizationId),
+          isNull(bankAccounts.deletedAt),
+          sql`lower(${bankAccounts.accountName}) = ${name.trim().toLowerCase()}`,
+          ownId ? ne(bankAccounts.id, ownId) : undefined,
+        ),
+      )
+      .limit(1);
+    if (same) throw new ConflictError(`You already have an account called ${same.name}`);
+  }
+
+  async createBankAccount(organizationId: string, userId: string, input: BankAccountInput) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      if (input.isDefault) {
-        await tx
-          .update(bankAccounts)
-          .set({ isDefault: false })
-          .where(eq(bankAccounts.organizationId, organizationId));
-      }
+      await this.assertAccountNameFree(tx, organizationId, input.accountName);
+      const [any] = await tx
+        .select({ id: bankAccounts.id })
+        .from(bankAccounts)
+        .where(and(eq(bankAccounts.organizationId, organizationId), isNull(bankAccounts.deletedAt)))
+        .limit(1);
+      if (input.isDefault) await this.clearDefault(tx, organizationId);
       const [created] = await tx
         .insert(bankAccounts)
         .values({
@@ -227,95 +363,205 @@ export class BooksService {
           ifscCode: input.ifscCode?.toUpperCase() || null,
           branch: input.branch || null,
           upiId: input.upiId || null,
-          openingBalance: round2(input.openingBalance ?? 0),
-          isDefault: Boolean(input.isDefault),
+          isDefault: Boolean(input.isDefault) || !any,
         })
         .returning();
-      return created;
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'bank_account.created',
+        entityType: 'bank_account',
+        entityId: created.id,
+        metadata: { name: created.accountName },
+      });
+      return input.openingBalance
+        ? this.setBalanceToday(tx, organizationId, created, input.openingBalance)
+        : created;
     });
   }
 
-  async getBankTransactions(organizationId: string, bankAccountId: string) {
+  private async clearDefault(tx: AppDb, organizationId: string) {
+    await tx
+      .update(bankAccounts)
+      .set({ isDefault: false })
+      .where(eq(bankAccounts.organizationId, organizationId));
+  }
+
+  private async setBalanceToday(
+    tx: AppDb,
+    organizationId: string,
+    account: typeof bankAccounts.$inferSelect,
+    balance: number,
+  ) {
+    const net = (await this.accountMovement(tx, organizationId)).get(account.id)?.net ?? dec(0);
+    const openingBalance = round2(dec(balance).minus(net));
+    if (openingBalance === round2(dec(account.openingBalance))) return account;
+    await assertOpeningMayChange(tx, organizationId);
+    const [updated] = await tx
+      .update(bankAccounts)
+      .set({ openingBalance, updatedAt: new Date() })
+      .where(eq(bankAccounts.id, account.id))
+      .returning();
+    return updated;
+  }
+
+  private async ownAccount(tx: AppDb, organizationId: string, accountId: string) {
+    const [account] = await tx
+      .select()
+      .from(bankAccounts)
+      .where(
+        and(
+          eq(bankAccounts.id, accountId),
+          eq(bankAccounts.organizationId, organizationId),
+          isNull(bankAccounts.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!account) throw new NotFoundError('Bank/cash account not found');
+    return account;
+  }
+
+  async updateBankAccount(
+    organizationId: string,
+    userId: string,
+    accountId: string,
+    input: BankAccountInput,
+  ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [acc] = await tx
-        .select()
+      const before = await this.ownAccount(tx, organizationId, accountId);
+      await this.assertAccountNameFree(tx, organizationId, input.accountName, accountId);
+      if (input.isDefault && !before.isDefault) await this.clearDefault(tx, organizationId);
+      const [updated] = await tx
+        .update(bankAccounts)
+        .set({
+          accountName: input.accountName.trim(),
+          accountType: input.accountType,
+          bankName: input.bankName || null,
+          accountNumber: input.accountNumber || null,
+          ifscCode: input.ifscCode?.toUpperCase() || null,
+          branch: input.branch || null,
+          upiId: input.upiId || null,
+          isDefault: before.isDefault || Boolean(input.isDefault),
+          updatedAt: new Date(),
+        })
+        .where(eq(bankAccounts.id, accountId))
+        .returning();
+      const saved =
+        input.openingBalance === undefined
+          ? updated
+          : await this.setBalanceToday(tx, organizationId, updated, input.openingBalance);
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'bank_account.updated',
+        entityType: 'bank_account',
+        entityId: accountId,
+        metadata: { name: saved.accountName, from: before.openingBalance, to: saved.openingBalance },
+      });
+      return saved;
+    });
+  }
+
+  async closeBankAccount(organizationId: string, userId: string, accountId: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const account = await this.ownAccount(tx, organizationId, accountId);
+      const net = (await this.accountMovement(tx, organizationId)).get(accountId)?.net ?? dec(0);
+      const balance = round2(dec(account.openingBalance).plus(net));
+      if (Number(balance) !== 0) {
+        throw new ConflictError(
+          `${account.accountName} still has a balance of ${balance}. Move the money to another account first`,
+        );
+      }
+      const [next] = await tx
+        .select({ id: bankAccounts.id })
         .from(bankAccounts)
         .where(
           and(
-            eq(bankAccounts.id, bankAccountId),
             eq(bankAccounts.organizationId, organizationId),
             isNull(bankAccounts.deletedAt),
+            ne(bankAccounts.id, accountId),
           ),
         )
+        .orderBy(asc(bankAccounts.createdAt))
         .limit(1);
-      if (!acc) throw new NotFoundError('Bank/cash account not found');
+      if (!next) throw new ConflictError('Keep at least one account. Edit this one instead');
 
-      const txRes = await tx.execute(sql`
-        SELECT
-          'payment'::text AS transaction_type,
-          p.id AS transaction_id,
-          p.payment_number AS reference_number,
-          p.payment_date::text AS tx_date,
-          CASE WHEN p.direction = 'incoming' THEN p.amount ELSE 0 END::numeric(14,2)::text AS debit_in,
-          CASE WHEN p.direction = 'outgoing' THEN p.amount ELSE 0 END::numeric(14,2)::text AS credit_out,
-          p.payment_method AS mode,
-          COALESCE(p.notes, p.party_type) AS description,
-          br.statement_date::text AS reconciled_statement_date,
-          br.reconciled_at::text AS reconciled_at
-        FROM payments p
-        LEFT JOIN bank_reconciliations br
-          ON br.organization_id = p.organization_id
-         AND br.transaction_type = 'payment'
-         AND br.transaction_id = p.id
-         AND br.bank_account_id = ${bankAccountId}
-        WHERE p.organization_id = ${organizationId}
-          AND p.deleted_at IS NULL
-          AND (
-            p.bank_account_id = ${bankAccountId}
-            OR (
-              p.bank_account_id IS NULL AND (
-                (${acc.accountType} = 'cash' AND p.payment_method = 'cash')
-                OR (${acc.accountType} = 'upi' AND p.payment_method = 'upi')
-                OR (${acc.accountType} = 'bank' AND p.payment_method IN ('bank_transfer', 'card', 'cheque'))
-              )
-            )
+      // Older entries without an account follow the main account of their kind. Pin them here first.
+      for (const table of ['payments', 'expenses'] as const) {
+        await tx.execute(sql`
+          UPDATE ${sql.raw(table)} t SET bank_account_id = ${accountId}
+          WHERE t.organization_id = ${organizationId} AND t.bank_account_id IS NULL AND t.id IN (
+            SELECT e.document_id FROM ${accountEntries(organizationId)} e
+            WHERE e.account_id = ${accountId} AND e.kind = ${table === 'payments' ? 'payment' : 'expense'}
           )
-        UNION ALL
-        SELECT
-          'expense'::text AS transaction_type,
-          e.id AS transaction_id,
-          e.expense_number AS reference_number,
-          e.expense_date::text AS tx_date,
-          '0.00'::text AS debit_in,
-          e.amount::numeric(14,2)::text AS credit_out,
-          e.payment_method AS mode,
-          COALESCE(e.vendor_payee, e.description, 'Operating Expense') AS description,
-          br.statement_date::text AS reconciled_statement_date,
-          br.reconciled_at::text AS reconciled_at
-        FROM expenses e
+        `);
+      }
+      await tx
+        .update(bankAccounts)
+        .set({ deletedAt: new Date(), isDefault: false })
+        .where(eq(bankAccounts.id, accountId));
+      if (account.isDefault) {
+        await tx.update(bankAccounts).set({ isDefault: true }).where(eq(bankAccounts.id, next.id));
+      }
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'bank_account.closed',
+        entityType: 'bank_account',
+        entityId: accountId,
+        metadata: { name: account.accountName },
+      });
+      return { id: accountId };
+    });
+  }
+
+  async getBankTransactions(
+    organizationId: string,
+    bankAccountId: string,
+    query: {
+      page: number;
+      limit: number;
+      search?: string;
+      fromDate?: string;
+      toDate?: string;
+      onlyOpen?: boolean;
+    },
+  ) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const account = await this.ownAccount(tx, organizationId, bankAccountId);
+      const pattern = `%${query.search ?? ''}%`;
+      const source = sql`
+        FROM ${accountEntries(organizationId)} e
         LEFT JOIN bank_reconciliations br
-          ON br.organization_id = e.organization_id
-         AND br.transaction_type = 'expense'
-         AND br.transaction_id = e.id
-         AND br.bank_account_id = ${bankAccountId}
-        WHERE e.organization_id = ${organizationId}
-          AND e.deleted_at IS NULL
-          AND e.status = 'paid'
-          AND (
-            e.bank_account_id = ${bankAccountId}
-            OR (
-              e.bank_account_id IS NULL AND (
-                (${acc.accountType} = 'cash' AND e.payment_method = 'cash')
-                OR (${acc.accountType} = 'upi' AND e.payment_method = 'upi')
-                OR (${acc.accountType} = 'bank' AND e.payment_method IN ('bank_transfer', 'card', 'other'))
-              )
-            )
-          )
-        ORDER BY tx_date DESC
-        LIMIT 200
+          ON br.organization_id = ${organizationId} AND br.bank_account_id = ${bankAccountId}
+         AND br.transaction_type = e.kind AND br.transaction_id = e.document_id
+        WHERE e.account_id = ${bankAccountId}
+          ${query.fromDate ? sql`AND e.day >= ${query.fromDate}` : sql``}
+          ${query.toDate ? sql`AND e.day <= ${query.toDate}` : sql``}
+          ${query.onlyOpen ? sql`AND br.id IS NULL` : sql``}
+          ${query.search ? sql`AND (e.number ILIKE ${pattern} OR e.note ILIKE ${pattern})` : sql``}`;
+      const [{ count }] = (await tx.execute(sql`SELECT COUNT(*)::int AS count ${source}`))
+        .rows as Array<{ count: number }>;
+      const rows = await tx.execute(sql`
+        SELECT e.kind AS transaction_type, e.document_id AS transaction_id, e.number AS reference_number,
+               e.day::text AS tx_date, e.money_in::numeric(14,2)::text AS debit_in,
+               e.money_out::numeric(14,2)::text AS credit_out, e.method AS mode, e.note AS description,
+               br.statement_date::text AS reconciled_statement_date, br.reconciled_at::text AS reconciled_at
+        ${source}
+        ORDER BY e.day DESC, e.created_at DESC
+        LIMIT ${query.limit} OFFSET ${(query.page - 1) * query.limit}
       `);
-
-      return { account: acc, transactions: txRes.rows };
+      const moved = (await this.accountMovement(tx, organizationId)).get(bankAccountId);
+      const page = buildPaginatedResult(rows.rows, count, query.page, query.limit);
+      return {
+        account: {
+          ...account,
+          currentBalance: round2(dec(account.openingBalance).plus(moved?.net ?? 0)),
+          tickedBalance: round2(dec(account.openingBalance).plus(moved?.ticked ?? 0)),
+        },
+        transactions: page.items,
+        pagination: page.pagination,
+      };
     });
   }
 
@@ -345,6 +591,14 @@ export class BooksService {
         return { reconciled: false };
       }
 
+      const entry = await tx.execute(sql`
+        SELECT 1 FROM ${accountEntries(organizationId)} e
+        WHERE e.account_id = ${input.bankAccountId} AND e.kind = ${input.transactionType}
+          AND e.document_id = ${input.transactionId}
+        LIMIT 1
+      `);
+      if (entry.rows.length === 0) throw new NotFoundError('This entry does not belong to the account');
+
       await tx
         .insert(bankReconciliations)
         .values({
@@ -363,15 +617,34 @@ export class BooksService {
 
   // ---------- JOURNAL VOUCHERS ----------
 
-  async listJournals(organizationId: string) {
+  async listJournals(
+    organizationId: string,
+    query: { page: number; limit: number; search?: string; fromDate?: string; toDate?: string },
+  ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      await this.ensureDefaultAccounts(tx, organizationId);
+      const where = and(
+        eq(journalVouchers.organizationId, organizationId),
+        isNull(journalVouchers.deletedAt),
+        query.fromDate ? sql`${journalVouchers.voucherDate} >= ${query.fromDate}` : undefined,
+        query.toDate ? sql`${journalVouchers.voucherDate} <= ${query.toDate}` : undefined,
+        query.search
+          ? or(
+              ilike(journalVouchers.voucherNumber, `%${query.search}%`),
+              ilike(journalVouchers.narration, `%${query.search}%`),
+            )
+          : undefined,
+      );
+      const [{ count }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(journalVouchers)
+        .where(where);
       const headers = await tx
         .select()
         .from(journalVouchers)
-        .where(and(eq(journalVouchers.organizationId, organizationId), isNull(journalVouchers.deletedAt)))
+        .where(where)
         .orderBy(desc(journalVouchers.voucherDate), desc(journalVouchers.createdAt))
-        .limit(100);
+        .limit(query.limit)
+        .offset((query.page - 1) * query.limit);
 
       const items = await Promise.all(
         headers.map(async (v) => {
@@ -383,44 +656,109 @@ export class BooksService {
               accountCode: accounts.code,
               customerId: journalVoucherLines.customerId,
               supplierId: journalVoucherLines.supplierId,
+              partyName: sql<string | null>`COALESCE(${customers.name}, ${suppliers.name}, ${bankAccounts.accountName})`,
               debitAmount: journalVoucherLines.debitAmount,
               creditAmount: journalVoucherLines.creditAmount,
               description: journalVoucherLines.description,
             })
             .from(journalVoucherLines)
             .innerJoin(accounts, eq(accounts.id, journalVoucherLines.accountId))
+            .leftJoin(customers, eq(customers.id, journalVoucherLines.customerId))
+            .leftJoin(suppliers, eq(suppliers.id, journalVoucherLines.supplierId))
+            .leftJoin(bankAccounts, eq(bankAccounts.id, journalVoucherLines.bankAccountId))
             .where(and(eq(journalVoucherLines.organizationId, organizationId), eq(journalVoucherLines.voucherId, v.id)));
           return { ...v, lines };
         }),
       );
 
-      return { items };
+      return buildPaginatedResult(items, count, query.page, query.limit);
     });
   }
 
-  async createJournal(
+  async createJournal(organizationId: string, userId: string, input: JournalInput) {
+    return this.dbProvider.withTenant(organizationId, (tx) =>
+      this.createJournalInTx(tx, organizationId, userId, input),
+    );
+  }
+
+  /** Money between own accounts, the owner's money, a loan, or GST that was paid to the government. */
+  async moveMoney(
     organizationId: string,
     userId: string,
     input: {
-      voucherDate?: string;
-      narration: string;
-      lines: Array<{
-        accountId: string;
-        customerId?: string | null;
-        supplierId?: string | null;
-        debitAmount: number;
-        creditAmount: number;
-        description?: string;
-      }>;
+      kind: MoneyMove;
+      accountId: string;
+      toAccountId?: string;
+      amount: number;
+      date?: string;
+      note?: string;
     },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      await this.ensureDefaultAccounts(tx, organizationId);
+      const heads = await tx
+        .select({ id: accounts.id, code: accounts.code })
+        .from(accounts)
+        .where(eq(accounts.organizationId, organizationId));
+      const head = (code: string) => heads.find((h) => h.code === code)!.id;
+      const side = async (accountId: string, comesIn: boolean) => {
+        const account = await this.ownAccount(tx, organizationId, accountId);
+        return {
+          name: account.accountName,
+          line: {
+            accountId: head(account.accountType === 'cash' ? '1001' : '1010'),
+            bankAccountId: accountId,
+            debitAmount: comesIn ? input.amount : 0,
+            creditAmount: comesIn ? 0 : input.amount,
+          },
+        };
+      };
+
+      let lines: JournalInput['lines'];
+      let text: string;
+      if (input.kind === 'transfer') {
+        if (!input.toAccountId || input.toAccountId === input.accountId) {
+          throw new BadRequestError('Choose two different accounts');
+        }
+        const from = await side(input.accountId, false);
+        const to = await side(input.toAccountId, true);
+        lines = [to.line, from.line];
+        text = `Moved from ${from.name} to ${to.name}`;
+      } else {
+        const move = MONEY_MOVES[input.kind];
+        const own = await side(input.accountId, move.comesIn);
+        lines = [
+          own.line,
+          {
+            accountId: head(move.head),
+            debitAmount: move.comesIn ? 0 : input.amount,
+            creditAmount: move.comesIn ? input.amount : 0,
+          },
+        ];
+        text = move.text;
+      }
+      return this.createJournalInTx(tx, organizationId, userId, {
+        voucherDate: input.date,
+        narration: input.note ? `${text}: ${input.note}` : text,
+        lines,
+      });
+    });
+  }
+
+  private async createJournalInTx(
+    tx: AppDb,
+    organizationId: string,
+    userId: string,
+    input: JournalInput,
+  ) {
       if (!input.lines || input.lines.length < 2) {
         throw new BadRequestError('Journal voucher requires at least two double-entry lines');
       }
 
       const voucherDate = input.voucherDate || todayIsoDate();
+      assertNotFuture('voucherDate', 'The voucher date', voucherDate);
       await assertNotPeriodLocked(tx, organizationId, voucherDate);
+      await this.checkJournalLines(tx, organizationId, input.lines);
 
       let totalDebit = dec(0);
       let totalCredit = dec(0);
@@ -478,6 +816,7 @@ export class BooksService {
             accountId: l.accountId,
             customerId: l.customerId ?? null,
             supplierId: l.supplierId ?? null,
+            bankAccountId: l.bankAccountId ?? null,
             debitAmount: round2(l.debitAmount),
             creditAmount: round2(l.creditAmount),
             description: l.description || null,
@@ -495,7 +834,72 @@ export class BooksService {
       });
 
       return { ...created, lines: insertedLines };
-    });
+  }
+
+  /** Dues need a name and cash or bank needs an account, or the voucher would change no ledger. */
+  private async checkJournalLines(
+    tx: AppDb,
+    organizationId: string,
+    lines: JournalInput['lines'],
+  ) {
+    const heads = new Map(
+      (
+        await tx
+          .select()
+          .from(accounts)
+          .where(
+            and(
+              eq(accounts.organizationId, organizationId),
+              isNull(accounts.deletedAt),
+              inArray(
+                accounts.id,
+                lines.map((l) => l.accountId),
+              ),
+            ),
+          )
+      ).map((a) => [a.id, a]),
+    );
+    const sides = new Map<string, 'debit' | 'credit'>();
+    for (const line of lines) {
+      const head = heads.get(line.accountId);
+      if (!head) throw new BadRequestError('One of the account heads was not found');
+      if (head.code === '1100') {
+        if (!line.customerId) throw new BadRequestError(`Choose the customer for ${head.name}`);
+        await this.assertOwn(tx, organizationId, 'customers', line.customerId);
+      } else if (line.customerId) {
+        throw new BadRequestError('A customer only goes with the money customers owe');
+      }
+      if (head.code === '2000') {
+        if (!line.supplierId) throw new BadRequestError(`Choose the supplier for ${head.name}`);
+        await this.assertOwn(tx, organizationId, 'suppliers', line.supplierId);
+      } else if (line.supplierId) {
+        throw new BadRequestError('A supplier only goes with the money you owe');
+      }
+      if (line.bankAccountId) {
+        if (!CASH_HEADS.includes(head.code)) {
+          throw new BadRequestError('A cash or bank account only goes with the cash or bank head');
+        }
+        await this.ownAccount(tx, organizationId, line.bankAccountId);
+      }
+      const key = [line.accountId, line.customerId, line.supplierId, line.bankAccountId].join(':');
+      const side = line.debitAmount > 0 ? 'debit' : 'credit';
+      if (sides.has(key) && sides.get(key) !== side) {
+        throw new BadRequestError(`${head.name} stands on both sides, so nothing would change`);
+      }
+      sides.set(key, side);
+    }
+  }
+
+  private async assertOwn(
+    tx: AppDb,
+    organizationId: string,
+    table: 'customers' | 'suppliers',
+    id: string,
+  ) {
+    const res = await tx.execute(
+      sql`SELECT 1 FROM ${sql.raw(table)} WHERE id = ${id} AND organization_id = ${organizationId}`,
+    );
+    if (res.rows.length === 0) throw new BadRequestError('That customer or supplier was not found');
   }
 
   // ---------- PARTY & CASH LEDGER STATEMENT ----------
@@ -513,242 +917,76 @@ export class BooksService {
       const fromDate = query.fromDate || '2000-01-01';
       const toDate = query.toDate || todayIsoDate();
 
-      let partyName = '';
-      let openingBalance = dec(0);
-      const entries: Array<{
-        date: string;
-        voucherNumber: string;
-        type: string;
-        particulars: string;
-        debit: number;
-        credit: number;
-      }> = [];
-
-      if (query.partyType === 'customer') {
-        if (!query.partyId) throw new BadRequestError('Customer ID required');
-        const [cust] = await tx
-          .select()
-          .from(customers)
-          .where(and(eq(customers.id, query.partyId), eq(customers.organizationId, organizationId)))
+      let partyName: string;
+      let openingBalance: ReturnType<typeof dec>;
+      let source: ReturnType<typeof sql>;
+      if (query.partyType === 'customer' || query.partyType === 'supplier') {
+        const isCustomer = query.partyType === 'customer';
+        if (!query.partyId) {
+          throw new BadRequestError(isCustomer ? 'Customer ID required' : 'Supplier ID required');
+        }
+        const table = isCustomer ? customers : suppliers;
+        const [party] = await tx
+          .select({ name: table.name, openingBalance: table.openingBalance })
+          .from(table)
+          .where(and(eq(table.id, query.partyId), eq(table.organizationId, organizationId)))
           .limit(1);
-        if (!cust) throw new NotFoundError('Customer not found');
-        partyName = cust.name;
-        openingBalance = dec(cust.openingBalance || 0);
-
-        const invRes = await tx.execute(sql`
-          SELECT invoice_date::text AS d, invoice_number AS num, doc_type, grand_total::numeric(14,2)::text AS amt
-          FROM sales_invoices
-          WHERE organization_id = ${organizationId}
-            AND customer_id = ${cust.id}
-            AND deleted_at IS NULL
-            AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-            AND status IN ('finalized', 'partially_paid', 'paid')
-        `);
-        for (const r of invRes.rows) {
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: String(r.doc_type).toUpperCase(),
-            particulars: `Sales Document ${r.num}`,
-            debit: Number(r.amt),
-            credit: 0,
-          });
-        }
-
-        const cnRes = await tx.execute(sql`
-          SELECT issue_date::text AS d, credit_note_number AS num, total_amount::numeric(14,2)::text AS amt
-          FROM credit_notes
-          WHERE organization_id = ${organizationId}
-            AND customer_id = ${cust.id}
-            AND deleted_at IS NULL
-            AND status != 'void'
-        `);
-        for (const r of cnRes.rows) {
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: 'CREDIT NOTE',
-            particulars: `Credit Note ${r.num}`,
-            debit: 0,
-            credit: Number(r.amt),
-          });
-        }
-
-        const payRes = await tx.execute(sql`
-          SELECT payment_date::text AS d, payment_number AS num, direction, payment_method, amount::numeric(14,2)::text AS amt
-          FROM payments
-          WHERE organization_id = ${organizationId}
-            AND customer_id = ${cust.id}
-            AND deleted_at IS NULL
-        `);
-        for (const r of payRes.rows) {
-          const isIncoming = String(r.direction) === 'incoming';
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: isIncoming ? 'RECEIPT' : 'REFUND',
-            particulars: `${isIncoming ? 'Receipt' : 'Refund'} via ${String(r.payment_method).toUpperCase()}`,
-            debit: isIncoming ? 0 : Number(r.amt),
-            credit: isIncoming ? Number(r.amt) : 0,
-          });
-        }
-
-        const tdsRes = await tx.execute(sql`
-          SELECT entry_date::text AS d, entry_number AS num, section_code, tds_amount::numeric(14,2)::text AS amt
-          FROM tds_entries
-          WHERE organization_id = ${organizationId}
-            AND customer_id = ${cust.id}
-            AND deleted_at IS NULL
-        `);
-        for (const r of tdsRes.rows) {
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: 'TDS',
-            particulars: `Customer TDS u/s ${r.section_code}`,
-            debit: 0,
-            credit: Number(r.amt),
-          });
-        }
-      } else if (query.partyType === 'supplier') {
-        if (!query.partyId) throw new BadRequestError('Supplier ID required');
-        const [sup] = await tx
-          .select()
-          .from(suppliers)
-          .where(and(eq(suppliers.id, query.partyId), eq(suppliers.organizationId, organizationId)))
-          .limit(1);
-        if (!sup) throw new NotFoundError('Supplier not found');
-        partyName = sup.name;
-        openingBalance = dec(sup.openingBalance || 0).negated();
-
-        const purRes = await tx.execute(sql`
-          SELECT purchase_date::text AS d, purchase_number AS num, grand_total::numeric(14,2)::text AS amt
-          FROM purchases
-          WHERE organization_id = ${organizationId}
-            AND supplier_id = ${sup.id}
-            AND deleted_at IS NULL
-            AND status IN ('received', 'partially_paid', 'paid')
-        `);
-        for (const r of purRes.rows) {
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: 'PURCHASE',
-            particulars: `Purchase Bill ${r.num}`,
-            debit: 0,
-            credit: Number(r.amt),
-          });
-        }
-
-        const dnRes = await tx.execute(sql`
-          SELECT issue_date::text AS d, debit_note_number AS num, total_amount::numeric(14,2)::text AS amt
-          FROM debit_notes
-          WHERE organization_id = ${organizationId}
-            AND supplier_id = ${sup.id}
-            AND deleted_at IS NULL
-            AND status != 'void'
-        `);
-        for (const r of dnRes.rows) {
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: 'DEBIT NOTE',
-            particulars: `Debit Note ${r.num}`,
-            debit: Number(r.amt),
-            credit: 0,
-          });
-        }
-
-        const payRes = await tx.execute(sql`
-          SELECT payment_date::text AS d, payment_number AS num, direction, payment_method, amount::numeric(14,2)::text AS amt
-          FROM payments
-          WHERE organization_id = ${organizationId}
-            AND supplier_id = ${sup.id}
-            AND deleted_at IS NULL
-        `);
-        for (const r of payRes.rows) {
-          const isOutgoing = String(r.direction) === 'outgoing';
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: isOutgoing ? 'PAYOUT' : 'SUPPLIER REFUND',
-            particulars: `${isOutgoing ? 'Payout' : 'Refund'} via ${String(r.payment_method).toUpperCase()}`,
-            debit: isOutgoing ? Number(r.amt) : 0,
-            credit: isOutgoing ? 0 : Number(r.amt),
-          });
-        }
+        if (!party) throw new NotFoundError(isCustomer ? 'Customer not found' : 'Supplier not found');
+        partyName = party.name;
+        openingBalance = isCustomer
+          ? dec(party.openingBalance)
+          : dec(party.openingBalance).negated();
+        const entriesOf = isCustomer ? customerEntries : supplierEntries;
+        source = sql`
+          SELECT e.day::text AS day, e.created_at, e.kind, e.number, e.note, e.debit, e.credit
+          FROM ${entriesOf(organizationId)} e WHERE e.party_id = ${query.partyId}`;
       } else {
-        // Cash or Bank Ledger
         await this.ensureDefaultCashBank(tx, organizationId);
-        let bankAcc: typeof bankAccounts.$inferSelect | undefined;
+        let account: typeof bankAccounts.$inferSelect | undefined;
         if (query.partyId) {
-          const [b] = await tx
-            .select()
-            .from(bankAccounts)
-            .where(and(eq(bankAccounts.id, query.partyId), eq(bankAccounts.organizationId, organizationId)))
-            .limit(1);
-          bankAcc = b;
+          account = await this.ownAccount(tx, organizationId, query.partyId);
         } else {
-          const [b] = await tx
+          [account] = await tx
             .select()
             .from(bankAccounts)
             .where(
               and(
                 eq(bankAccounts.organizationId, organizationId),
-                eq(bankAccounts.accountType, query.partyType === 'cash' ? 'cash' : 'bank'),
+                isNull(bankAccounts.deletedAt),
+                eq(bankAccounts.accountType, query.partyType),
               ),
             )
+            .orderBy(desc(bankAccounts.isDefault), asc(bankAccounts.createdAt))
             .limit(1);
-          bankAcc = b;
         }
-        partyName = bankAcc?.accountName || (query.partyType === 'cash' ? 'Cash Book' : 'Bank Book');
-        openingBalance = dec(bankAcc?.openingBalance || 0);
-
-        const isCash = (bankAcc?.accountType || query.partyType) === 'cash';
-        const payRes = await tx.execute(sql`
-          SELECT payment_date::text AS d, payment_number AS num, direction, payment_method, amount::numeric(14,2)::text AS amt, COALESCE(notes, party_type) AS desc_txt
-          FROM payments
-          WHERE organization_id = ${organizationId}
-            AND deleted_at IS NULL
-            AND (
-              ${bankAcc ? sql`bank_account_id = ${bankAcc.id} OR (bank_account_id IS NULL AND` : sql`(`}
-              ${isCash ? sql`payment_method = 'cash'` : sql`payment_method != 'cash'`}
-              ${bankAcc ? sql`)` : sql``}
-            )
-        `);
-        for (const r of payRes.rows) {
-          const isIncoming = String(r.direction) === 'incoming';
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: isIncoming ? 'RECEIPT' : 'PAYMENT',
-            particulars: String(r.desc_txt),
-            debit: isIncoming ? Number(r.amt) : 0,
-            credit: isIncoming ? 0 : Number(r.amt),
-          });
-        }
-
-        const expRes = await tx.execute(sql`
-          SELECT expense_date::text AS d, expense_number AS num, amount::numeric(14,2)::text AS amt, COALESCE(vendor_payee, description, 'Expense') AS desc_txt
-          FROM expenses
-          WHERE organization_id = ${organizationId}
-            AND deleted_at IS NULL
-            AND status = 'paid'
-            AND ${isCash ? sql`payment_method = 'cash'` : sql`payment_method != 'cash'`}
-        `);
-        for (const r of expRes.rows) {
-          entries.push({
-            date: String(r.d),
-            voucherNumber: String(r.num),
-            type: 'EXPENSE',
-            particulars: String(r.desc_txt),
-            debit: 0,
-            credit: Number(r.amt),
-          });
-        }
+        partyName = account?.accountName ?? (query.partyType === 'cash' ? 'Cash Book' : 'Bank Book');
+        openingBalance = dec(account?.openingBalance ?? 0);
+        source = sql`
+          SELECT e.day::text AS day, e.created_at, e.kind, e.number, e.note,
+                 e.money_in AS debit, e.money_out AS credit
+          FROM ${accountEntries(organizationId)} e WHERE e.account_id = ${account?.id ?? null}`;
       }
-
-      entries.sort((a, b) => a.date.localeCompare(b.date));
+      const found = await tx.execute(sql`
+        SELECT x.day, x.kind, x.number, x.note, x.debit::text AS debit, x.credit::text AS credit
+        FROM (${source}) x ORDER BY x.day, x.created_at, x.number
+      `);
+      const entries = (
+        found.rows as Array<{
+          day: string;
+          kind: string;
+          number: string;
+          note: string;
+          debit: string;
+          credit: string;
+        }>
+      ).map((r) => ({
+        date: r.day,
+        voucherNumber: r.number,
+        type: r.kind,
+        particulars: r.note,
+        debit: dec(r.debit),
+        credit: dec(r.credit),
+      }));
 
       // Roll prior entries into openingBalance for requested fromDate window
       let running = openingBalance;
@@ -811,196 +1049,187 @@ export class BooksService {
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       await this.ensureDefaultAccounts(tx, organizationId);
+      await this.ensureDefaultCashBank(tx, organizationId);
       const today = todayIsoDate();
-      const fromDate = query.fromDate || `${today.slice(0, 4)}-04-01`;
+      const [org] = await tx
+        .select({ fyStart: organizations.financialYearStartMonth })
+        .from(organizations)
+        .where(eq(organizations.id, organizationId))
+        .limit(1);
       const toDate = query.toDate || today;
+      const fromDate = query.fromDate || financialYearStart(toDate, org?.fyStart ?? 4);
+      if (fromDate > toDate) throw new BadRequestError('The first day is after the last day');
 
-      const salesRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS net_sales,
-          COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS output_tax,
-          COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs,
-          COALESCE(SUM(balance_due), 0)::numeric(14,2) AS ar_invoices
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date <= ${toDate}
-      `);
+      const one = async (query_: ReturnType<typeof sql>) =>
+        (await tx.execute(query_)).rows[0] as Record<string, string>;
+      const upTo = { to: toDate };
+      const period = { from: fromDate, to: toDate };
 
-      const salesPeriodRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS period_sales,
-          COALESCE(SUM(cost_total), 0)::numeric(14,2) AS period_cogs
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-      `);
+      const dues = (side: 'customers' | 'suppliers') =>
+        one(sql`SELECT d.owed::text AS owed, d.ahead::text AS ahead FROM ${duesTotals(organizationId, side, toDate)} d`);
+      const receivable = await dues('customers');
+      const payable = await dues('suppliers');
 
-      const purRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS input_tax,
-          COALESCE(SUM(balance_due), 0)::numeric(14,2) AS ap_purchases
-        FROM purchases
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status IN ('received', 'partially_paid', 'paid')
-          AND purchase_date <= ${toDate}
-      `);
-
-      const expRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS total_expenses
-        FROM expenses
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status != 'cancelled'
-          AND expense_date >= ${fromDate}
-          AND expense_date <= ${toDate}
-      `);
-
-      const invValRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(sb.quantity * GREATEST(sb.avg_cost, p.purchase_price)), 0)::numeric(14,2) AS stock_value
-        FROM stock_balances sb
-        INNER JOIN products p ON p.id = sb.product_id
-        WHERE sb.organization_id = ${organizationId}
-          AND p.deleted_at IS NULL
-      `);
-
-      const cashBankRes = await tx.execute(sql`
-        SELECT
-          COALESCE((SELECT SUM(opening_balance) FROM bank_accounts WHERE organization_id = ${organizationId} AND deleted_at IS NULL), 0)
-          + COALESCE((SELECT SUM(CASE WHEN direction = 'incoming' THEN amount ELSE -amount END) FROM payments WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND payment_date <= ${toDate}), 0)
-          - COALESCE((SELECT SUM(amount) FROM expenses WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND status = 'paid' AND expense_date <= ${toDate}), 0)
-          AS cash_bank_total
-      `);
-
-      const tdsRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(CASE WHEN direction = 'receivable' THEN tds_amount ELSE 0 END), 0)::numeric(14,2) AS tds_rec,
-          COALESCE(SUM(CASE WHEN direction = 'payable' THEN tds_amount ELSE 0 END), 0)::numeric(14,2) AS tds_pay
+      const sales = await one(sql`
+        SELECT COALESCE(SUM(f.net), 0)::text AS net, COALESCE(SUM(f.cost), 0)::text AS cost
+        FROM ${salesFlow(organizationId, period)} f`);
+      const gst = await one(sql`
+        SELECT (SELECT COALESCE(SUM(f.tax), 0) FROM ${salesFlow(organizationId, upTo)} f)::text AS output,
+               ((SELECT COALESCE(SUM(f.claimable), 0) FROM ${purchaseFlow(organizationId, upTo)} f)
+                + (SELECT COALESCE(SUM(f.claimable), 0) FROM ${expenseFlow(organizationId, upTo)} f))::text AS input`);
+      const costs = await one(sql`
+        SELECT (SELECT COALESCE(SUM(f.net), 0) FROM ${expenseFlow(organizationId, period)} f)::text AS period,
+               (SELECT COALESCE(SUM(f.gross), 0) FROM ${expenseFlow(organizationId, upTo)} f
+                WHERE f.paid_on IS NULL OR f.paid_on > ${toDate})::text AS unpaid`);
+      const money = await one(sql`
+        SELECT (COALESCE((SELECT SUM(opening_balance) FROM bank_accounts WHERE organization_id = ${organizationId}), 0)
+          + COALESCE((SELECT SUM(e.money_in - e.money_out) FROM ${accountEntries(organizationId)} e
+                      WHERE e.day <= ${toDate}), 0))::text AS total`);
+      const tds = await one(sql`
+        SELECT COALESCE(SUM(tds_amount) FILTER (WHERE direction = 'receivable'), 0)::text AS receivable,
+               COALESCE(SUM(tds_amount) FILTER (WHERE direction = 'payable'), 0)::text AS payable
         FROM tds_entries
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND entry_date <= ${toDate}
-      `);
+        WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND entry_date <= ${toDate}`);
+      // The stock of that day is today's stock without what came and went after it. Moving goods
+      // from one warehouse to another changes nothing.
+      const stock = await one(sql`
+        SELECT (COALESCE((
+          SELECT SUM(${stockWorth('sb', 'p')})
+          FROM stock_balances sb INNER JOIN products p ON p.id = sb.product_id
+          WHERE sb.organization_id = ${organizationId}
+        ), 0) - COALESCE((
+          SELECT SUM(m.quantity_change * COALESCE(m.unit_cost_snapshot, 0))
+          FROM stock_movements m
+          WHERE m.organization_id = ${organizationId} AND ${indianDay('m.created_at')} > ${toDate}
+            AND m.movement_type NOT LIKE 'transfer%'
+        ), 0))::text AS value`);
 
-      const jvRes = await tx.execute(sql`
-        SELECT
-          a.code,
-          a.name,
-          a.account_group,
-          a.normal_balance,
-          a.opening_balance,
-          COALESCE(SUM(jvl.debit_amount), 0)::numeric(14,2) AS jv_debit,
-          COALESCE(SUM(jvl.credit_amount), 0)::numeric(14,2) AS jv_credit
-        FROM accounts a
-        LEFT JOIN journal_voucher_lines jvl ON jvl.account_id = a.id
-        LEFT JOIN journal_vouchers jv ON jv.id = jvl.voucher_id AND jv.deleted_at IS NULL AND jv.status = 'posted' AND jv.voucher_date <= ${toDate}
-        WHERE a.organization_id = ${organizationId}
-          AND a.deleted_at IS NULL
-        GROUP BY a.id
-        ORDER BY a.code ASC
-      `);
+      // Journal vouchers and opening balances by head, debit as plus. Lines on cash, bank and the
+      // dues of a customer or supplier are in the sums above already.
+      const heads = (
+        await tx.execute(sql`
+          SELECT a.code, a.name, a.account_group, j.up_to::text AS up_to, j.period::text AS period,
+                 (CASE WHEN a.normal_balance = 'debit' THEN a.opening_balance ELSE -a.opening_balance END)::text AS opening
+          FROM accounts a
+          CROSS JOIN LATERAL (
+            SELECT COALESCE(SUM(l.debit_amount - l.credit_amount), 0) AS up_to,
+                   COALESCE(SUM(l.debit_amount - l.credit_amount) FILTER (WHERE v.voucher_date >= ${fromDate}), 0) AS period
+            FROM journal_voucher_lines l
+            INNER JOIN journal_vouchers v ON v.id = l.voucher_id
+            WHERE l.account_id = a.id AND v.deleted_at IS NULL AND v.status = 'posted'
+              AND v.voucher_date <= ${toDate} AND l.customer_id IS NULL AND l.supplier_id IS NULL
+          ) j
+          WHERE a.organization_id = ${organizationId} AND a.code NOT IN ('1001', '1010')
+          ORDER BY a.code
+        `)
+      ).rows as Array<{
+        code: string;
+        name: string;
+        account_group: string;
+        up_to: string;
+        period: string;
+        opening: string;
+      }>;
+      const isResult = (group: string) => group === 'income' || group === 'expenses';
+      const voucher = (code: string) => {
+        const head = heads.find((h) => h.code === code);
+        if (!head) return dec(0);
+        return isResult(head.account_group) ? dec(head.period) : dec(head.up_to).plus(dec(head.opening));
+      };
 
-      const s = salesRes.rows[0] as Record<string, string>;
-      const sp = salesPeriodRes.rows[0] as Record<string, string>;
-      const pu = purRes.rows[0] as Record<string, string>;
-      const ex = expRes.rows[0] as Record<string, string>;
-      const iv = invValRes.rows[0] as Record<string, string>;
-      const cb = cashBankRes.rows[0] as Record<string, string>;
-      const tds = tdsRes.rows[0] as Record<string, string>;
+      const KNOWN = ['1100', '1200', '1300', '1310', '2000', '2100', '2110', '4000', '5000', '5100'];
+      const own = heads.filter((h) => !KNOWN.includes(h.code));
+      const ownRows = (group: string) =>
+        own
+          .filter((h) => h.account_group === group)
+          .map((h) => ({ code: h.code, label: h.name, net: voucher(h.code) }))
+          .filter((h) => !h.net.isZero());
 
-      const periodSales = dec(sp.period_sales);
-      const periodCogs = dec(sp.period_cogs);
-      const periodExpenses = dec(ex.total_expenses);
-      const grossProfit = periodSales.minus(periodCogs);
-      const netProfit = grossProfit.minus(periodExpenses);
-
-      const assets = [
-        { label: 'Cash & Bank Balances', amount: round2(dec(cb.cash_bank_total)) },
-        { label: 'Accounts Receivable', amount: round2(dec(s.ar_invoices)) },
-        { label: 'Inventory Valuation', amount: round2(dec(iv.stock_value)) },
-        { label: 'Input GST & TDS Receivable', amount: round2(dec(pu.input_tax).plus(dec(tds.tds_rec))) },
+      // Every amount as debit plus, credit minus.
+      const assetRows = [
+        { code: '1001', label: 'Cash and bank', net: dec(money.total) },
+        { code: '1100', label: 'Customers owe you', net: dec(receivable.owed).plus(voucher('1100')) },
+        { code: '1150', label: 'Paid ahead to suppliers', net: dec(payable.ahead) },
+        { code: '1200', label: 'Stock', net: dec(stock.value).plus(voucher('1200')) },
+        { code: '1300', label: 'GST you can claim', net: dec(gst.input).plus(voucher('1300')) },
+        { code: '1310', label: 'TDS cut by customers', net: dec(tds.receivable).plus(voucher('1310')) },
+        ...ownRows('assets'),
       ];
-      const totalAssets = assets.reduce((acc, a) => acc.plus(dec(a.amount)), dec(0));
-
-      const liabilities = [
-        { label: 'Accounts Payable', amount: round2(dec(pu.ap_purchases)) },
-        { label: 'Output GST Payable', amount: round2(dec(s.output_tax)) },
-        { label: 'TDS Payable', amount: round2(dec(tds.tds_pay)) },
+      const liabilityRows = [
+        { code: '2000', label: 'You owe suppliers', net: dec(payable.owed).negated().plus(voucher('2000')) },
+        { code: '2050', label: 'Paid ahead by customers', net: dec(receivable.ahead).negated() },
+        { code: '2100', label: 'GST on sales', net: dec(gst.output).negated().plus(voucher('2100')) },
+        { code: '2110', label: 'TDS to pay', net: dec(tds.payable).negated().plus(voucher('2110')) },
+        { code: '2300', label: 'Expenses still to pay', net: dec(costs.unpaid).negated() },
+        ...ownRows('liabilities'),
       ];
-      const totalLiabilities = liabilities.reduce((acc, l) => acc.plus(dec(l.amount)), dec(0));
+      const equityRows = ownRows('equity');
 
-      // Balancing Equity / Capital Adjustment reflects historical opening stock/capital
+      const revenue = dec(sales.net).minus(voucher('4000'));
+      const cogs = dec(sales.cost).plus(voucher('5000'));
+      const operatingExpenses = dec(costs.period).plus(voucher('5100'));
+      const otherIncome = ownRows('income');
+      const otherExpenses = ownRows('expenses');
+      const sum = (rows: Array<{ net: ReturnType<typeof dec> }>) =>
+        rows.reduce((total, r) => total.plus(r.net), dec(0));
+      const grossProfit = revenue.minus(cogs);
+      const netProfit = grossProfit
+        .minus(operatingExpenses)
+        .minus(sum(otherIncome))
+        .minus(sum(otherExpenses));
+
+      const totalAssets = sum(assetRows);
+      const totalLiabilities = sum(liabilityRows).negated();
       const totalEquity = totalAssets.minus(totalLiabilities);
-      const priorRetained = totalEquity.minus(netProfit);
+      // What the owner had in the business before this period.
+      const before = totalEquity.minus(netProfit).plus(sum(equityRows));
 
-      // Construct Trial Balance rows combining operational balances + posted journal lines
-      const trialBalanceRows = [
-        { code: '1001', name: 'Cash & Bank Balances', group: 'assets', debit: dec(cb.cash_bank_total).gte(0) ? round2(dec(cb.cash_bank_total)) : '0.00', credit: dec(cb.cash_bank_total).lt(0) ? round2(dec(cb.cash_bank_total).abs()) : '0.00' },
-        { code: '1100', name: 'Accounts Receivable', group: 'assets', debit: round2(dec(s.ar_invoices)), credit: '0.00' },
-        { code: '1200', name: 'Inventory Stock Asset', group: 'assets', debit: round2(dec(iv.stock_value)), credit: '0.00' },
-        { code: '1300', name: 'Input GST & TDS Receivable', group: 'assets', debit: round2(dec(pu.input_tax).plus(dec(tds.tds_rec))), credit: '0.00' },
-        { code: '2000', name: 'Accounts Payable', group: 'liabilities', debit: '0.00', credit: round2(dec(pu.ap_purchases)) },
-        { code: '2100', name: 'Output GST & TDS Payable', group: 'liabilities', debit: '0.00', credit: round2(dec(s.output_tax).plus(dec(tds.tds_pay))) },
-        { code: '4000', name: 'Sales Revenue (Period)', group: 'income', debit: '0.00', credit: round2(periodSales) },
-        { code: '5000', name: 'Cost of Goods Sold (Period)', group: 'expenses', debit: round2(periodCogs), credit: '0.00' },
-        { code: '5100', name: 'Operating Expenses (Period)', group: 'expenses', debit: round2(periodExpenses), credit: '0.00' },
-        {
-          code: '3000',
-          name: 'Capital & Retained Balancing Equity',
-          group: 'equity',
-          debit: priorRetained.lt(0) ? round2(priorRetained.abs()) : '0.00',
-          credit: priorRetained.gte(0) ? round2(priorRetained) : '0.00',
-        },
-      ];
-
-      // Include custom accounts that have journal activity
-      for (const row of jvRes.rows) {
-        const jd = dec(String(row.jv_debit));
-        const jc = dec(String(row.jv_credit));
-        if (jd.gt(0) || jc.gt(0)) {
-          const net = jd.minus(jc);
-          trialBalanceRows.push({
-            code: `${String(row.code)} (JV)`,
-            name: `${String(row.name)} [Journal]`,
-            group: String(row.account_group),
-            debit: net.gte(0) ? round2(net) : '0.00',
-            credit: net.lt(0) ? round2(net.abs()) : '0.00',
-          });
-        }
-      }
-
-      const tbTotalDebit = trialBalanceRows.reduce((a, r) => a.plus(dec(r.debit)), dec(0));
-      const tbTotalCredit = trialBalanceRows.reduce((a, r) => a.plus(dec(r.credit)), dec(0));
+      const row = (code: string, name: string, group: string, net: ReturnType<typeof dec>) => ({
+        code,
+        name,
+        group,
+        debit: net.gt(0) ? round2(net) : '0.00',
+        credit: net.lt(0) ? round2(net.abs()) : '0.00',
+      });
+      const rows = [
+        ...assetRows.map((r) => row(r.code, r.label, 'assets', r.net)),
+        ...liabilityRows.map((r) => row(r.code, r.label, 'liabilities', r.net)),
+        ...equityRows.map((r) => row(r.code, r.label, 'equity', r.net)),
+        row('3900', 'Capital and profit from before', 'equity', before.negated()),
+        row('4000', 'Sales before GST', 'income', revenue.negated()),
+        ...otherIncome.map((r) => row(r.code, r.label, 'income', r.net)),
+        row('5000', 'Cost of the goods sold', 'expenses', cogs),
+        row('5100', 'Expenses', 'expenses', operatingExpenses),
+        ...otherExpenses.map((r) => row(r.code, r.label, 'expenses', r.net)),
+      ].filter((r) => r.debit !== r.credit);
+      const total = (side: 'debit' | 'credit') =>
+        round2(rows.reduce((t, r) => t.plus(dec(r[side])), dec(0)));
+      const lines = (list: typeof assetRows, flip: boolean) =>
+        list
+          .map((r) => ({ label: r.label, amount: round2(flip ? r.net.negated() : r.net) }))
+          .filter((r) => Number(r.amount) !== 0);
 
       return {
         dateRange: { fromDate, toDate },
-        trialBalance: {
-          rows: trialBalanceRows,
-          totalDebit: round2(tbTotalDebit),
-          totalCredit: round2(tbTotalCredit),
-        },
+        trialBalance: { rows, totalDebit: total('debit'), totalCredit: total('credit') },
         profitAndLoss: {
-          revenue: round2(periodSales),
-          cogs: round2(periodCogs),
+          revenue: round2(revenue),
+          cogs: round2(cogs),
           grossProfit: round2(grossProfit),
-          operatingExpenses: round2(periodExpenses),
+          operatingExpenses: round2(operatingExpenses),
+          otherIncome: lines(otherIncome, true),
+          otherExpenses: lines(otherExpenses, false),
           netProfit: round2(netProfit),
         },
         balanceSheet: {
-          assets,
+          assets: lines(assetRows, false),
           totalAssets: round2(totalAssets),
-          liabilities,
+          liabilities: lines(liabilityRows, true),
           totalLiabilities: round2(totalLiabilities),
           equity: [
-            { label: 'Capital & Opening Equity', amount: round2(priorRetained) },
-            { label: 'Current Period Net Profit', amount: round2(netProfit) },
+            ...lines(equityRows, true),
+            { label: 'Capital and profit from before', amount: round2(before) },
+            { label: 'Profit of this period', amount: round2(netProfit) },
           ],
           totalEquity: round2(totalEquity),
           totalLiabilitiesAndEquity: round2(totalLiabilities.plus(totalEquity)),

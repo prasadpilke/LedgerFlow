@@ -1,6 +1,9 @@
+/** Works out what a person may do in a business: the rights of their role, or the ones picked for them alone. */
+
 import { and, eq, inArray } from 'drizzle-orm';
 import {
   membershipRoles,
+  organizationMemberships,
   permissions,
   rolePermissions,
   roles,
@@ -108,6 +111,41 @@ export async function loadEffectiveAccess(
     });
   }
   return result;
+}
+
+/** For rules that depend on who is saving something, deep inside a service. */
+export async function loadMemberAccess(
+  db: AppDb,
+  organizationId: string,
+  userId: string,
+): Promise<(EffectiveAccess & { isOwner: boolean }) | null> {
+  const [member] = await db
+    .select({
+      membershipId: organizationMemberships.id,
+      userId: organizationMemberships.userId,
+      isOwner: organizationMemberships.isOwner,
+    })
+    .from(organizationMemberships)
+    .where(
+      and(
+        eq(organizationMemberships.organizationId, organizationId),
+        eq(organizationMemberships.userId, userId),
+        eq(organizationMemberships.isActive, true),
+      ),
+    )
+    .limit(1);
+  if (!member) return null;
+  const access = await loadEffectiveAccess(db, organizationId, [member]);
+  return { ...access.get(member.membershipId)!, isOwner: member.isOwner };
+}
+
+export async function userHasPermission(
+  db: AppDb,
+  organizationId: string,
+  userId: string,
+  code: PermissionCode,
+): Promise<boolean> {
+  return Boolean((await loadMemberAccess(db, organizationId, userId))?.permissions.has(code));
 }
 
 /**

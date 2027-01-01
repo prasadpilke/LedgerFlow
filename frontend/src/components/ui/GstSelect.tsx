@@ -11,6 +11,7 @@ interface GstSelectProps {
   'aria-label'?: string;
 }
 
+/** The GST dropdown of a product or a line. */
 export function GstSelect({ value, onChange, ...rest }: GstSelectProps) {
   const current = gstChoiceValue(value);
   // Older records may hold a rate that is no longer offered.

@@ -1,44 +1,55 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Decimal } from 'decimal.js';
-import { Barcode, Camera, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Camera, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { BusinessGstinSetup } from '../../components/BusinessGstinSetup';
 import { DiscountInput, discountProblem, type DiscountType } from '../../components/DiscountInput';
 import {
   QuickAddCustomerModal,
   QuickAddProductModal,
-  QuickAddTermsDrawer,
+  QuickAddTermsModal,
   QuickAddWarehouseModal,
   type TermsTemplate,
 } from '../../components/quick-add';
+import { AccountChoice, MethodOptions, type PaymentMethod } from '../../components/PaymentFields';
 import { SignatureSection, useDocumentSignature } from '../../components/SignatureSection';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
+import { Card, PageHeader, Sheet, Sums } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { MoreFields } from '../../components/ui/MoreFields';
 import { Select } from '../../components/ui/Select';
+import { Choice } from '../../components/ui/Tabs';
 import { Textarea } from '../../components/ui/Textarea';
+import { StateOptions } from '../../components/TaxPlaceFields';
+import { UnitChoice } from '../../components/UnitChoice';
+import { useRateCheck } from '../../components/useRateCheck';
+import { useCustomerRates } from '../../hooks/useCustomerRates';
 import {
   findSellableItem,
   sellableKey,
+  stockShortage,
   toSellableItems,
   useSellableItems,
   type SellableItem,
 } from '../../hooks/useSellableItems';
 import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
+import { salesDocName } from '../../lib/salesDocs';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
-import type { Customer, PaginatedData, SalesInvoice, SalesInvoiceItem } from '../../types/api';
+import type { Customer, SalesInvoice, SalesInvoiceItem } from '../../types/api';
 import { calcLine, canChargeGst, toDecimal } from '../../utils/billing';
 import { clampEndDate } from '../../utils/dates';
-import { formatCurrency, formatNumber, hasSellingPrice, todayIso } from '../../utils/format';
+import { formatCurrency, plainNumber, todayIso } from '../../utils/format';
 import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
 import { resolveImageUrl } from '../../utils/imageUrl';
 import { mergeCreated } from '../../utils/queryInvalidation';
+import { stockText } from '../../utils/stockUnits';
 import { assertQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface InvoiceLine {
@@ -49,6 +60,8 @@ interface InvoiceLine {
   batchId: string | null;
   name: string;
   unit: string;
+  /** Sold in single pieces out of a full unit. */
+  loose: boolean;
   description: string;
   hsnSac: string | null;
   quantity: string;
@@ -70,6 +83,7 @@ const EMPTY_LINE: InvoiceLine = {
   batchId: null,
   name: '',
   unit: '',
+  loose: false,
   description: '',
   hsnSac: null,
   quantity: '1',
@@ -79,13 +93,8 @@ const EMPTY_LINE: InvoiceLine = {
   gst: { gstType: 'NOT_APPLICABLE', taxRate: '0' },
 };
 
-const CELL_INPUT =
-  'w-full h-9 px-2.5 rounded-md border border-line-strong bg-surface text-ink text-sm placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand';
-
 /** These documents never take a payment. */
 const NON_RECEIVABLE_DOCS = ['proforma', 'export_proforma', 'dispatch_challan'];
-
-const plain = (value: string | null | undefined) => String(Number(value ?? 0));
 
 function toInvoiceLine(item: SalesInvoiceItem): InvoiceLine {
   const discountType = item.discountType ?? 'percent';
@@ -96,12 +105,13 @@ function toInvoiceLine(item: SalesInvoiceItem): InvoiceLine {
     batchId: item.batchId ?? null,
     name: item.productNameSnapshot,
     unit: item.unitNameSnapshot,
+    loose: (item.piecesPerUnit ?? 1) > 1,
     description: item.descriptionSnapshot ?? '',
     hsnSac: item.hsnSacSnapshot ?? null,
-    quantity: plain(item.quantity),
-    unitPrice: plain(item.unitPrice),
+    quantity: plainNumber(item.quantity),
+    unitPrice: plainNumber(item.unitPrice),
     discountType,
-    discount: plain(discountType === 'amount' ? item.discountAmount : item.discountPercent),
+    discount: plainNumber(discountType === 'amount' ? item.discountAmount : item.discountPercent),
     gst: toGstChoice(item),
   };
 }
@@ -132,14 +142,14 @@ export function CreateInvoicePage() {
     <Card className="p-5 text-sm text-ink-secondary space-y-2">
       <p>
         {draftQ.isLoading
-          ? 'Loading draft invoice...'
+          ? 'Opening the draft'
           : draftQ.data
-            ? `${draftQ.data.invoice.invoiceNumber} is no longer a draft, so it cannot be edited.`
-            : (apiErrorMessage(draftQ.error) ?? 'Could not load this invoice.')}
+            ? `${draftQ.data.invoice.invoiceNumber} is finished, so it cannot be edited any more.`
+            : (apiErrorMessage(draftQ.error) ?? 'This invoice could not be opened.')}
       </p>
       {!draftQ.isLoading && (
-        <Link to={draftQ.data ? `/sales/invoices/${id}` : '/sales/invoices'} className="text-brand hover:underline">
-          {draftQ.data ? 'Open the invoice' : 'Back to All Invoices'}
+        <Link to={draftQ.data ? `/sales/invoices/${id}` : '/sales/invoices'} className="font-semibold text-brand hover:underline">
+          {draftQ.data ? 'Open the invoice' : 'All invoices'}
         </Link>
       )}
     </Card>
@@ -163,9 +173,10 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
   const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
 
-  const [customerId, setCustomerId] = useState(saved?.customerId ?? '');
+  const [searchParams] = useSearchParams();
+  const [customerId, setCustomerId] = useState(saved?.customerId ?? searchParams.get('customerId') ?? '');
   const [walkInCustomerName, setWalkInCustomerName] = useState(
-    saved && !saved.customerId ? saved.customerNameSnapshot : 'Walk-in Customer',
+    saved && !saved.customerId ? saved.customerNameSnapshot : 'Walk-in customer',
   );
   const { warehouses, warehouseId, selectedWarehouse, setWarehouseId, addWarehouse } =
     useWarehouseChoice('sell', true, saved?.warehouseId ?? '');
@@ -173,12 +184,12 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
   const [invoiceDate, setInvoiceDate] = useState(saved?.invoiceDate ?? todayIso());
   const [dueDate, setDueDate] = useState(saved?.dueDate ?? '');
   const [customerPoNumber, setCustomerPoNumber] = useState(saved?.customerPoNumber ?? '');
-  const [paymentTerms, setPaymentTerms] = useState(saved?.paymentTerms ?? 'Due on Receipt');
+  const [paymentTerms, setPaymentTerms] = useState(saved?.paymentTerms ?? '');
   const [placeOfSupply, setPlaceOfSupply] = useState(saved?.placeOfSupply ?? activeOrg?.state ?? '');
   const [extraDiscount, setExtraDiscount] = useState(draft ? headerDiscount(draft) : '0');
-  const [shippingCharges, setShippingCharges] = useState(plain(saved?.shippingCharges));
-  const [packagingCharges, setPackagingCharges] = useState(plain(saved?.packagingCharges));
-  const [additionalCharges, setAdditionalCharges] = useState(plain(saved?.additionalCharges));
+  const [shippingCharges, setShippingCharges] = useState(plainNumber(saved?.shippingCharges));
+  const [packagingCharges, setPackagingCharges] = useState(plainNumber(saved?.packagingCharges));
+  const [additionalCharges, setAdditionalCharges] = useState(plainNumber(saved?.additionalCharges));
   const signature = useDocumentSignature(
     saved
       ? {
@@ -196,16 +207,22 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
   const [cameraError, setCameraError] = useState('');
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  const [paymentMode, setPaymentMode] = useState<'full' | 'partial' | 'credit'>('full');
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'upi' | 'card' | 'bank_transfer'>('cash');
+  const [chosenMode, setPaymentMode] = useState<'full' | 'partial' | 'credit' | null>(null);
+  // A company usually pays later. Money counts as received only when somebody says so.
+  const paymentMode = chosenMode ?? (customerId ? 'credit' : 'full');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
+  const [paymentAccount, setPaymentAccount] = useState('');
   const [partialAmount, setPartialAmount] = useState('0');
   const [paymentRef, setPaymentRef] = useState('');
 
   const [lines, setLines] = useState<InvoiceLine[]>(draft?.items.map(toInvoiceLine) ?? [EMPTY_LINE]);
 
+  // The same key for the same items, so a second press never makes a second bill.
+  const saveKey = useMemo(() => `invoice-${Date.now()}-${Math.random()}`, [lines]);
+
   const customersQ = useQuery({
     queryKey: ['customers-billing', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100&status=active'),
+    queryFn: () => apiClient.getAll<Customer>('/customers?status=active'),
   });
 
   const [termsOpen, setTermsOpen] = useState(false);
@@ -222,6 +239,7 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
   const canAddProduct = hasPermission('products:create');
   const canAddWarehouse = hasPermission('warehouses:create');
 
+  const docName = salesDocName(saved?.docType);
   const isExportDoc = saved?.docType === 'export_tax' || saved?.docType === 'export_proforma';
   // Mirrors the server: no GST without a GSTIN, and export bills are zero-rated unless chosen.
   const gstEnabled = canChargeGst(activeOrg) && (!isExportDoc || Boolean(saved?.gstApplicable));
@@ -236,21 +254,45 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
   const handleCustomerChange = (id: string, overrideCust?: Customer) => {
     setCustomerId(id);
     const cust = overrideCust ?? customersList.find((c) => c.id === id);
-    if (cust?.state) {
-      setPlaceOfSupply(cust.state);
-    }
+    setPlaceOfSupply(cust?.state || activeOrg?.state || '');
   };
 
-  const newLine = (item: SellableItem): InvoiceLine => ({
+  // Opened from a customer's own page: their state is known once the list is here.
+  const openedFor = saved ? '' : searchParams.get('customerId');
+  const openedForState = customersQ.data?.items.find((c) => c.id === openedFor)?.state;
+  useEffect(() => {
+    if (openedForState) setPlaceOfSupply(openedForState);
+  }, [openedForState]);
+
+  // A draft keeps the rates it was saved with until another customer is chosen.
+  const keepsRates = Boolean(saved) && customerId === (saved?.customerId ?? '');
+  const rateOf = useCustomerRates(
+    customerId,
+    useCallback(
+      (newRate) => {
+        if (keepsRates) return;
+        setLines((prev) =>
+          prev.map((l) => {
+            const item = sellable.find((s) => s.key === l.key);
+            return item ? { ...l, unitPrice: newRate(item, l.loose, l.unitPrice) } : l;
+          }),
+        );
+      },
+      [keepsRates, sellable],
+    ),
+  );
+  const { checkRates, freeItemsDialog } = useRateCheck();
+
+  const newLine = (item: SellableItem, loose = false): InvoiceLine => ({
     ...EMPTY_LINE,
     key: item.key,
     productId: item.productId,
     variantId: item.variantId,
     name: item.name,
-    unit: item.unit,
+    loose,
+    ...rateOf(item, loose),
     description: item.description ?? '',
     hsnSac: item.hsnSac,
-    unitPrice: hasSellingPrice(item.sellingPrice) ? String(Number(item.sellingPrice)) : '',
     gst: toGstChoice(item),
   });
 
@@ -264,27 +306,28 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
     );
 
   /** Adds a scanned item: one more of a line that already has it, else a new line. */
-  const addMatchedItem = (item: SellableItem) => {
+  const addMatchedItem = (item: SellableItem, loose = false) => {
     setLines((prev) => {
-      const existingIdx = prev.findIndex((l) => l.key === item.key);
+      const existingIdx = prev.findIndex((l) => l.key === item.key && l.loose === loose);
       if (existingIdx >= 0) {
         return prev.map((l, i) =>
           i === existingIdx ? { ...l, quantity: String(Number(l.quantity || 0) + 1) } : l,
         );
       }
       const emptyIdx = prev.findIndex((l) => !l.productId);
-      if (emptyIdx >= 0) return prev.map((l, i) => (i === emptyIdx ? newLine(item) : l));
-      return [...prev, newLine(item)];
+      if (emptyIdx >= 0) return prev.map((l, i) => (i === emptyIdx ? newLine(item, loose) : l));
+      return [...prev, newLine(item, loose)];
     });
   };
 
   const lookupCode = async (rawCode: string) => {
     if (!rawCode.trim()) return;
     try {
-      addMatchedItem(await findSellableItem(rawCode, warehouseId, sellable));
+      const found = await findSellableItem(rawCode, warehouseId, sellable);
+      addMatchedItem(found.item, found.loose);
       setBarcodeInput('');
     } catch (err) {
-      showToast('error', 'Product not found', apiErrorMessage(err));
+      showToast('error', 'No such product', apiErrorMessage(err));
     }
   };
 
@@ -292,12 +335,6 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
     setWarehouseId(id);
     // A batch belongs to one warehouse.
     setLines((prev) => prev.map((l) => ({ ...l, batchId: null })));
-  };
-
-  const handleBarcodeScan = async (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    await lookupCode(barcodeInput);
   };
 
   useEffect(() => {
@@ -309,12 +346,12 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
 
     const startCamera = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
-        setCameraError('Camera access is not supported on this device or browser. Use keyboard barcode scanner or type SKU.');
+        setCameraError('This browser cannot open the camera. Use a barcode scanner, or type the item code.');
         return;
       }
       const BarcodeDetectorCtor = (window as unknown as { BarcodeDetector?: new () => { detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue: string }>> } }).BarcodeDetector;
       if (!BarcodeDetectorCtor) {
-        setCameraError('Browser BarcodeDetector API is unavailable here. Use USB scanner input or type barcode/SKU manually.');
+        setCameraError('This browser cannot read barcodes with the camera. Use a barcode scanner, or type the item code.');
         return;
       }
       try {
@@ -339,7 +376,7 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
         };
         rafId = requestAnimationFrame(scanLoop);
       } catch {
-        setCameraError('Could not access camera. Ensure camera permission is granted or use keyboard scanner.');
+        setCameraError('The camera did not open. Allow it in your browser, or type the item code.');
       }
     };
 
@@ -367,10 +404,8 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
     if (problem) return problem;
     if (sellableLoading || !selectedWarehouse) return null;
     const stocked = sellable.find((s) => s.key === line.key);
-    if (!stocked) return `Not stocked in ${selectedWarehouse.name}`;
-    return Number(line.quantity) > Number(stocked.stock)
-      ? `Only ${formatNumber(stocked.stock, 3)} ${line.unit} available`
-      : null;
+    if (!stocked) return `Not kept in ${selectedWarehouse.name}`;
+    return stockShortage(stocked, lines);
   };
 
   // Preview calculation matching backend decimal logic
@@ -407,10 +442,10 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
   const saveMutation = useMutation({
     mutationFn: async (finalizeImmediately: boolean) => {
       const validLines = lines.filter((l) => l.productId);
-      if (validLines.length === 0) throw new FormError('Add at least one product to the invoice');
+      if (validLines.length === 0) throw new FormError('Add at least one product');
       assertQuantities(validLines);
       if (dueDate && dueDate < invoiceDate) {
-        throw new FormError('Due date cannot be before the invoice date');
+        throw new FormError('The due date is before the invoice date');
       }
 
       const payload = {
@@ -437,6 +472,7 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
                 // Without an amount the server settles its own total in full.
                 amount: paymentMode === 'full' ? undefined : amountPaidNum,
                 paymentMethod,
+                bankAccountId: paymentAccount || undefined,
                 referenceNumber: paymentRef || undefined,
               }
             : undefined,
@@ -447,6 +483,7 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
           hsnSac: l.hsnSac,
           description: l.description || undefined,
           quantity: Number(l.quantity),
+          loose: l.loose,
           unitPrice: Number(l.unitPrice || 0),
           discountType: l.discountType,
           discountPercent: l.discountType === 'percent' ? Number(l.discount || 0) : 0,
@@ -457,513 +494,538 @@ function InvoiceForm({ draft }: { draft?: DraftInvoice }) {
       };
       return saved
         ? apiClient.put<{ invoice: { id: string } }>(`/sales/invoices/${saved.id}`, payload)
-        : apiClient.post<{ invoice: { id: string } }>('/sales/invoices', payload);
+        : apiClient.post<{ invoice: { id: string } }>('/sales/invoices', { ...payload, idempotencyKey: saveKey });
     },
     onSuccess: (res, finalizeImmediately) => {
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
-      showToast('success', finalizeImmediately ? 'Invoice finalized' : 'Draft invoice saved');
+      showToast('success', finalizeImmediately ? `${docName} saved` : 'Draft saved');
       navigate(`/sales/invoices/${res.invoice.id}`);
     },
-    onError: (err) => showToast('error', 'Could not save invoice', apiErrorMessage(err)),
+    onError: (err) => showToast('error', 'The bill was not saved', apiErrorMessage(err)),
   });
+
+  const save = (finish: boolean) =>
+    checkRates(
+      lines.filter((l) => l.productId),
+      () => saveMutation.mutate(finish),
+    );
+
+  const money = (amount: Decimal | number) => formatCurrency(amount.toFixed(2), currency);
+  const hasCharges = [extraDiscount, shippingCharges, packagingCharges, additionalCharges].some((v) => Number(v) > 0);
+
+  const lineColumns: ColumnDef<{ line: InvoiceLine; idx: number; itemLabel: string }>[] = [
+    {
+      key: 'product',
+      header: 'Product',
+      render: ({ line, idx }) => {
+        const stocked = sellable.find((s) => s.key === line.key);
+        const problem = lineProblem(line);
+        return (
+          <div className="min-w-[13rem]">
+            <Select
+              searchable
+              aria-label={`Product ${idx + 1}`}
+              value={line.key}
+              onChange={(e) => setLineItem(idx, sellable.find((s) => s.key === e.target.value))}
+              addNewLabel="New product"
+              onAddNew={
+                canAddProduct
+                  ? (q) => {
+                      setProdInitialName(q);
+                      setPendingProdLineIdx(idx);
+                      setProdQuickOpen(true);
+                    }
+                  : undefined
+              }
+            >
+              <option value="">Choose a product</option>
+              {line.key && !stocked && <option value={line.key}>{line.name}</option>}
+              {sellable.map((p) => (
+                <option key={p.key} value={p.key}>
+                  {p.name} ({p.sku})
+                </option>
+              ))}
+            </Select>
+            {problem ? (
+              <p className="mt-1 text-xs text-status-errorText">{problem}</p>
+            ) : (
+              stocked && (
+                <p className="mt-1 text-xs text-ink-secondary">
+                  {stocked.isService ? 'Service, no stock kept' : `${stockText(Math.max(Number(stocked.stock), 0), stocked)} in stock`}
+                </p>
+              )
+            )}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'quantity',
+      header: 'Quantity',
+      render: ({ line, idx, itemLabel }) => (
+        <div className="w-24">
+          <Input
+            {...quantityInputProps(line.unit)}
+            aria-label={`Quantity for ${itemLabel}`}
+            value={line.quantity}
+            onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+          />
+          <UnitChoice
+            item={sellable.find((s) => s.key === line.key)}
+            unit={line.unit}
+            loose={line.loose}
+            itemLabel={itemLabel}
+            onChange={(loose) => {
+              const item = sellable.find((s) => s.key === line.key);
+              if (item) updateLine(idx, { loose, ...rateOf(item, loose) });
+            }}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'unitPrice',
+      header: 'Rate',
+      render: ({ line, idx, itemLabel }) => (
+        <div className="w-28">
+          <Input
+            type="number"
+            min="0"
+            step="0.01"
+            aria-label={`Rate for ${itemLabel}`}
+            value={line.unitPrice}
+            onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'discount',
+      header: 'Discount',
+      render: ({ line, idx, itemLabel }) => (
+        <div className="w-32">
+          <DiscountInput
+            type={line.discountType}
+            value={line.discount}
+            itemLabel={itemLabel}
+            onChange={(patch) => updateLine(idx, patch)}
+          />
+        </div>
+      ),
+    },
+    ...(gstEnabled
+      ? [
+          {
+            key: 'gst',
+            header: 'GST',
+            render: ({ line, idx, itemLabel }: { line: InvoiceLine; idx: number; itemLabel: string }) => (
+              <div className="w-40 max-w-full">
+                <GstSelect
+                  aria-label={`GST for ${itemLabel}`}
+                  value={line.gst}
+                  onChange={(gst) => updateLine(idx, { gst })}
+                />
+              </div>
+            ),
+          },
+        ]
+      : []),
+    {
+      key: 'total',
+      header: 'Total',
+      align: 'right',
+      render: ({ line }) => <span className="font-semibold">{money(calcInvoiceLine(line).total)}</span>,
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: ({ idx, itemLabel }) =>
+        lines.length > 1 && (
+          <RowActions>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Remove ${itemLabel}`}
+              onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+            >
+              Remove
+            </Button>
+          </RowActions>
+        ),
+    },
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title={saved ? `Edit Draft ${saved.invoiceNumber}` : 'Create Sales Invoice'}
-        subtitle="Fast billing with automatic GST calculation and atomic stock updates"
+        title={saved ? `Edit draft ${saved.invoiceNumber}` : 'New invoice'}
+        subtitle="Choose the company, add the items, save. GST and stock are worked out for you."
       />
 
-      <Card className="p-5 space-y-5">
-        {!canChargeGst(activeOrg) && <BusinessGstinSetup />}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <Select
-            label="Company"
-            value={customerId}
-            onChange={(e) => handleCustomerChange(e.target.value)}
-            addNewLabel="Add New Company"
-            onAddNew={
-              canAddCustomer
-                ? (q) => {
-                    setCustInitialName(q);
-                    setCustQuickOpen(true);
-                  }
-                : undefined
-            }
-          >
-            <option value="">Select Company</option>
-            {saved?.customerId && !customersList.some((c) => c.id === saved.customerId) && (
-              <option value={saved.customerId}>{saved.customerNameSnapshot}</option>
-            )}
-            {customersList.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} {c.phone ? `(${c.phone})` : ''}
-              </option>
-            ))}
-          </Select>
-
-          {!customerId && (
-            <Input
-              label="Buyer Name (No Company)"
-              value={walkInCustomerName}
-              onChange={(e) => setWalkInCustomerName(e.target.value)}
-            />
-          )}
-
-          <Select
-            label="Dispatch Warehouse"
-            value={warehouseId}
-            onChange={(e) => changeWarehouse(e.target.value)}
-            addNewLabel="Add New Warehouse"
-            onAddNew={
-              canAddWarehouse
-                ? (q) => {
-                    setWhInitialName(q);
-                    setWhQuickOpen(true);
-                  }
-                : undefined
-            }
-          >
-            {warehouses.map((w) => (
-              <option key={w.id} value={w.id}>
-                {warehouseLabel(w)}
-              </option>
-            ))}
-          </Select>
-
-          <Input
-            label="Invoice Date"
-            type="date"
-            value={invoiceDate}
-            onChange={(e) => {
-              setInvoiceDate(e.target.value);
-              setDueDate((due) => clampEndDate(due, e.target.value));
-            }}
-          />
-          <Input
-            label="Due Date"
-            type="date"
-            min={invoiceDate}
-            error={dueDate && dueDate < invoiceDate ? 'Before the invoice date' : undefined}
-            value={dueDate}
-            onChange={(e) => setDueDate(e.target.value)}
-          />
-          <Input
-            label="Company PO / Ref #"
-            placeholder="Optional PO #"
-            value={customerPoNumber}
-            onChange={(e) => setCustomerPoNumber(e.target.value)}
-          />
-          <Input
-            label="Payment Terms"
-            value={paymentTerms}
-            onChange={(e) => setPaymentTerms(e.target.value)}
-          />
-          <Input
-            label="Place of Supply (State)"
-            value={placeOfSupply}
-            onChange={(e) => setPlaceOfSupply(e.target.value)}
-            description={
-              gstEnabled
-                ? isInterState
-                  ? 'Inter-state supply: IGST applies'
-                  : 'Intra-state supply: CGST + SGST applies'
-                : 'Printed on the bill'
-            }
-          />
-        </div>
-
-        {company && (
-          <div className="flex items-center gap-3 p-3 rounded-md border border-line">
-            {company.logoUrl && (
-              <img
-                src={resolveImageUrl(company.logoUrl)}
-                alt={`${company.name} logo`}
-                className="h-12 w-24 shrink-0 object-contain"
-              />
-            )}
-            <div className="min-w-0 text-xs text-ink-secondary">
-              <p className="text-sm font-semibold text-ink">{company.name}</p>
-              <p>
-                {[company.gstin && `GSTIN: ${company.gstin}`, company.phone, company.email, company.billingAddress]
-                  .filter(Boolean)
-                  .join(' · ')}
-              </p>
-            </div>
-          </div>
-        )}
-
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-surface-bg p-3 rounded-md border border-line">
-          <div className="flex items-center gap-2 flex-1 max-w-lg">
-            <div className="relative flex-1">
-              <Barcode className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={barcodeInput}
-                onChange={(e) => setBarcodeInput(e.target.value)}
-                onKeyDown={handleBarcodeScan}
-                placeholder="Scan barcode or type SKU and press Enter..."
-                className="w-full h-9 pl-9 pr-3 rounded-md border border-line-strong bg-surface text-sm text-ink"
-              />
-            </div>
-            <Button type="button" variant="secondary" size="sm" onClick={() => setCameraOpen(true)}>
-              <Camera className="h-3.5 w-3.5" />
-              Camera
-            </Button>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto border border-line rounded-md">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-surface-bg border-b border-line text-xs font-semibold text-ink-secondary">
-                <th className="p-2.5 min-w-[230px]">Product</th>
-                <th className="p-2.5 w-24">Qty</th>
-                <th className="p-2.5 w-28">Rate</th>
-                <th className="p-2.5 w-32">Discount</th>
-                {gstEnabled && <th className="p-2.5 w-40">GST %</th>}
-                <th className="p-2.5 w-28 text-right">Amount</th>
-                <th className="p-2.5 w-10"></th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {lines.map((line, idx) => {
-                const stocked = sellable.find((s) => s.key === line.key);
-                const problem = lineProblem(line);
-                const itemLabel = line.name || `line ${idx + 1}`;
-
-                return (
-                  <tr key={idx}>
-                    <td className="p-2">
-                      <Select
-                        searchable
-                        aria-label={`Product line ${idx + 1}`}
-                        value={line.key}
-                        onChange={(e) => setLineItem(idx, sellable.find((s) => s.key === e.target.value))}
-                        addNewLabel="Add New Product"
-                        onAddNew={
-                          canAddProduct
-                            ? (q) => {
-                                setProdInitialName(q);
-                                setPendingProdLineIdx(idx);
-                                setProdQuickOpen(true);
-                              }
-                            : undefined
-                        }
-                      >
-                        <option value="">Select Product</option>
-                        {line.key && !stocked && <option value={line.key}>{line.name}</option>}
-                        {sellable.map((p) => (
-                          <option key={p.key} value={p.key}>
-                            {p.name} ({p.sku}) | Stock: {formatNumber(p.stock, 3)} {p.unit}
-                          </option>
-                        ))}
-                      </Select>
-                      {problem ? (
-                        <p className="text-[11px] text-status-errorText mt-1">{problem}</p>
-                      ) : (
-                        stocked && (
-                          <p className="text-[11px] text-ink-secondary mt-1">
-                            Available: {formatNumber(stocked.stock, 3)} {stocked.unit}
-                          </p>
-                        )
-                      )}
-                    </td>
-                    <td className="p-2 align-top">
-                      <input
-                        {...quantityInputProps(line.unit)}
-                        aria-label={`Quantity for ${itemLabel}`}
-                        value={line.quantity}
-                        onChange={(e) => updateLine(idx, { quantity: e.target.value })}
-                        className={CELL_INPUT}
-                      />
-                    </td>
-                    <td className="p-2 align-top">
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        placeholder="Rate"
-                        aria-label={`Rate for ${itemLabel}`}
-                        value={line.unitPrice}
-                        onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
-                        className={CELL_INPUT}
-                      />
-                    </td>
-                    <td className="p-2 align-top">
-                      <DiscountInput
-                        type={line.discountType}
-                        value={line.discount}
-                        itemLabel={itemLabel}
-                        onChange={(patch) => updateLine(idx, patch)}
-                      />
-                    </td>
-                    {gstEnabled && (
-                      <td className="p-2 align-top">
-                        <GstSelect
-                          size="sm"
-                          aria-label={`GST for ${itemLabel}`}
-                          value={line.gst}
-                          onChange={(gst) => updateLine(idx, { gst })}
-                        />
-                      </td>
-                    )}
-                    <td className="p-2 align-top text-right text-sm font-medium pt-3.5">
-                      {formatCurrency(calcInvoiceLine(line).total.toFixed(2), currency)}
-                    </td>
-                    <td className="p-2 align-top text-center pt-3">
-                      {lines.length > 1 && (
-                        <button
-                          type="button"
-                          aria-label={`Remove ${itemLabel}`}
-                          onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                          className="text-ink-muted hover:text-status-errorText"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          onClick={() => setLines((prev) => [...prev, EMPTY_LINE])}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add Item
-        </Button>
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-3 border-t border-line">
-          <div className="space-y-4">
-            {takesPayment && (
-              <div className="p-4 bg-surface-bg border border-line rounded-md space-y-3">
-                <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
-                  Payment Details (on Finalize)
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <Select
-                    label="Payment Status"
-                    value={paymentMode}
-                    onChange={(e) => setPaymentMode(e.target.value as typeof paymentMode)}
-                  >
-                    <option value="full">Full Payment</option>
-                    <option value="partial">Partial Payment</option>
-                    <option value="credit">Credit / Unpaid</option>
-                  </Select>
-
-                  {paymentMode !== 'credit' && (
-                    <Select
-                      label="Method"
-                      value={paymentMethod}
-                      onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}
-                    >
-                      <option value="cash">Cash</option>
-                      <option value="upi">UPI</option>
-                      <option value="card">Card</option>
-                      <option value="bank_transfer">Bank Transfer</option>
-                    </Select>
-                  )}
-
-                  {paymentMode === 'partial' && (
-                    <Input
-                      label="Amount Received"
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={partialAmount}
-                      onChange={(e) => setPartialAmount(e.target.value)}
-                    />
-                  )}
-
-                  {paymentMode !== 'credit' && (
-                    <Input
-                      label="Reference #"
-                      value={paymentRef}
-                      onChange={(e) => setPaymentRef(e.target.value)}
-                      placeholder="UPI / Txn ID"
-                    />
-                  )}
-                </div>
-              </div>
-            )}
-
-            <SignatureSection signature={signature} />
-
-            <Textarea
-              label="Invoice Notes"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="Thank you for your business"
-            />
+      <Sheet title="1. Who is it for?">
+        <div className="p-4 space-y-4">
+          {!canChargeGst(activeOrg) && <BusinessGstinSetup />}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             <Select
-              label="Saved Terms"
-              value={savedTerms.find((t) => t.body === termsAndConditions)?.id ?? ''}
-              onChange={(e) => setTermsAndConditions(savedTerms.find((t) => t.id === e.target.value)?.body ?? '')}
-              addNewLabel="Add Terms"
-              onAddNew={() => setTermsOpen(true)}
+              label="Company"
+              value={customerId}
+              onChange={(e) => handleCustomerChange(e.target.value)}
+              addNewLabel="New company"
+              onAddNew={
+                canAddCustomer
+                  ? (q) => {
+                      setCustInitialName(q);
+                      setCustQuickOpen(true);
+                    }
+                  : undefined
+              }
             >
-              <option value="">None</option>
-              {savedTerms.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.title}
+              <option value="">No company, a person</option>
+              {saved?.customerId && !customersList.some((c) => c.id === saved.customerId) && (
+                <option value={saved.customerId}>{saved.customerNameSnapshot}</option>
+              )}
+              {customersList.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} {c.phone ? `(${c.phone})` : ''}
                 </option>
               ))}
             </Select>
-            <Textarea
-              label="Terms & Conditions (Printed)"
-              value={termsAndConditions}
-              onChange={(e) => setTermsAndConditions(e.target.value)}
-              placeholder="Goods once sold will not be taken back unless defective."
+            {!customerId && (
+              <Input
+                label="Their name"
+                value={walkInCustomerName}
+                onChange={(e) => setWalkInCustomerName(e.target.value)}
+              />
+            )}
+            <Input
+              label="Invoice date"
+              type="date"
+              max={todayIso()}
+              value={invoiceDate}
+              onChange={(e) => {
+                setInvoiceDate(e.target.value);
+                setDueDate((due) => clampEndDate(due, e.target.value));
+              }}
             />
             <Input
-              label="Internal Remarks (Not Printed)"
-              value={internalRemarks}
-              onChange={(e) => setInternalRemarks(e.target.value)}
-              placeholder="Internal dispatch or salesperson note"
+              label="Due on (optional)"
+              type="date"
+              min={invoiceDate}
+              error={dueDate && dueDate < invoiceDate ? 'Before the invoice date' : undefined}
+              value={dueDate}
+              onChange={(e) => setDueDate(e.target.value)}
             />
           </div>
 
-          <div className="bg-surface-bg border border-line rounded-md p-4 space-y-2 h-fit">
-            <div className="flex justify-between text-sm">
-              <span className="text-ink-secondary">Subtotal</span>
-              <span>{formatCurrency(preview.subtotal.toFixed(2), currency)}</span>
-            </div>
-            <div className="flex justify-between text-sm">
-              <span className="text-ink-secondary">Item Discounts</span>
-              <span>-{formatCurrency(preview.lineDiscount.toFixed(2), currency)}</span>
-            </div>
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-ink-secondary">Additional Discount</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={extraDiscount}
-                onChange={(e) => setExtraDiscount(e.target.value)}
-                className="w-28 h-9 px-2.5 text-right rounded-md border border-line-strong bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
-              />
-            </div>
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-ink-secondary">Shipping Charges</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={shippingCharges}
-                onChange={(e) => setShippingCharges(e.target.value)}
-                className="w-28 h-9 px-2.5 text-right rounded-md border border-line-strong bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
-              />
-            </div>
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-ink-secondary">Packaging Charges</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={packagingCharges}
-                onChange={(e) => setPackagingCharges(e.target.value)}
-                className="w-28 h-9 px-2.5 text-right rounded-md border border-line-strong bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
-              />
-            </div>
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-ink-secondary">Additional Charges</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={additionalCharges}
-                onChange={(e) => setAdditionalCharges(e.target.value)}
-                className="w-28 h-9 px-2.5 text-right rounded-md border border-line-strong bg-surface text-sm text-ink focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
-              />
-            </div>
-            {gstEnabled && (
-              isInterState ? (
-                <div className="flex justify-between text-sm">
-                  <span className="text-ink-secondary">IGST</span>
-                  <span>{formatCurrency(preview.tax.toFixed(2), currency)}</span>
-                </div>
-              ) : (
-                <>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-ink-secondary">CGST</span>
-                    <span>{formatCurrency(preview.tax.div(2).toFixed(2), currency)}</span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-ink-secondary">SGST</span>
-                    <span>{formatCurrency(preview.tax.div(2).toFixed(2), currency)}</span>
-                  </div>
-                </>
-              )
-            )}
-            <div className="flex justify-between text-base font-semibold border-t border-line pt-2">
-              <span>Grand Total</span>
-              <span>{formatCurrency(grandTotal.toFixed(2), currency)}</span>
-            </div>
-            <div className="flex justify-between text-sm text-status-successText">
-              <span>Amount Paid</span>
-              <span>{formatCurrency(amountPaidNum, currency)}</span>
-            </div>
-            <div className="flex justify-between text-sm font-medium text-status-warningText">
-              <span>Balance Due</span>
-              <span>{formatCurrency(balanceDue.toFixed(2), currency)}</span>
-            </div>
-
-            <div className="pt-3 flex flex-wrap justify-end gap-2">
-              <Button
-                variant="secondary"
-                onClick={() => saveMutation.mutate(false)}
-                isLoading={saveMutation.isPending}
-              >
-                {saved ? 'Save Draft' : 'Save as Draft'}
-              </Button>
-              <Button
-                onClick={() => saveMutation.mutate(true)}
-                isLoading={saveMutation.isPending}
-              >
-                Generate &amp; Finalize Invoice
-              </Button>
-            </div>
-          </div>
-        </div>
-      </Card>
-
-      <Modal open={cameraOpen} onClose={() => setCameraOpen(false)} title="Camera Barcode Scanner">
-        <div className="space-y-3">
-          {cameraError ? (
-            <div className="p-3 rounded bg-status-warningBg border border-status-warningBorder text-xs text-status-warningText">
-              {cameraError}
-            </div>
-          ) : (
-            <div className="rounded overflow-hidden border border-line bg-black aspect-video">
-              <video ref={videoRef} className="w-full h-full object-cover" muted playsInline />
+          {company && (
+            <div className="flex items-center gap-3">
+              {company.logoUrl && (
+                <img
+                  src={resolveImageUrl(company.logoUrl)}
+                  alt={`${company.name} logo`}
+                  className="h-12 w-24 shrink-0 object-contain"
+                />
+              )}
+              <p className="min-w-0 text-sm text-ink-secondary">
+                <span className="block font-semibold text-ink">{company.name}</span>
+                {[company.gstin && `GSTIN ${company.gstin}`, company.phone, company.email, company.billingAddress]
+                  .filter(Boolean)
+                  .join(', ')}
+              </p>
             </div>
           )}
-          <div className="flex items-center gap-2">
+
+          <MoreFields startOpen={Boolean(saved?.customerPoNumber)}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <Input
+                label="Their order no. (optional)"
+                value={customerPoNumber}
+                onChange={(e) => setCustomerPoNumber(e.target.value)}
+              />
+              <Input
+                label="Payment terms (optional)"
+                placeholder="As in Invoice settings"
+                value={paymentTerms}
+                onChange={(e) => setPaymentTerms(e.target.value)}
+              />
+              <Select
+                label="Place of supply (state)"
+                value={placeOfSupply}
+                onChange={(e) => setPlaceOfSupply(e.target.value)}
+                description={
+                  gstEnabled
+                    ? isInterState
+                      ? 'Another state, so IGST is charged'
+                      : 'Your own state, so CGST and SGST are charged'
+                    : 'Printed on the bill'
+                }
+              >
+                {StateOptions({ current: placeOfSupply, abroad: true })}
+              </Select>
+            </div>
+          </MoreFields>
+        </div>
+      </Sheet>
+
+      <Sheet title="2. What are you selling?">
+        <div className="p-4 flex flex-wrap items-end gap-x-6 gap-y-4 border-b border-line">
+          <div className="w-full sm:w-64">
+            <Select
+              label="Goods leave from"
+              value={warehouseId}
+              onChange={(e) => changeWarehouse(e.target.value)}
+              addNewLabel="New warehouse"
+              onAddNew={
+                canAddWarehouse
+                  ? (q) => {
+                      setWhInitialName(q);
+                      setWhQuickOpen(true);
+                    }
+                  : undefined
+              }
+            >
+              {warehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {warehouseLabel(w)}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <form
+            className="w-full sm:w-auto sm:flex-1 max-w-xl flex items-end gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void lookupCode(barcodeInput);
+            }}
+          >
             <Input
-              placeholder="Or type barcode / SKU manually..."
+              label="Barcode or item code"
+              placeholder="Scan it, or type it and press Enter"
               value={barcodeInput}
               onChange={(e) => setBarcodeInput(e.target.value)}
             />
-            <Button
-              type="button"
-              onClick={async () => {
-                await lookupCode(barcodeInput);
-                setCameraOpen(false);
-              }}
-            >
-              Add Item
+            <Button type="submit" variant="secondary">
+              Add
             </Button>
+            <Button type="button" variant="secondary" onClick={() => setCameraOpen(true)}>
+              <Camera className="h-4 w-4" strokeWidth={1.75} />
+              Camera
+            </Button>
+          </form>
+        </div>
+        <DataTable
+          bare
+          columns={lineColumns}
+          data={lines.map((line, idx) => ({ line, idx, itemLabel: line.name || `item ${idx + 1}` }))}
+          rowKey={({ idx }) => String(idx)}
+        />
+        <div className="p-3 border-t border-line">
+          <Button type="button" variant="ghost" size="sm" onClick={() => setLines((prev) => [...prev, EMPTY_LINE])}>
+            <Plus className="h-4 w-4" />
+            Add another item
+          </Button>
+        </div>
+      </Sheet>
+
+      <Sheet title={takesPayment ? '3. How are they paying?' : '3. Total'}>
+        <div className="p-4 grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="space-y-4">
+            {takesPayment && (
+              <>
+                <Choice
+                  label="Payment"
+                  options={[
+                    { id: 'full', label: 'Paid in full' },
+                    { id: 'partial', label: 'Part paid' },
+                    { id: 'credit', label: 'Pay later' },
+                  ]}
+                  value={paymentMode}
+                  onChange={setPaymentMode}
+                />
+                {paymentMode !== 'credit' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {paymentMode === 'partial' && (
+                      <Input
+                        label="Amount received"
+                        type="number"
+                        min="0"
+                        error={toDecimal(partialAmount).gt(grandTotal) ? 'More than the total' : undefined}
+                        step="0.01"
+                        value={partialAmount}
+                        onChange={(e) => setPartialAmount(e.target.value)}
+                      />
+                    )}
+                    <Select
+                      label="Paid by"
+                      searchable={false}
+                      value={paymentMethod}
+                      onChange={(e) => {
+                        setPaymentMethod(e.target.value as PaymentMethod);
+                        setPaymentAccount('');
+                      }}
+                    >
+                      {MethodOptions()}
+                    </Select>
+                    <AccountChoice
+                      method={paymentMethod}
+                      moneyIn
+                      value={paymentAccount}
+                      onChange={setPaymentAccount}
+                    />
+                    {paymentMethod !== 'cash' && (
+                      <Input
+                        label={paymentMethod === 'cheque' ? 'Cheque no. (optional)' : 'Reference no. (optional)'}
+                        value={paymentRef}
+                        onChange={(e) => setPaymentRef(e.target.value)}
+                      />
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+
+            <MoreFields label="Extra discount, delivery and other charges" startOpen={hasCharges}>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <Input
+                  label="Extra discount"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={extraDiscount}
+                  onChange={(e) => setExtraDiscount(e.target.value)}
+                />
+                <Input
+                  label="Delivery"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={shippingCharges}
+                  onChange={(e) => setShippingCharges(e.target.value)}
+                />
+                <Input
+                  label="Packing"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={packagingCharges}
+                  onChange={(e) => setPackagingCharges(e.target.value)}
+                />
+                <Input
+                  label="Other charges"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={additionalCharges}
+                  onChange={(e) => setAdditionalCharges(e.target.value)}
+                />
+              </div>
+            </MoreFields>
+
+            <MoreFields
+              label="Notes, terms and signature"
+              startOpen={Boolean(saved && (saved.notes || saved.termsAndConditions || saved.internalRemarks))}
+            >
+              <Textarea
+                label="Note to the customer (optional)"
+                rows={2}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Thank you for your order"
+              />
+              <Select
+                label="Saved terms"
+                value={savedTerms.find((t) => t.body === termsAndConditions)?.id ?? ''}
+                onChange={(e) => setTermsAndConditions(savedTerms.find((t) => t.id === e.target.value)?.body ?? '')}
+                addNewLabel="New terms"
+                onAddNew={() => setTermsOpen(true)}
+              >
+                <option value="">None</option>
+                {savedTerms.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title}
+                  </option>
+                ))}
+              </Select>
+              <Textarea
+                label="Terms printed on the bill (optional)"
+                value={termsAndConditions}
+                onChange={(e) => setTermsAndConditions(e.target.value)}
+                placeholder="Goods can be returned within 7 days with this bill."
+              />
+              <Input
+                label="Note for your team, never printed (optional)"
+                value={internalRemarks}
+                onChange={(e) => setInternalRemarks(e.target.value)}
+              />
+              <SignatureSection signature={signature} />
+            </MoreFields>
+          </div>
+
+          <div>
+            <Sums
+              rows={[
+                { label: 'Items', value: money(preview.subtotal) },
+                ...(preview.lineDiscount.gt(0)
+                  ? [{ label: 'Discount on items', value: `-${money(preview.lineDiscount)}` }]
+                  : []),
+                ...(Number(extraDiscount) > 0
+                  ? [{ label: 'Extra discount', value: `-${money(toDecimal(extraDiscount))}` }]
+                  : []),
+                ...(gstEnabled
+                  ? isInterState
+                    ? [{ label: 'IGST', value: money(preview.tax) }]
+                    : [
+                        { label: 'CGST', value: money(preview.tax.div(2)) },
+                        { label: 'SGST', value: money(preview.tax.div(2)) },
+                      ]
+                  : []),
+                ...(chargesTotal.gt(0) ? [{ label: 'Delivery and other charges', value: money(chargesTotal) }] : []),
+                { label: 'Total', value: money(grandTotal), total: true },
+                ...(takesPayment
+                  ? [
+                      { label: 'Paid now', value: money(amountPaidNum) },
+                      {
+                        label: 'Still to pay',
+                        value: money(balanceDue),
+                        tone: balanceDue.gt(0) ? ('warning' as const) : undefined,
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => save(false)}
+                isLoading={saveMutation.isPending && !saveMutation.variables}
+                disabled={saveMutation.isPending}
+              >
+                {saved ? 'Save draft' : 'Save as a draft'}
+              </Button>
+              <Button
+                onClick={() => save(true)}
+                isLoading={saveMutation.isPending && saveMutation.variables}
+                disabled={saveMutation.isPending}
+              >
+                Save {docName.toLowerCase()}
+              </Button>
+            </div>
           </div>
         </div>
+      </Sheet>
+
+      <Modal open={cameraOpen} onClose={() => setCameraOpen(false)} title="Scan a barcode">
+        {cameraError ? (
+          <p className="text-sm text-status-warningText">{cameraError}</p>
+        ) : (
+          <div className="rounded-md overflow-hidden border border-line bg-black aspect-video">
+            <video ref={videoRef} className="w-full h-full object-cover" muted playsInline />
+          </div>
+        )}
       </Modal>
-      <QuickAddTermsDrawer
+      {freeItemsDialog}
+      <QuickAddTermsModal
         open={termsOpen}
         onClose={() => setTermsOpen(false)}
         onCreated={(t) => setTermsAndConditions(t.body)}

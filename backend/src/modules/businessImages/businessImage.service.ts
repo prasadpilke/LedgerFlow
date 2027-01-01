@@ -6,7 +6,7 @@ import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, NotFoundError } from '../../utils/errors.js';
 import { validateAndSanitizeImage } from '../../utils/imageValidation.js';
 
-export const IMAGE_KINDS = ['signature', 'stamp', 'company_logo'] as const;
+export const IMAGE_KINDS = ['signature', 'stamp', 'company_logo', 'business_logo'] as const;
 export type ImageKind = (typeof IMAGE_KINDS)[number];
 
 export const MAX_BUSINESS_IMAGE_BYTES = 1024 * 1024;
@@ -185,7 +185,7 @@ export class BusinessImageService {
           name: input.name?.trim().slice(0, 120) || 'Image',
           mimeType: image.mimeType,
           dataBase64: image.buffer.toString('base64'),
-          isDefault: input.kind !== 'company_logo' && input.canSetDefault && !existingDefault,
+          isDefault: ['signature', 'stamp'].includes(input.kind) && input.canSetDefault && !existingDefault,
           createdBy: userId,
         })
         .returning(listColumns);

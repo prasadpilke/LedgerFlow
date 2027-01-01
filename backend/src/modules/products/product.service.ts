@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import {
   businessInventories,
+  productBatches,
   productCategories,
   products,
   productVariants,
@@ -16,9 +17,15 @@ import { BadRequestError, ConflictError, NotFoundError } from '../../utils/error
 import { resolveGst } from '../../utils/gstOptions.js';
 import { dec, round4 } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
-import { assertQuantity } from '../../utils/unitPrecision.js';
+import { roundStock, stockText } from '../../utils/stockUnits.js';
+import { assertStockQuantity } from '../../utils/unitPrecision.js';
 import { InventoryService } from '../inventory/inventory.service.js';
-import { accessibleProductFilter, assertProductQuantities } from './productAccess.js';
+import {
+  accessibleProductFilter,
+  assertProductQuantities,
+  loadStockUnits,
+  looseUnits,
+} from './productAccess.js';
 
 export interface ProductInput {
   name: string;
@@ -39,6 +46,14 @@ export interface ProductInput {
   minStockLevel?: number;
   hasVariants?: boolean;
   trackBatches?: boolean;
+  isService?: boolean;
+  openingBatchNumber?: string;
+  openingExpiryDate?: string;
+  openingManufacturingDate?: string;
+  looseUnitId?: string | null;
+  piecesPerUnit?: number | null;
+  loosePrice?: number | null;
+  looseBarcode?: string | null;
   warehouseId?: string;
 }
 
@@ -50,6 +65,9 @@ export interface ProductVariantInput {
   purchasePrice?: number | null;
   sellingPrice?: number | null;
   openingStock?: number;
+  openingBatchNumber?: string;
+  openingExpiryDate?: string;
+  openingManufacturingDate?: string;
   warehouseId?: string;
 }
 
@@ -64,6 +82,7 @@ function generateAutoBarcode(): string {
   return `${digits}${check}`;
 }
 
+/** Products and their variants: details, prices, GST, units, barcodes and archiving. */
 export class ProductService {
   private readonly inventoryService: InventoryService;
 
@@ -82,6 +101,8 @@ export class ProductService {
       lowStockOnly?: boolean;
       /** Limits products and stock to what can be sold from this warehouse. */
       warehouseId?: string;
+      /** Lists every variant with its own stock next to its product, for forms that pick items. */
+      withVariants?: boolean;
       sortBy?: string;
       sortOrder?: 'asc' | 'desc';
     },
@@ -92,7 +113,7 @@ export class ProductService {
         .select({
           productId: stockBalances.productId,
           // A sale without a variant only deducts the base balance, so billing screens show that.
-          totalQty: (scope
+          totalQty: (scope || query.withVariants
             ? sql<string>`COALESCE(SUM(${stockBalances.quantity}) FILTER (WHERE ${stockBalances.variantId} IS NULL), 0)`
             : sql<string>`COALESCE(SUM(${stockBalances.quantity}), 0)`
           ).as('total_qty'),
@@ -130,13 +151,19 @@ export class ProductService {
             ilike(products.name, pattern),
             ilike(products.sku, pattern),
             ilike(products.barcode, pattern),
+            ilike(products.looseBarcode, pattern),
             ilike(products.hsnSac, pattern),
           )!,
         );
       }
 
       if (query.lowStockOnly) {
-        conditions.push(sql`COALESCE(${stockAgg.totalQty}, 0) <= ${products.minStockLevel}`);
+        // No warning level means no warning.
+        conditions.push(
+          eq(products.isService, false),
+          sql`${products.minStockLevel} > 0`,
+          sql`COALESCE(${stockAgg.totalQty}, 0) <= ${products.minStockLevel}`,
+        );
       }
 
       const whereClause = and(...conditions);
@@ -172,6 +199,11 @@ export class ProductService {
           unitId: products.unitId,
           unitName: units.name,
           unitShortName: units.shortName,
+          looseUnitId: products.looseUnitId,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
+          loosePrice: products.loosePrice,
+          looseBarcode: products.looseBarcode,
           purchasePrice: products.purchasePrice,
           sellingPrice: products.sellingPrice,
           taxRate: products.taxRate,
@@ -182,6 +214,7 @@ export class ProductService {
           minStockLevel: products.minStockLevel,
           hasVariants: products.hasVariants,
           trackBatches: products.trackBatches,
+          isService: products.isService,
           imageUrl: products.imageUrl,
           status: products.status,
           createdAt: products.createdAt,
@@ -191,13 +224,26 @@ export class ProductService {
         .leftJoin(productCategories, eq(productCategories.id, products.categoryId))
         .leftJoin(suppliers, eq(suppliers.id, products.preferredSupplierId))
         .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .leftJoin(stockAgg, eq(stockAgg.productId, products.id))
         .where(whereClause)
         .orderBy(orderColumn)
         .limit(query.limit)
         .offset((query.page - 1) * query.limit);
 
-      const items = scope ? await this.withSellableVariants(tx, rows, scope) : rows;
+      const variantScope =
+        scope ??
+        (query.withVariants
+          ? (
+              await tx
+                .select({ id: businessInventories.inventoryId })
+                .from(businessInventories)
+                .where(eq(businessInventories.businessId, organizationId))
+            ).map((w) => w.id)
+          : undefined);
+      const items = variantScope
+        ? await this.withSellableVariants(tx, organizationId, rows, variantScope)
+        : rows;
       return buildPaginatedResult(items, count, query.page, query.limit);
     });
   }
@@ -209,13 +255,28 @@ export class ProductService {
   }
 
   /** Variants hold their own stock, so billing screens need them next to the product. */
-  private async withSellableVariants<T extends { id: string; hasVariants: boolean }>(
+  private async withSellableVariants<
+    T extends { id: string; hasVariants: boolean; currentStock: string },
+  >(
     tx: AppDb,
+    organizationId: string,
     rows: T[],
     scope: string[],
   ) {
+    const expired = await this.inventoryService.unsellableStock(
+      tx,
+      organizationId,
+      rows.map((row) => row.id),
+      scope,
+    );
+    const sellable = (stock: string, productId: string, variantId = '') =>
+      roundStock(dec(stock).minus(expired.get(`${productId}:${variantId}`) ?? 0));
+    const listed = rows.map((row) => ({
+      ...row,
+      currentStock: sellable(row.currentStock, row.id),
+    }));
     const parentIds = rows.filter((row) => row.hasVariants).map((row) => row.id);
-    if (parentIds.length === 0) return rows;
+    if (parentIds.length === 0) return listed;
     const variants = await tx
       .select({
         id: productVariants.id,
@@ -223,6 +284,7 @@ export class ProductService {
         variantName: productVariants.name,
         sku: productVariants.sku,
         barcode: productVariants.barcode,
+        purchasePrice: productVariants.purchasePrice,
         sellingPrice: productVariants.sellingPrice,
         currentStock: sql<string>`COALESCE(SUM(${stockBalances.quantity}), 0)`,
       })
@@ -243,8 +305,15 @@ export class ProductService {
       )
       .groupBy(productVariants.id)
       .orderBy(asc(productVariants.name));
-    return rows.map((row) =>
-      row.hasVariants ? { ...row, variants: variants.filter((v) => v.productId === row.id) } : row,
+    return listed.map((row) =>
+      row.hasVariants
+        ? {
+            ...row,
+            variants: variants
+              .filter((v) => v.productId === row.id)
+              .map((v) => ({ ...v, currentStock: sellable(v.currentStock, row.id, v.id) })),
+          }
+        : row,
     );
   }
 
@@ -280,7 +349,16 @@ export class ProductService {
     if (scope && balances === 0) {
       throw new NotFoundError(`${match.name} is not stocked in the selected warehouse`);
     }
-    return stock;
+    if (!scope) return stock;
+    const expired = await this.inventoryService.unsellableStock(
+      tx,
+      organizationId,
+      [match.productId],
+      scope,
+    );
+    return roundStock(
+      dec(stock).minus(expired.get(`${match.productId}:${match.variantId ?? ''}`) ?? 0),
+    );
   }
 
   async lookupByCode(organizationId: string, code: string, warehouseId?: string) {
@@ -310,11 +388,18 @@ export class ProductService {
           gstType: products.gstType,
           isTaxExempt: products.isTaxExempt,
           trackBatches: products.trackBatches,
+          isService: products.isService,
           unitShortName: units.shortName,
+          looseUnitId: products.looseUnitId,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
+          loosePrice: products.loosePrice,
+          looseBarcode: products.looseBarcode,
         })
         .from(productVariants)
         .innerJoin(products, eq(products.id, productVariants.productId))
         .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .where(
           and(
             eq(productVariants.status, 'active'),
@@ -346,7 +431,12 @@ export class ProductService {
           gstType: variantMatch.gstType,
           isTaxExempt: variantMatch.isTaxExempt,
           trackBatches: variantMatch.trackBatches,
+          isService: variantMatch.isService,
           unitShortName: variantMatch.unitShortName,
+          looseUnitShortName: variantMatch.looseUnitShortName,
+          piecesPerUnit: variantMatch.piecesPerUnit,
+          loosePrice: null,
+          loose: false,
           currentStock: stock,
         };
       }
@@ -365,16 +455,24 @@ export class ProductService {
           isTaxExempt: products.isTaxExempt,
           hasVariants: products.hasVariants,
           trackBatches: products.trackBatches,
+          isService: products.isService,
           unitShortName: units.shortName,
+          looseUnitId: products.looseUnitId,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
+          loosePrice: products.loosePrice,
+          looseBarcode: products.looseBarcode,
         })
         .from(products)
         .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .where(
           and(
             isNull(products.deletedAt),
             accessibleProductFilter(organizationId),
             or(
               sql`LOWER(${products.barcode}) = LOWER(${trimmed})`,
+              sql`LOWER(${products.looseBarcode}) = LOWER(${trimmed})`,
               sql`LOWER(${products.sku}) = LOWER(${trimmed})`,
             ),
           ),
@@ -396,6 +494,8 @@ export class ProductService {
         matchType: 'product' as const,
         variantId: null,
         ...productMatch,
+        // The barcode on a single piece sells one piece, not a whole box.
+        loose: productMatch.looseBarcode?.toLowerCase() === trimmed.toLowerCase(),
         currentStock: stock,
       };
     });
@@ -434,6 +534,11 @@ export class ProductService {
           unitId: products.unitId,
           unitName: units.name,
           unitShortName: units.shortName,
+          looseUnitId: products.looseUnitId,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
+          loosePrice: products.loosePrice,
+          looseBarcode: products.looseBarcode,
           purchasePrice: products.purchasePrice,
           sellingPrice: products.sellingPrice,
           taxRate: products.taxRate,
@@ -444,6 +549,7 @@ export class ProductService {
           minStockLevel: products.minStockLevel,
           hasVariants: products.hasVariants,
           trackBatches: products.trackBatches,
+          isService: products.isService,
           imageUrl: products.imageUrl,
           status: products.status,
           createdAt: products.createdAt,
@@ -453,6 +559,7 @@ export class ProductService {
         .leftJoin(productCategories, eq(productCategories.id, products.categoryId))
         .leftJoin(suppliers, eq(suppliers.id, products.preferredSupplierId))
         .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .leftJoin(stockAgg, eq(stockAgg.productId, products.id))
         .where(and(eq(products.id, productId), accessibleProductFilter(organizationId)))
         .limit(1);
@@ -496,6 +603,80 @@ export class ProductService {
         warehouseStock,
       };
     });
+  }
+
+  /** The smaller unit a product is also sold in, checked. Both parts are given, or neither. */
+  private async looseUnitOf(
+    tx: AppDb,
+    organizationId: string,
+    input: { unitId: string; looseUnitId?: string | null; piecesPerUnit?: number | null },
+  ) {
+    if (!input.looseUnitId) return { looseUnitId: null, looseUnit: null, piecesPerUnit: null };
+    if (input.looseUnitId === input.unitId) {
+      throw new BadRequestError('The loose unit must be different from the main unit');
+    }
+    if (!input.piecesPerUnit) throw new BadRequestError('Enter how many loose pieces are in one unit');
+    const [row] = await tx
+      .select({ shortName: units.shortName })
+      .from(units)
+      .where(and(eq(units.id, input.looseUnitId), eq(units.organizationId, organizationId)))
+      .limit(1);
+    if (!row) throw new BadRequestError('Invalid loose unit selected');
+    return {
+      looseUnitId: input.looseUnitId,
+      looseUnit: row.shortName,
+      piecesPerUnit: input.piecesPerUnit,
+    };
+  }
+
+  /** A scanned code must lead to one product only. */
+  private async assertCodesFree(
+    tx: AppDb,
+    organizationId: string,
+    codes: Array<string | null | undefined>,
+    own: { productId?: string; variantId?: string } = {},
+  ): Promise<void> {
+    const wanted = codes.filter((c): c is string => Boolean(c)).map((c) => c.toLowerCase());
+    if (new Set(wanted).size !== wanted.length) {
+      throw new ConflictError('The two barcodes of a product must be different');
+    }
+    for (const code of wanted) {
+      const [product] = await tx
+        .select({ name: products.name })
+        .from(products)
+        .where(
+          and(
+            eq(products.organizationId, organizationId),
+            isNull(products.deletedAt),
+            own.productId ? ne(products.id, own.productId) : undefined,
+            or(
+              sql`LOWER(${products.barcode}) = ${code}`,
+              sql`LOWER(${products.looseBarcode}) = ${code}`,
+              sql`LOWER(${products.sku}) = ${code}`,
+            ),
+          ),
+        )
+        .limit(1);
+      const [variant] = await tx
+        .select({ name: productVariants.name })
+        .from(productVariants)
+        .innerJoin(products, eq(products.id, productVariants.productId))
+        .where(
+          and(
+            eq(productVariants.organizationId, organizationId),
+            isNull(productVariants.deletedAt),
+            isNull(products.deletedAt),
+            own.variantId ? ne(productVariants.id, own.variantId) : undefined,
+            or(
+              sql`LOWER(${productVariants.barcode}) = ${code}`,
+              sql`LOWER(${productVariants.sku}) = ${code}`,
+            ),
+          ),
+        )
+        .limit(1);
+      const taken = product ?? variant;
+      if (taken) throw new ConflictError(`The code "${code}" is already used by ${taken.name}`);
+    }
   }
 
   async createProduct(organizationId: string, userId: string, input: ProductInput) {
@@ -553,9 +734,17 @@ export class ProductService {
         if (!supRow) throw new BadRequestError('Invalid supplier selected');
       }
 
+      const { looseUnit, ...loose } = await this.looseUnitOf(tx, organizationId, input);
+      await this.assertCodesFree(tx, organizationId, [
+        input.barcode,
+        loose.looseUnitId ? input.looseBarcode : null,
+      ]);
+      await this.assertCodesFree(tx, organizationId, [input.sku]);
+
+      const stockUnits = { unit: unitRow.shortName, looseUnit, piecesPerUnit: loose.piecesPerUnit };
       const openingQty = dec(input.openingStock ?? 0);
-      assertQuantity(openingQty, unitRow.shortName, 'Opening stock', { allowZero: true });
-      assertQuantity(input.minStockLevel ?? 0, unitRow.shortName, 'Minimum stock', {
+      assertStockQuantity(openingQty, stockUnits, 'Opening stock', { allowZero: true });
+      assertStockQuantity(input.minStockLevel ?? 0, stockUnits, 'Minimum stock', {
         allowZero: true,
       });
       const gst = resolveGst(input);
@@ -578,10 +767,14 @@ export class ProductService {
           gstType: gst.gstType,
           taxRate: round4(gst.taxRate),
           isTaxExempt: gst.isTaxExempt,
-          openingStock: round4(openingQty),
-          minStockLevel: round4(input.minStockLevel ?? 0),
+          openingStock: roundStock(openingQty),
+          minStockLevel: roundStock(input.minStockLevel ?? 0),
+          ...loose,
+          loosePrice: loose.looseUnitId && input.loosePrice != null ? round4(input.loosePrice) : null,
+          looseBarcode: (loose.looseUnitId && input.looseBarcode) || null,
           hasVariants: Boolean(input.hasVariants),
-          trackBatches: Boolean(input.trackBatches),
+          trackBatches: Boolean(input.trackBatches) && !input.isService,
+          isService: Boolean(input.isService),
           createdBy: userId,
         })
         .returning();
@@ -591,12 +784,16 @@ export class ProductService {
       await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'write');
 
       if (openingQty.gt(0)) {
-        await this.inventoryService.recordMovementInTx(tx, {
+        if (created.isService) throw new BadRequestError('A service has no stock');
+        await this.inventoryService.receiveInTx(tx, {
           organizationId,
           productId: created.id,
           warehouseId,
           movementType: 'opening_stock',
-          quantityDelta: openingQty,
+          quantity: openingQty,
+          batchNumber: input.openingBatchNumber,
+          expiryDate: input.openingExpiryDate,
+          manufacturingDate: input.openingManufacturingDate,
           unitCost: purchasePrice,
           referenceType: 'product',
           referenceId: created.id,
@@ -662,6 +859,7 @@ export class ProductService {
         if (duplicate.length > 0) {
           throw new ConflictError(`A product with SKU "${input.sku}" already exists`);
         }
+        await this.assertCodesFree(tx, organizationId, [input.sku], { productId });
       }
 
       if (input.preferredSupplierId) {
@@ -679,24 +877,82 @@ export class ProductService {
         if (!supRow) throw new BadRequestError('Invalid supplier selected');
       }
 
-      if (input.unitId !== undefined || input.minStockLevel !== undefined) {
-        const [unitRow] = await tx
-          .select({ shortName: units.shortName })
-          .from(units)
-          .where(
-            and(
-              eq(units.id, input.unitId ?? existing.unitId),
-              eq(units.organizationId, organizationId),
-            ),
-          )
-          .limit(1);
-        if (!unitRow) throw new BadRequestError('Invalid unit selected');
-        assertQuantity(
+      const nextUnits = {
+        unitId: input.unitId ?? existing.unitId,
+        looseUnitId: input.looseUnitId !== undefined ? input.looseUnitId : existing.looseUnitId,
+        piecesPerUnit:
+          input.piecesPerUnit !== undefined ? input.piecesPerUnit : existing.piecesPerUnit,
+      };
+      const [unitRow] = await tx
+        .select({ shortName: units.shortName })
+        .from(units)
+        .where(and(eq(units.id, nextUnits.unitId), eq(units.organizationId, organizationId)))
+        .limit(1);
+      if (!unitRow) throw new BadRequestError('Invalid unit selected');
+      const { looseUnit, ...loose } = await this.looseUnitOf(tx, organizationId, nextUnits);
+      const stockUnits = { unit: unitRow.shortName, looseUnit, piecesPerUnit: loose.piecesPerUnit };
+      const unitsChanged =
+        nextUnits.unitId !== existing.unitId ||
+        loose.looseUnitId !== existing.looseUnitId ||
+        loose.piecesPerUnit !== existing.piecesPerUnit;
+      if (unitsChanged || input.minStockLevel !== undefined) {
+        assertStockQuantity(
           input.minStockLevel ?? existing.minStockLevel,
-          unitRow.shortName,
+          stockUnits,
           'Minimum stock',
           { allowZero: true },
         );
+      }
+      const balances = await tx
+        .select({
+          variantId: stockBalances.variantId,
+          warehouseId: stockBalances.warehouseId,
+          quantity: stockBalances.quantity,
+          onTheWay: stockBalances.inTransitQuantity,
+        })
+        .from(stockBalances)
+        .where(
+          and(
+            eq(stockBalances.productId, productId),
+            sql`(${stockBalances.quantity} <> 0 OR ${stockBalances.inTransitQuantity} <> 0)`,
+          ),
+        );
+      if (balances.length > 0) {
+        const now = await this.stockInWords(tx, organizationId, productId);
+        // The number would stay and mean something else: 10 boxes would become 10 pieces.
+        if (nextUnits.unitId !== existing.unitId) {
+          throw new ConflictError(
+            `${existing.name} has ${now} in stock. Take that away with Correct stock first, then change the unit`,
+          );
+        }
+        if (
+          existing.piecesPerUnit &&
+          loose.piecesPerUnit &&
+          existing.piecesPerUnit !== loose.piecesPerUnit
+        ) {
+          throw new ConflictError(
+            `${existing.name} has ${now} in stock, counted with ${existing.piecesPerUnit} in one. Take that away with Correct stock first, then change the number`,
+          );
+        }
+        if (input.isService && !existing.isService) {
+          throw new ConflictError(
+            `${existing.name} has ${now} in stock. Take that away with Correct stock first, then make it a service`,
+          );
+        }
+      }
+      if (unitsChanged) {
+        for (const balance of balances) {
+          if (Number(balance.quantity) > 0) {
+            assertStockQuantity(balance.quantity, stockUnits, 'Stock you have now');
+          }
+        }
+      }
+      const barcode = input.barcode !== undefined ? input.barcode : existing.barcode;
+      const looseBarcode =
+        loose.looseUnitId &&
+        (input.looseBarcode !== undefined ? input.looseBarcode : existing.looseBarcode);
+      if ((barcode || null) !== existing.barcode || (looseBarcode || null) !== existing.looseBarcode) {
+        await this.assertCodesFree(tx, organizationId, [barcode, looseBarcode], { productId });
       }
 
       const patch: Record<string, unknown> = { updatedAt: new Date() };
@@ -709,7 +965,14 @@ export class ProductService {
       if (input.preferredSupplierId !== undefined) {
         patch.preferredSupplierId = input.preferredSupplierId || null;
       }
-      if (input.unitId !== undefined) patch.unitId = input.unitId;
+      patch.unitId = nextUnits.unitId;
+      patch.looseUnitId = loose.looseUnitId;
+      patch.piecesPerUnit = loose.piecesPerUnit;
+      patch.looseBarcode = looseBarcode || null;
+      if (!loose.looseUnitId) patch.loosePrice = null;
+      else if (input.loosePrice !== undefined) {
+        patch.loosePrice = input.loosePrice === null ? null : round4(input.loosePrice);
+      }
       if (input.purchasePrice !== undefined) patch.purchasePrice = round4(input.purchasePrice ?? 0);
       if (input.sellingPrice !== undefined) patch.sellingPrice = round4(input.sellingPrice);
       if (
@@ -726,9 +989,11 @@ export class ProductService {
         patch.taxRate = round4(gst.taxRate);
         patch.isTaxExempt = gst.isTaxExempt;
       }
-      if (input.minStockLevel !== undefined) patch.minStockLevel = round4(input.minStockLevel);
+      if (input.minStockLevel !== undefined) patch.minStockLevel = roundStock(input.minStockLevel);
       if (input.hasVariants !== undefined) patch.hasVariants = input.hasVariants;
       if (input.trackBatches !== undefined) patch.trackBatches = input.trackBatches;
+      if (input.isService !== undefined) patch.isService = input.isService;
+      if (input.isService) patch.trackBatches = false;
       if (input.imageUrl !== undefined) patch.imageUrl = input.imageUrl;
 
       const [updated] = await tx
@@ -736,6 +1001,28 @@ export class ProductService {
         .set(patch)
         .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
         .returning();
+
+      if (existing.trackBatches && input.trackBatches === false) {
+        // Batches are not kept up to date from here on, so they must not come back later.
+        await tx
+          .update(productBatches)
+          .set({ quantityAvailable: '0', updatedAt: new Date() })
+          .where(eq(productBatches.productId, productId));
+      }
+      if (updated.trackBatches && input.openingExpiryDate) {
+        for (const balance of balances.filter((row) => Number(row.quantity) > 0)) {
+          await this.inventoryService.dateStockInTx(tx, {
+            organizationId,
+            productId,
+            variantId: balance.variantId,
+            warehouseId: balance.warehouseId,
+            batchNumber: input.openingBatchNumber,
+            manufacturingDate: input.openingManufacturingDate,
+            expiryDate: input.openingExpiryDate,
+            costPrice: updated.purchasePrice,
+          });
+        }
+      }
 
       await writeAuditLog(tx, {
         organizationId,
@@ -778,8 +1065,38 @@ export class ProductService {
     });
   }
 
+  /** What is in stock of a product in all places together, such as "4 BOX + 3 PCS". */
+  private async stockInWords(tx: AppDb, organizationId: string, productId: string) {
+    const [prod] = (await loadStockUnits(tx, organizationId, [productId])).values();
+    const [{ total }] = await tx
+      .select({
+        total: sql<string>`COALESCE(SUM(${stockBalances.quantity} + ${stockBalances.inTransitQuantity}), 0)`,
+      })
+      .from(stockBalances)
+      .where(eq(stockBalances.productId, productId));
+    return prod ? stockText(total, prod) : total;
+  }
+
   async archiveProduct(organizationId: string, userId: string, productId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [held] = await tx
+        .select({ name: products.name })
+        .from(stockBalances)
+        .innerJoin(products, eq(products.id, stockBalances.productId))
+        .where(
+          and(
+            eq(stockBalances.productId, productId),
+            eq(products.organizationId, organizationId),
+            sql`(${stockBalances.quantity} <> 0 OR ${stockBalances.inTransitQuantity} <> 0)`,
+          ),
+        )
+        .limit(1);
+      if (held) {
+        const now = await this.stockInWords(tx, organizationId, productId);
+        throw new ConflictError(
+          `${held.name} still has ${now} in stock. Sell it or take it away with Correct stock first`,
+        );
+      }
       const [updated] = await tx
         .update(products)
         .set({
@@ -806,6 +1123,41 @@ export class ProductService {
         entityId: productId,
       });
 
+      return updated;
+    });
+  }
+
+  async restoreProduct(organizationId: string, userId: string, productId: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(products)
+        .where(
+          and(
+            eq(products.id, productId),
+            eq(products.organizationId, organizationId),
+            eq(products.status, 'archived'),
+          ),
+        )
+        .limit(1);
+      if (!existing) throw new NotFoundError('Product not found');
+      // Another product may have taken its codes in the meantime.
+      await this.assertCodesFree(tx, organizationId, [existing.sku], { productId });
+      await this.assertCodesFree(tx, organizationId, [existing.barcode, existing.looseBarcode], {
+        productId,
+      });
+      const [updated] = await tx
+        .update(products)
+        .set({ status: 'active', deletedAt: null, updatedAt: new Date() })
+        .where(eq(products.id, productId))
+        .returning();
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'product.restored',
+        entityType: 'product',
+        entityId: productId,
+      });
       return updated;
     });
   }
@@ -888,10 +1240,14 @@ export class ProductService {
       if (dup.length > 0) {
         throw new ConflictError(`A variant with SKU "${input.sku}" already exists`);
       }
+      await this.assertCodesFree(tx, organizationId, [input.barcode]);
+      await this.assertCodesFree(tx, organizationId, [input.sku]);
 
       const openingQty = dec(input.openingStock ?? 0);
       if (openingQty.gt(0)) {
-        await assertProductQuantities(tx, organizationId, [{ productId, quantity: openingQty }]);
+        await assertProductQuantities(tx, organizationId, [{ productId, quantity: openingQty }], {
+          pieces: true,
+        });
       }
 
       const [variant] = await tx
@@ -904,12 +1260,8 @@ export class ProductService {
           barcode: input.barcode || null,
           attributes: input.attributes ?? {},
           purchasePrice: round4(input.purchasePrice ?? prod.purchasePrice),
-          sellingPrice:
-            input.sellingPrice !== undefined
-              ? input.sellingPrice === null
-                ? null
-                : round4(input.sellingPrice)
-              : prod.sellingPrice,
+          // Left empty it follows the price of the product.
+          sellingPrice: input.sellingPrice ? round4(input.sellingPrice) : null,
         })
         .returning();
 
@@ -926,13 +1278,16 @@ export class ProductService {
       const effectiveCost = input.purchasePrice ?? Number(prod.purchasePrice);
 
       if (openingQty.gt(0)) {
-        await this.inventoryService.recordMovementInTx(tx, {
+        await this.inventoryService.receiveInTx(tx, {
           organizationId,
           productId,
           variantId: variant.id,
           warehouseId,
           movementType: 'opening_stock',
-          quantityDelta: openingQty,
+          quantity: openingQty,
+          batchNumber: input.openingBatchNumber,
+          expiryDate: input.openingExpiryDate,
+          manufacturingDate: input.openingManufacturingDate,
           unitCost: effectiveCost,
           referenceType: 'product_variant',
           referenceId: variant.id,
@@ -977,6 +1332,11 @@ export class ProductService {
         )
         .limit(1);
       if (!existing) throw new NotFoundError('Product variant not found');
+      const changed = (next: string | null | undefined, old: string | null) =>
+        next && next.toLowerCase() !== old?.toLowerCase() ? next : null;
+      for (const code of [changed(input.sku, existing.sku), changed(input.barcode, existing.barcode)]) {
+        await this.assertCodesFree(tx, organizationId, [code], { variantId });
+      }
 
       const patch: Record<string, unknown> = { updatedAt: new Date() };
       if (input.variantName !== undefined) patch.name = input.variantName;
@@ -1042,7 +1402,7 @@ export class ProductService {
         )
         .limit(1);
       if (existing.length > 0) {
-        throw new ConflictError('Category already exists');
+        throw new ConflictError(`You already have a category ${existing[0].name}`);
       }
 
       const [created] = await tx
@@ -1072,6 +1432,21 @@ export class ProductService {
     input: { name?: string; description?: string | null; isActive?: boolean },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      if (input.name) {
+        const [taken] = await tx
+          .select({ name: productCategories.name })
+          .from(productCategories)
+          .where(
+            and(
+              eq(productCategories.organizationId, organizationId),
+              sql`LOWER(${productCategories.name}) = LOWER(${input.name})`,
+              ne(productCategories.id, categoryId),
+              isNull(productCategories.deletedAt),
+            ),
+          )
+          .limit(1);
+        if (taken) throw new ConflictError(`You already have a category ${taken.name}`);
+      }
       const [updated] = await tx
         .update(productCategories)
         .set({
@@ -1119,8 +1494,32 @@ export class ProductService {
     });
   }
 
+  private async assertUnitFree(
+    tx: AppDb,
+    organizationId: string,
+    input: { name?: string; shortName?: string },
+    ownId?: string,
+  ) {
+    const [taken] = await tx
+      .select({ name: units.name, shortName: units.shortName })
+      .from(units)
+      .where(
+        and(
+          eq(units.organizationId, organizationId),
+          ownId ? ne(units.id, ownId) : undefined,
+          or(
+            sql`LOWER(${units.shortName}) = LOWER(${input.shortName ?? ''})`,
+            sql`LOWER(${units.name}) = LOWER(${input.name ?? ''})`,
+          ),
+        ),
+      )
+      .limit(1);
+    if (taken) throw new ConflictError(`You already have the unit ${taken.name} (${taken.shortName})`);
+  }
+
   async createUnit(organizationId: string, input: { name: string; shortName: string }) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      await this.assertUnitFree(tx, organizationId, input);
       const [created] = await tx
         .insert(units)
         .values({
@@ -1140,6 +1539,7 @@ export class ProductService {
     input: { name?: string; shortName?: string; isActive?: boolean },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      await this.assertUnitFree(tx, organizationId, input, unitId);
       const [updated] = await tx
         .update(units)
         .set({

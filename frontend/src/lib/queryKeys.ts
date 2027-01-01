@@ -1,3 +1,5 @@
+/** The names under which TanStack Query keeps each list. Use these, so that a change can find the lists it touches. */
+
 export type EntityRootKey =
   | 'products'
   | 'suppliers'

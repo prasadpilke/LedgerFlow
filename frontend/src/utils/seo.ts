@@ -1,3 +1,5 @@
+/** Title and description of a page for browsers and search engines. */
+
 import { useEffect } from 'react';
 
 interface SeoOptions {

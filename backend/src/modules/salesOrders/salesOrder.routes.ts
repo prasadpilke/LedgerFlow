@@ -4,6 +4,7 @@ import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { GST_TYPES } from '../../utils/gstOptions.js';
+import { MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { SalesOrderService } from './salesOrder.service.js';
 
@@ -22,8 +23,9 @@ const createOrderSchema = z.object({
         variantId: z.string().uuid().nullable().optional(),
         description: z.string().trim().max(500).optional(),
         hsnSac: z.string().trim().max(30).nullable().optional(),
-        quantity: z.coerce.number().positive(),
-        unitPrice: z.coerce.number().min(0).optional(),
+        quantity: z.coerce.number().positive().max(MAX_NUMBER),
+        loose: z.boolean().optional(),
+        unitPrice: z.coerce.number().min(0).max(MAX_NUMBER).optional(),
         discountPercent: z.coerce.number().min(0).max(100).optional().default(0),
         gstType: z.enum(GST_TYPES).nullable().optional(),
         taxRate: z.coerce.number().min(0).max(100).optional(),
@@ -49,6 +51,7 @@ const convertInvoiceSchema = z.object({
     .optional(),
 });
 
+/** Routes of sales orders. */
 export function createSalesOrderRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new SalesOrderService(dbProvider);

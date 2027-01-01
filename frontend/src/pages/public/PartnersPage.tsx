@@ -1,10 +1,9 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { CheckCircle2 } from 'lucide-react';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
+import { PAGE_WIDTH, PageIntro } from '../../components/public/ui';
 import { Button } from '../../components/ui/Button';
-import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
@@ -27,11 +26,18 @@ const partnerSchema = z.object({
 
 type PartnerFormValues = z.infer<typeof partnerSchema>;
 
+const KINDS = [
+  { name: 'Resellers', text: 'Set up LedgerFlow for the shops and distributors in your area.' },
+  { name: 'Accountants', text: 'Get tidy invoices, GST summaries and ledgers from every client.' },
+  { name: 'Consultants', text: 'Help a growing business move its lists, set up its staff and learn the app.' },
+  { name: 'Software makers', text: 'Connect your product with LedgerFlow.' },
+];
+
+/** The partner page with its enquiry form. */
 export function PartnersPage() {
   usePageSeo({
-    title: 'Partner With Us | LedgerFlow',
-    description:
-      'Join LedgerFlow as a regional software reseller, accounting practice, or implementation partner.',
+    title: 'Partner with us | LedgerFlow',
+    description: 'Work with LedgerFlow as a reseller, accountant or consultant, or ask us for a price.',
     canonicalPath: '/partners',
   });
 
@@ -61,158 +67,84 @@ export function PartnersPage() {
       if (err instanceof ApiClientError) {
         setServerError(err.message);
       } else {
-        setServerError('Unable to submit partnership enquiry right now. Please try again shortly.');
+        setServerError('We could not send your enquiry. Please try again in a moment.');
       }
     }
   };
 
   return (
-    <div className="bg-surface-bg">
-      <section className="bg-surface border-b border-line py-14">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
-          <h1 className="text-3xl sm:text-4xl font-semibold text-ink tracking-tight">
-            Partner With LedgerFlow
-          </h1>
-          <p className="mt-3 text-base text-ink-secondary max-w-2xl leading-relaxed">
-            Work with LedgerFlow as a regional reseller, chartered accountant practice, or ERP
-            implementation specialist to help retail and wholesale businesses modernize billing and inventory.
-          </p>
-        </div>
-      </section>
+    <>
+      <PageIntro title="Partner with LedgerFlow">
+        For people who help businesses keep their books. You can use the same form to ask us for a price.
+      </PageIntro>
 
-      <section className="py-12 pb-16">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          <div className="lg:col-span-5 divide-y divide-line border border-line rounded-md bg-surface">
-            <div className="p-5 space-y-1.5">
-              <p className="text-[11px] font-mono uppercase tracking-[0.14em] text-ink-muted">01 / Resellers</p>
-              <h2 className="text-base font-semibold text-ink">Channel &amp; Reseller Partners</h2>
-              <p className="text-sm text-ink-secondary">
-                Deliver turnkey inventory and GST billing deployments for local retail stores and distributors.
-              </p>
+      <div className={`${PAGE_WIDTH} pb-16 lg:pb-24 grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] gap-x-14 gap-y-10 items-start`}>
+        <dl className="border-t border-line-strong">
+          {KINDS.map((k) => (
+            <div key={k.name} className="py-4 border-b border-line">
+              <dt className="text-lg font-semibold text-ink">{k.name}</dt>
+              <dd className="text-base text-ink-secondary">{k.text}</dd>
             </div>
-            <div className="p-5 space-y-1.5">
-              <p className="text-[11px] font-mono uppercase tracking-[0.14em] text-ink-muted">02 / CAs &amp; Tax Teams</p>
-              <h2 className="text-base font-semibold text-ink">Accounting &amp; Tax Practices</h2>
-              <p className="text-sm text-ink-secondary">
-                Standardize client invoice records, GST tax summaries, and purchase ledgers cleanly across client organizations.
-              </p>
-            </div>
-            <div className="p-5 space-y-1.5">
-              <p className="text-[11px] font-mono uppercase tracking-[0.14em] text-ink-muted">03 / Consultants</p>
-              <h2 className="text-base font-semibold text-ink">Implementation Consultants</h2>
-              <p className="text-sm text-ink-secondary">
-                Assist growing multi-warehouse teams with catalog CSV migration, staff role templates, and operational training.
-              </p>
-            </div>
+          ))}
+        </dl>
+
+        <form onSubmit={handleSubmit(onSubmit)} className="bg-surface border border-line-strong p-6 sm:p-8 space-y-4" noValidate>
+          {submittedId && (
+            <p
+              role="status"
+              className="p-4 rounded-md bg-status-successBg border border-status-successBorder text-sm text-status-successText"
+            >
+              <span className="block font-semibold">We have your enquiry</span>
+              Your reference is {submittedId.slice(0, 8)}.
+            </p>
+          )}
+          {serverError && (
+            <p
+              role="alert"
+              className="p-4 rounded-md bg-status-errorBg border border-status-errorBorder text-sm text-status-errorText"
+            >
+              {serverError}
+            </p>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Input label="Your name" required disabled={isSubmitting} error={errors.fullName?.message} {...register('fullName')} />
+            <Input
+              label="Business or firm"
+              required
+              disabled={isSubmitting}
+              error={errors.companyName?.message}
+              {...register('companyName')}
+            />
+            <Input label="Email" type="email" required disabled={isSubmitting} error={errors.email?.message} {...register('email')} />
+            <Input label="Phone" type="tel" disabled={isSubmitting} error={errors.phone?.message} {...register('phone')} />
+            <Input label="City" disabled={isSubmitting} error={errors.city?.message} {...register('city')} />
+            <Select
+              label="You are a"
+              searchable={false}
+              disabled={isSubmitting}
+              error={errors.partnerType?.message}
+              {...register('partnerType')}
+            >
+              <option value="reseller">Reseller</option>
+              <option value="accountant_partner">Accountant</option>
+              <option value="implementation">Consultant</option>
+              <option value="technology">Software maker</option>
+            </Select>
           </div>
-
-          <div className="lg:col-span-7">
-            <Card className="p-6 sm:p-7">
-              <h2 className="text-lg font-semibold text-ink">Partnership &amp; Pricing Enquiry</h2>
-              <p className="text-sm text-ink-secondary mt-1 mb-5">
-                Submit your organization details below and our team will respond.
-              </p>
-
-              {submittedId && (
-                <div
-                  role="status"
-                  className="mb-5 p-4 rounded-lg bg-status-successBg border border-status-successBorder text-sm text-status-successText flex items-start gap-2.5"
-                >
-                  <CheckCircle2 className="h-5 w-5 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="font-semibold">Enquiry received</p>
-                    <p className="text-xs mt-0.5">
-                      Your partnership enquiry was recorded (Ref: {submittedId.slice(0, 8)}).
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {serverError && (
-                <div
-                  role="alert"
-                  className="mb-5 p-3.5 rounded-lg bg-status-errorBg border border-status-errorBorder text-xs text-status-errorText"
-                >
-                  {serverError}
-                </div>
-              )}
-
-              <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Input
-                    label="Full Name"
-                    required
-                    disabled={isSubmitting}
-                    error={errors.fullName?.message}
-                    {...register('fullName')}
-                  />
-                  <Input
-                    label="Business / Firm Name"
-                    required
-                    disabled={isSubmitting}
-                    error={errors.companyName?.message}
-                    {...register('companyName')}
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Input
-                    label="Work Email"
-                    type="email"
-                    required
-                    disabled={isSubmitting}
-                    error={errors.email?.message}
-                    {...register('email')}
-                  />
-                  <Input
-                    label="Phone Number"
-                    type="tel"
-                    disabled={isSubmitting}
-                    error={errors.phone?.message}
-                    {...register('phone')}
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Input
-                    label="City / Region"
-                    disabled={isSubmitting}
-                    error={errors.city?.message}
-                    {...register('city')}
-                  />
-                  <Select
-                    label="Partnership Type"
-                    searchable={false}
-                    disabled={isSubmitting}
-                    error={errors.partnerType?.message}
-                    {...register('partnerType')}
-                  >
-                    <option value="reseller">Channel / Software Reseller</option>
-                    <option value="accountant_partner">CA / Accounting Practice</option>
-                    <option value="implementation">Implementation Consultant</option>
-                    <option value="technology">Technology / Integration Partner</option>
-                  </Select>
-                </div>
-
-                <Textarea
-                  label="How would you like to partner?"
-                  required
-                  rows={4}
-                  disabled={isSubmitting}
-                  error={errors.message?.message}
-                  {...register('message')}
-                />
-
-                <div className="flex justify-end pt-1">
-                  <Button type="submit" isLoading={isSubmitting}>
-                    Submit Enquiry
-                  </Button>
-                </div>
-              </form>
-            </Card>
-          </div>
-        </div>
-      </section>
-    </div>
+          <Textarea
+            label="What do you have in mind?"
+            required
+            rows={4}
+            disabled={isSubmitting}
+            error={errors.message?.message}
+            {...register('message')}
+          />
+          <Button type="submit" isLoading={isSubmitting}>
+            Send enquiry
+          </Button>
+        </form>
+      </div>
+    </>
   );
 }

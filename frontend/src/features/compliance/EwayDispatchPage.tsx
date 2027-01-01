@@ -1,17 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, Plus, Truck } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
+import { Button, LinkButton } from '../../components/ui/Button';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { MoreFields } from '../../components/ui/MoreFields';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { Choice } from '../../components/ui/Tabs';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { SalesInvoice } from '../../types/api';
-import { formatCurrency, formatDate } from '../../utils/format';
+import { codeLabel, formatCurrency, formatDate } from '../../utils/format';
 import { INDIAN_STATES } from '../../utils/indianStates';
 
 interface EwayRow {
@@ -33,6 +36,7 @@ interface EwayRow {
   docType: string;
   customerName: string;
   grandTotal: string;
+  billStatus: string;
 }
 
 /** Files made before the export was corrected have no item list and are refused by the portal. */
@@ -59,6 +63,7 @@ export function EwayDispatchPage() {
     queryFn: () =>
       apiClient.get<{ items: EwayRow[]; eligibleDocs: SalesInvoice[] }>('/compliance/eway-bills'),
   });
+  const chosenDoc = ewayQ.data?.eligibleDocs.find((d) => d.id === salesInvoiceId);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -74,13 +79,13 @@ export function EwayDispatchPage() {
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['eway-bills'] });
-      showToast('success', 'E-way bill file ready', 'Download the JSON and upload it on ewaybillgst.gov.in.');
+      showToast('success', 'The file is ready', 'Get it from the list and upload it on ewaybillgst.gov.in.');
       setModalOpen(false);
       setSalesInvoiceId('');
       setToPincode('');
       setToState('');
     },
-    onError: (e) => showToast('error', 'E-way bill not created', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'The file was not made', apiErrorMessage(e)),
   });
 
   const downloadEwbJson = (row: EwayRow) => {
@@ -93,140 +98,224 @@ export function EwayDispatchPage() {
     URL.revokeObjectURL(url);
   };
 
+  const columns: ColumnDef<EwayRow>[] = [
+    {
+      key: 'customerName',
+      header: 'Going to',
+      render: (r) => (
+        <>
+          <Link to={`/sales/invoices/${r.eway.salesInvoiceId}`} className="font-semibold text-brand hover:underline">
+            {r.customerName}
+          </Link>
+          <span className="block text-ink-secondary">
+            {r.invoiceNumber}, {formatCurrency(r.grandTotal, currency)}
+          </span>
+        </>
+      ),
+    },
+    {
+      key: 'transportMode',
+      header: 'Travels by',
+      render: (r) => (
+        <>
+          {codeLabel(r.eway.transportMode)}, {r.eway.distanceKm} km
+          {r.eway.vehicleNumber && <span className="block text-ink-secondary">{r.eway.vehicleNumber}</span>}
+        </>
+      ),
+    },
+    {
+      key: 'transporterName',
+      header: 'Transporter',
+      render: (r) => r.eway.transporterName || r.eway.transporterId || 'Own vehicle',
+    },
+    {
+      key: 'validUntil',
+      header: 'Valid until',
+      render: (r) =>
+        r.eway.ewayBillNumber && r.eway.validUntil ? `About ${formatDate(r.eway.validUntil)}` : 'After the number is saved',
+    },
+    {
+      key: 'ewayBillNumber',
+      header: 'E-way bill no.',
+      render: (r) => r.eway.ewayBillNumber || <span className="text-ink-secondary">Not saved yet</span>,
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (r) =>
+        r.billStatus === 'cancelled' ? (
+          <span className="text-ink-secondary">Bill cancelled. Cancel it on the portal too.</span>
+        ) : isUploadable(r) ? (
+          <RowActions>
+            <Button
+              size="sm"
+              variant="secondary"
+              aria-label={`Get the file for ${r.invoiceNumber}`}
+              onClick={() => downloadEwbJson(r)}
+            >
+              Get the file
+            </Button>
+            <LinkButton
+              size="sm"
+              variant="ghost"
+              to={`/sales/invoices/${r.eway.salesInvoiceId}`}
+              aria-label={`${r.eway.ewayBillNumber ? 'Change' : 'Save'} the number of ${r.invoiceNumber}`}
+            >
+              {r.eway.ewayBillNumber ? 'Change number' : 'Save number'}
+            </LinkButton>
+          </RowActions>
+        ) : (
+          <span className="text-ink-secondary">Old file. Please make it again.</span>
+        ),
+    },
+  ];
+
   return (
     <div className="space-y-5">
       <PageHeader
-        title="E-Way Dispatch"
-        subtitle="Make the JSON file for ewaybillgst.gov.in from a finalized invoice or dispatch challan, then save the number the portal returns"
+        title="E-way bills"
+        subtitle="Make the file for ewaybillgst.gov.in from a bill or a challan, then save the number the portal gives you."
         actions={
           hasPermission('invoices:edit', 'delivery_challans:edit') && (
             <Button onClick={() => setModalOpen(true)}>
               <Plus className="h-4 w-4" />
-              New E-Way Bill
+              New e-way bill
             </Button>
           )
         }
       />
 
-      <Card className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="bg-surface-subtle border-b border-line text-left">
-            <tr>
-              <th className="px-4 py-3 font-medium">EWB No.</th>
-              <th className="px-4 py-3 font-medium">Document #</th>
-              <th className="px-4 py-3 font-medium">Consignee</th>
-              <th className="px-4 py-3 font-medium">Transporter / Vehicle</th>
-              <th className="px-4 py-3 font-medium">Mode &amp; Dist</th>
-              <th className="px-4 py-3 font-medium">Valid Until</th>
-              <th className="px-4 py-3 font-medium">Status</th>
-              <th className="px-4 py-3 font-medium text-right">NIC JSON</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {(ewayQ.data?.items ?? []).map((r) => (
-              <tr key={r.eway.id}>
-                <td className="px-4 py-3 text-xs">
-                  {isUploadable(r) && r.eway.ewayBillNumber && (
-                    <div className="font-mono font-semibold text-ink">{r.eway.ewayBillNumber}</div>
-                  )}
-                  {isUploadable(r) && (
-                    <Link to={`/sales/invoices/${r.eway.salesInvoiceId}`} className="text-brand hover:underline">
-                      {r.eway.ewayBillNumber ? 'Change' : 'Add number from portal'}
-                    </Link>
-                  )}
-                </td>
-                <td className="px-4 py-3">
-                  <div className="font-medium">{r.invoiceNumber}</div>
-                  <div className="text-xs text-ink-secondary">{formatCurrency(r.grandTotal, currency)}</div>
-                </td>
-                <td className="px-4 py-3">{r.customerName}</td>
-                <td className="px-4 py-3 text-xs">
-                  <div>{r.eway.transporterName || 'Self / Direct'}</div>
-                  <div className="text-ink-secondary font-mono">{r.eway.vehicleNumber || '-'}</div>
-                </td>
-                <td className="px-4 py-3 text-xs uppercase">{r.eway.transportMode} · {r.eway.distanceKm} km</td>
-                <td className="px-4 py-3">{r.eway.validUntil ? formatDate(r.eway.validUntil) : '-'}</td>
-                <td className="px-4 py-3"><StatusBadge status={r.eway.status} /></td>
-                <td className="px-4 py-3 text-right">
-                  {isUploadable(r) ? (
-                    <Button size="sm" variant="secondary" onClick={() => downloadEwbJson(r)}>
-                      <Download className="h-3.5 w-3.5" />
-                      NIC JSON
-                    </Button>
-                  ) : (
-                    <span className="text-xs text-ink-secondary">Old format, create it again</span>
-                  )}
-                </td>
-              </tr>
-            ))}
-            {(ewayQ.data?.items ?? []).length === 0 && (
-              <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-ink-secondary">
-                  No e-way bills yet. Click "New E-Way Bill" for any finalized invoice or challan.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </Card>
+      <DataTable
+        columns={columns}
+        data={ewayQ.data?.items ?? []}
+        rowKey={(r) => r.eway.id}
+        isLoading={ewayQ.isLoading}
+        error={ewayQ.isError ? apiErrorMessage(ewayQ.error) : null}
+        emptyTitle="No e-way bills yet"
+        emptyMessage="Make one before goods leave, from any finished bill or challan."
+      />
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="New E-Way Bill">
-        <div className="space-y-3">
-          <Select label="Sales Invoice / Dispatch Challan" value={salesInvoiceId} onChange={(e) => setSalesInvoiceId(e.target.value)}>
-            <option value="">Select Document...</option>
+      <Slip
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title="New e-way bill"
+        hint="This makes the file. You upload it on the e-way bill portal."
+        facts={[
+          { label: 'Bill or challan', value: chosenDoc?.invoiceNumber },
+          { label: 'Customer', value: chosenDoc?.customerNameSnapshot },
+          { label: 'Distance', value: distanceKm && `${distanceKm} km` },
+          { label: 'Vehicle no.', value: vehicleNumber },
+        ]}
+      >
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            createMutation.mutate();
+          }}
+        >
+          <Select
+            label="For which bill or challan?"
+            required
+            value={salesInvoiceId}
+            onChange={(e) => setSalesInvoiceId(e.target.value)}
+          >
+            <option value="">Choose a bill or challan</option>
             {(ewayQ.data?.eligibleDocs ?? []).map((d) => (
               <option key={d.id} value={d.id}>
-                {d.invoiceNumber} · {d.customerNameSnapshot} ({formatCurrency(d.grandTotal, currency)})
+                {d.customerNameSnapshot}, {d.invoiceNumber} ({formatCurrency(d.grandTotal, currency)})
               </option>
             ))}
           </Select>
-          <div className="grid grid-cols-2 gap-3">
-            <Input
-              label="Delivery Pincode"
-              inputMode="numeric"
-              maxLength={6}
-              description="Leave blank to use the saved pincode of the buyer"
-              value={toPincode}
-              onChange={(e) => setToPincode(e.target.value.replace(/\D/g, ''))}
+
+          <div>
+            <p className="mb-1 text-sm font-medium text-ink">How do the goods travel?</p>
+            <Choice
+              label="How do the goods travel?"
+              options={[
+                { id: 'road', label: 'Road' },
+                { id: 'rail', label: 'Rail' },
+                { id: 'air', label: 'Air' },
+                { id: 'ship', label: 'Ship' },
+              ]}
+              value={transportMode}
+              onChange={(mode) => {
+                setTransportMode(mode);
+                if (mode !== 'road') setVehicleNumber('');
+              }}
             />
-            <Select label="Delivery State" value={toState} onChange={(e) => setToState(e.target.value)}>
-              <option value="">Same as buyer</option>
-              {INDIAN_STATES.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
-            </Select>
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <Input label="Transporter Name" value={transporterName} onChange={(e) => setTransporterName(e.target.value)} />
-            <Input label="Transporter ID / GSTIN" maxLength={15} placeholder="15 characters" value={transporterId} onChange={(e) => setTransporterId(e.target.value.toUpperCase())} />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Distance in km"
+              type="number"
+              min="1"
+              required
+              value={distanceKm}
+              onChange={(e) => setDistanceKm(e.target.value)}
+            />
+            <Input
+              label="Vehicle no."
+              placeholder="KA01AB1234"
+              disabled={transportMode !== 'road'}
+              description={transportMode === 'road' ? undefined : 'Only for goods that go by road'}
+              value={vehicleNumber}
+              onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
+            />
+            <Input
+              label="Transporter's name (optional)"
+              value={transporterName}
+              onChange={(e) => setTransporterName(e.target.value)}
+            />
+            <Input
+              label="Transporter ID"
+              maxLength={15}
+              description="15 characters, or their GSTIN"
+              value={transporterId}
+              onChange={(e) => setTransporterId(e.target.value.toUpperCase())}
+            />
           </div>
-          <div className="grid grid-cols-3 gap-3">
-            <Input label="Vehicle Number" placeholder="KA01AB1234" disabled={transportMode !== 'road'} value={vehicleNumber} onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())} />
-            <Input label="Distance (km)" type="number" min="1" value={distanceKm} onChange={(e) => setDistanceKm(e.target.value)} />
-            <Select label="Transport Mode" value={transportMode} onChange={(e) => {
-              setTransportMode(e.target.value as 'road' | 'rail' | 'air' | 'ship');
-              if (e.target.value !== 'road') setVehicleNumber('');
-            }}>
-              <option value="road">Road</option>
-              <option value="rail">Rail</option>
-              <option value="air">Air</option>
-              <option value="ship">Ship</option>
-            </Select>
-          </div>
-          <p className="text-xs text-ink-secondary">
-            Enter a vehicle number, or a transporter ID if the transporter will add the vehicle.
+          <p className="text-sm text-ink-secondary">
+            Fill in the vehicle no., or the transporter ID if the transporter will add the vehicle later.
           </p>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button disabled={!salesInvoiceId || !distanceKm || !(vehicleNumber || transporterId)} isLoading={createMutation.isPending} onClick={() => createMutation.mutate()}>
-              <Truck className="h-4 w-4" />
-              Create NIC JSON
+
+          <MoreFields label="Delivering to another place?">
+            <p className="text-sm text-ink-secondary">Leave these empty to use the customer&apos;s own address.</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input
+                label="PIN code"
+                inputMode="numeric"
+                maxLength={6}
+                value={toPincode}
+                onChange={(e) => setToPincode(e.target.value.replace(/\D/g, ''))}
+              />
+              <Select label="State" value={toState} onChange={(e) => setToState(e.target.value)}>
+                <option value="">Same as the customer</option>
+                {INDIAN_STATES.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </MoreFields>
+
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
+              Cancel
             </Button>
-          </div>
-        </div>
-      </Modal>
+            <Button
+              type="submit"
+              disabled={!salesInvoiceId || !distanceKm || !(vehicleNumber || transporterId)}
+              isLoading={createMutation.isPending}
+            >
+              Make the file
+            </Button>
+          </SlipFooter>
+        </form>
+      </Slip>
     </div>
   );
 }

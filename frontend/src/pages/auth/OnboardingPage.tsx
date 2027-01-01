@@ -11,7 +11,8 @@ import { AuthLayout } from '../../layouts/AuthLayout';
 import { queryKeys } from '../../lib/queryKeys';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
+import { apiClient, apiErrorMessage, setApiOrganizationId } from '../../services/apiClient';
+import { BUSINESS_TYPES } from '../../utils/businessTypes';
 
 const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
 /** Name the server gives an account created by its first OTP sign-in. */
@@ -66,18 +67,19 @@ export function OnboardingPage() {
 
   const onSubmit = async (values: SetupForm) => {
     try {
-      await apiClient.post('/auth/onboarding/complete', {
+      const created = await apiClient.post<{ organization: { id: string } }>('/auth/onboarding/complete', {
         ...values,
         ...(sharedIds.length > 0 ? { sharedInventoryIds: sharedIds } : {}),
       });
       // The new business becomes the active one: nothing cached for the previous one may remain
       qc.clear();
+      setApiOrganizationId(created.organization.id);
       await refreshSession();
       showToast('success', 'Your business is ready');
       navigate('/dashboard', { replace: true });
     } catch (err) {
       setError('root', {
-        message: apiErrorMessage(err) ?? 'Unable to create the business. Please try again.',
+        message: apiErrorMessage(err) ?? 'We could not create the business. Please try again.',
       });
     }
   };
@@ -85,48 +87,48 @@ export function OnboardingPage() {
   return (
     <AuthLayout
       title={isAdditional ? 'Add another business' : 'Set up your business'}
-      subtitle="One quick step. Address, logo and invoice settings can be added later."
+      subtitle="Only the name is needed now. You can add the rest later."
     >
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
         {errors.root?.message && (
           <div
             role="alert"
-            className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-xs text-status-errorText"
+            className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-sm text-status-errorText"
           >
             {errors.root.message}
           </div>
         )}
         <Input
-          label="Business Name"
+          label="Business name"
           required
           autoFocus
-          placeholder="Sharma Trading Co."
+          placeholder="Rao Hardware"
           error={errors.businessName?.message}
           {...register('businessName')}
         />
-        <Select label="Business Type" required {...register('businessType')}>
-          <option value="retail">Retail Store</option>
-          <option value="wholesale">Wholesale / Distribution</option>
-          <option value="manufacturing">Manufacturing</option>
-          <option value="services">Services</option>
-          <option value="general_trade">General Trade</option>
+        <Select label="What kind of business is it?" required {...register('businessType')}>
+          {BUSINESS_TYPES.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.label}
+            </option>
+          ))}
         </Select>
         <Input
-          label="GSTIN (Optional)"
+          label="GSTIN (if you have one)"
           placeholder="29ABCDE1234F1Z5"
           maxLength={15}
           className="uppercase placeholder:normal-case"
-          description="Turns on GST billing and sets your state automatically"
+          description="Turns on GST and fills in your state"
           error={errors.gstin?.message}
           {...register('gstin')}
         />
         {!isAdditional && (
-          <Input label="Your Name (Optional)" autoComplete="name" {...register('ownerFullName')} />
+          <Input label="Your name (optional)" autoComplete="name" {...register('ownerFullName')} />
         )}
 
         {ownerInventories.length > 0 && (
           <fieldset>
-            <legend className="text-[13px] font-medium text-ink mb-1.5">Share existing warehouses (Optional)</legend>
+            <legend className="text-sm font-medium text-ink mb-1.5">Share a warehouse you already have (optional)</legend>
             <div className="divide-y divide-line border border-line rounded-md">
               {ownerInventories.map((inv) => (
                 <label key={inv.id} className="flex items-center gap-2.5 px-3 py-2.5 text-sm cursor-pointer">
@@ -149,17 +151,17 @@ export function OnboardingPage() {
         )}
 
         <Button type="submit" className="w-full h-11" isLoading={isSubmitting}>
-          Create Business
+          Create business
         </Button>
         {isAdditional ? (
-          <Link to="/dashboard" className="block text-center text-xs font-medium text-ink-secondary hover:text-ink">
-            Back to workspace
+          <Link to="/dashboard" className="block text-center text-sm font-semibold text-brand hover:underline">
+            Go back
           </Link>
         ) : (
           <button
             type="button"
             onClick={() => void logout().finally(() => navigate('/login'))}
-            className="block mx-auto text-xs font-medium text-ink-secondary hover:text-ink"
+            className="block mx-auto text-sm font-semibold text-brand hover:underline"
           >
             Use a different number
           </button>

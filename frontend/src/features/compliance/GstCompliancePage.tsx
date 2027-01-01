@@ -1,18 +1,59 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { IndianRupee, Receipt, TrendingUp, Upload } from 'lucide-react';
 import { useState } from 'react';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatCard } from '../../components/ui/Card';
+import { PageHeader, Sheet, Totals } from '../../components/ui/Card';
+import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
+import { LoadError } from '../../components/ui/LoadError';
+import { ConfirmDialog } from '../../components/ui/Modal';
 import { Textarea } from '../../components/ui/Textarea';
+import { Choice, Tabs } from '../../components/ui/Tabs';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import { formatCurrency, formatDate, todayIso } from '../../utils/format';
+import { readGstrRows } from './gstrRows';
 
+interface PortalRow {
+  id: string;
+  supplierGstin: string;
+  supplierName: string | null;
+  invoiceNumber: string;
+  invoiceDate: string;
+  taxableAmount: string;
+  totalTax: string;
+  invoiceTotal: string;
+  matchStatus: string;
+}
+
+interface BooksRow {
+  id: string;
+  supplierGstin: string;
+  supplierName: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  totalTax: string;
+  invoiceTotal: string;
+  matchStatus: 'missing_in_portal';
+}
+
+const SAMPLE_ROWS = `GSTIN of supplier,Trade/Legal name,Invoice number,Invoice Date,Invoice Value,Taxable Value,Integrated Tax,Central Tax,State/UT Tax
+27ABCDE1234F1Z5,Sample Supplier,INV-101,05/12/2026,11800,10000,0,900,900`;
+
+const monthName = (period: string) =>
+  new Date(`${period}-01T00:00:00Z`).toLocaleDateString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+function MatchBadge({ status }: { status: string }) {
+  if (status === 'matched') return <Badge variant="success">Matches</Badge>;
+  if (status === 'mismatch') return <Badge variant="warning">Amounts differ</Badge>;
+  if (status === 'missing_in_portal') return <Badge variant="danger">Not on the portal</Badge>;
+  return <Badge variant="neutral">Not in your purchases</Badge>;
+}
+
+/** GST collected and paid in a month, and which purchases are missing on the GST portal. */
 export function GstCompliancePage() {
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
@@ -20,11 +61,9 @@ export function GstCompliancePage() {
   const [tab, setTab] = useState<'overview' | '2a' | '2b' | 'itc'>('overview');
   const [period, setPeriod] = useState(todayIso().slice(0, 7));
   const [itcReturnType, setItcReturnType] = useState<'2A' | '2B'>('2B');
-  const [rawImport, setRawImport] = useState(
-    'supplierGstin,supplierName,invoiceNumber,invoiceDate,taxableAmount,totalTax,invoiceTotal\n29ABCDE1234F1Z5,Sample Supplier,INV-101,' +
-      todayIso() +
-      ',10000,1800,11800',
-  );
+  const [rawImport, setRawImport] = useState('');
+  const [clearing, setClearing] = useState(false);
+  const canAdd = hasPermission('purchase_bills:create');
 
   const overviewQ = useQuery({
     queryKey: ['gst-overview', period, activeOrg?.organizationId],
@@ -32,7 +71,7 @@ export function GstCompliancePage() {
       apiClient.get<{
         filingPeriod: string;
         outputTax: { taxableSales: string; cgst: string; sgst: string; igst: string; totalOutputTax: string };
-        inputTaxCredit: { taxablePurchases: string; totalItc: string };
+        inputTaxCredit: { taxablePurchases: string; onExpenses: string; totalItc: string };
         netGstPayable: string;
       }>(`/compliance/gst-overview?month=${period}`),
   });
@@ -41,255 +80,225 @@ export function GstCompliancePage() {
   const portalQ = useQuery({
     queryKey: ['gstr-portal', portalType, period, activeOrg?.organizationId],
     queryFn: () =>
-      apiClient.get<{
-        portalRecords: Array<{
-          id: string;
-          supplierGstin: string;
-          supplierName: string | null;
-          invoiceNumber: string;
-          invoiceDate: string;
-          taxableAmount: string;
-          totalTax: string;
-          invoiceTotal: string;
-          matchStatus: string;
-        }>;
-        missingInPortal: Array<{
-          id: string;
-          supplierGstin: string;
-          supplierName: string;
-          invoiceNumber: string;
-          invoiceDate: string;
-          totalTax: string;
-          invoiceTotal: string;
-          matchStatus: 'missing_in_portal';
-        }>;
-      }>(`/compliance/gstr-portal?returnType=${portalType}&period=${period}`),
+      apiClient.get<{ portalRecords: PortalRow[]; missingInPortal: BooksRow[] }>(
+        `/compliance/gstr-portal?returnType=${portalType}&period=${period}`,
+      ),
     enabled: tab !== 'overview',
   });
 
   const importMutation = useMutation({
-    mutationFn: () => {
-      let records: Array<Record<string, unknown>> = [];
-      const trimmed = rawImport.trim();
-      if (trimmed.startsWith('[')) {
-        records = JSON.parse(trimmed) as Array<Record<string, unknown>>;
-      } else {
-        const lines = trimmed.split(/\r?\n/).filter(Boolean);
-        const headers = lines[0].split(',').map((h) => h.trim());
-        records = lines.slice(1).map((line) => {
-          const cols = line.split(',').map((c) => c.trim());
-          const obj: Record<string, unknown> = {};
-          headers.forEach((h, i) => {
-            obj[h] = cols[i] ?? '';
-          });
-          return obj;
-        });
-      }
-      return apiClient.post<{ importedCount: number }>('/compliance/gstr-portal/import', {
-        returnType: tab === '2a' ? '2A' : '2B',
+    mutationFn: async () =>
+      apiClient.post<{ importedCount: number; replacedCount: number }>('/compliance/gstr-portal/import', {
+        returnType: portalType,
         filingPeriod: period,
-        records: records.map((r) => ({
-          supplierGstin: String(r.supplierGstin || ''),
-          supplierName: r.supplierName ? String(r.supplierName) : undefined,
-          invoiceNumber: String(r.invoiceNumber || ''),
-          invoiceDate: String(r.invoiceDate || todayIso()),
-          taxableAmount: Number(r.taxableAmount || 0),
-          totalTax: Number(r.totalTax || 0),
-          invoiceTotal: Number(r.invoiceTotal || 0),
-        })),
-      });
-    },
+        records: readGstrRows(rawImport),
+      }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['gstr-portal'] });
-      showToast('success', `Imported ${res.importedCount} GSTR-${tab.toUpperCase()} rows`);
+      setRawImport('');
+      showToast(
+        'success',
+        `${res.importedCount} ${res.importedCount === 1 ? 'bill' : 'bills'} added and matched`,
+        res.replacedCount > 0 ? `${res.replacedCount} of them were here already and are replaced.` : undefined,
+      );
     },
-    onError: (e) => showToast('error', 'Import failed', apiErrorMessage(e) ?? 'Invalid CSV or JSON format'),
+    onError: (e) => showToast('error', 'The rows were not added', apiErrorMessage(e)),
   });
 
-  const renderMatchBadge = (status: string) => {
-    if (status === 'matched') return <Badge variant="success">Matched</Badge>;
-    if (status === 'mismatch') return <Badge variant="warning">Mismatch</Badge>;
-    if (status === 'missing_in_portal') return <Badge variant="danger">Missing in Portal</Badge>;
-    return <Badge variant="neutral">Missing in Books</Badge>;
-  };
+  const clearMutation = useMutation({
+    mutationFn: () => apiClient.delete(`/compliance/gstr-portal?returnType=${portalType}&period=${period}`),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['gstr-portal'] });
+      setClearing(false);
+      showToast('success', 'The rows of this month are gone');
+    },
+    onError: (e) => showToast('error', 'The rows were not removed', apiErrorMessage(e)),
+  });
+
+  const money = (amount: string | number) => formatCurrency(amount, currency);
+  const net = Number(overviewQ.data?.netGstPayable ?? 0);
+
+  const portalColumns: ColumnDef<PortalRow>[] = [
+    {
+      key: 'supplierName',
+      header: 'Supplier',
+      render: (r) => (
+        <>
+          <span className="font-semibold">{r.supplierName || 'No name given'}</span>
+          <span className="block text-ink-secondary">{r.supplierGstin}</span>
+        </>
+      ),
+    },
+    { key: 'invoiceNumber', header: 'Bill no.', render: (r) => r.invoiceNumber },
+    { key: 'invoiceDate', header: 'Date', render: (r) => formatDate(r.invoiceDate) },
+    { key: 'taxableAmount', header: 'Before GST', align: 'right', render: (r) => money(r.taxableAmount) },
+    { key: 'totalTax', header: 'GST', align: 'right', render: (r) => money(r.totalTax) },
+    { key: 'matchStatus', header: 'Match', render: (r) => <MatchBadge status={r.matchStatus} /> },
+  ];
+
+  const matchColumns: ColumnDef<PortalRow | BooksRow>[] = [
+    {
+      key: 'supplierName',
+      header: 'Supplier',
+      render: (r) => (
+        <>
+          <span className="font-semibold">{r.supplierName || 'No name given'}</span>
+          <span className="block text-ink-secondary">{r.supplierGstin}</span>
+        </>
+      ),
+    },
+    { key: 'invoiceNumber', header: 'Bill no.', render: (r) => r.invoiceNumber },
+    { key: 'invoiceDate', header: 'Date', render: (r) => formatDate(r.invoiceDate) },
+    {
+      key: 'source',
+      header: 'Found in',
+      render: (r) => (r.matchStatus === 'missing_in_portal' ? 'Your purchases' : `GSTR-${itcReturnType}`),
+    },
+    { key: 'totalTax', header: 'GST', align: 'right', render: (r) => money(r.totalTax) },
+    { key: 'invoiceTotal', header: 'Total', align: 'right', render: (r) => money(r.invoiceTotal) },
+    { key: 'matchStatus', header: 'Match', render: (r) => <MatchBadge status={r.matchStatus} /> },
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="GST Compliance"
-        subtitle="Monthly Output GST vs Input Tax Credit, GSTR-2A/2B Portal Views, and ITC Reconciliation"
+        title="GST matching"
+        subtitle="GST you collected and paid in a month, and which of your purchases appear in GSTR-2A and 2B."
         actions={
           <div className="w-44">
-            <Input label="Filing Period" type="month" value={period} onChange={(e) => setPeriod(e.target.value)} />
+            <Input label="Month" type="month" value={period} max={todayIso().slice(0, 7)} onChange={(e) => e.target.value && setPeriod(e.target.value)} />
           </div>
         }
       />
 
-      <div className="flex flex-wrap gap-2 border-b border-line pb-2">
-        {(
-          [
-            { id: 'overview', label: 'GST Overview' },
-            { id: '2a', label: 'GSTR-2A View' },
-            { id: '2b', label: 'GSTR-2B View' },
-            { id: 'itc', label: 'ITC Match' },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`px-4 py-2 rounded-md text-sm font-medium ${
-              tab === t.id ? 'bg-brand text-white' : 'bg-surface border border-line text-ink'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <Tabs
+        label="GST views"
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { id: 'overview', label: monthName(period) },
+          { id: '2a', label: 'GSTR-2A' },
+          { id: '2b', label: 'GSTR-2B' },
+          { id: 'itc', label: 'Match with purchases' },
+        ]}
+      />
+
+      {tab === 'overview' && overviewQ.isError && <LoadError onRetry={() => void overviewQ.refetch()} />}
 
       {tab === 'overview' && overviewQ.data && (
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <StatCard
-              label="Monthly Output Tax (Sales)"
-              value={formatCurrency(overviewQ.data.outputTax.totalOutputTax, currency)}
-              subtext={`Taxable Sales: ${formatCurrency(overviewQ.data.outputTax.taxableSales, currency)}`}
-              icon={TrendingUp}
-            />
-            <StatCard
-              label="Input Tax Credit (Purchases)"
-              value={formatCurrency(overviewQ.data.inputTaxCredit.totalItc, currency)}
-              subtext={`Taxable Purchases: ${formatCurrency(overviewQ.data.inputTaxCredit.taxablePurchases, currency)}`}
-              icon={Receipt}
-            />
-            <StatCard
-              label="Net GST Payable / (Credit)"
-              value={formatCurrency(overviewQ.data.netGstPayable, currency)}
-              subtext={`CGST ${formatCurrency(overviewQ.data.outputTax.cgst, currency)} · SGST ${formatCurrency(overviewQ.data.outputTax.sgst, currency)} · IGST ${formatCurrency(overviewQ.data.outputTax.igst, currency)}`}
-              icon={IndianRupee}
-            />
-          </div>
-        </div>
+        <Totals
+          items={[
+            {
+              label: 'GST on your sales',
+              value: money(overviewQ.data.outputTax.totalOutputTax),
+              note: (
+                <>
+                  On sales of {money(overviewQ.data.outputTax.taxableSales)} before GST
+                  <span className="block">
+                    CGST {money(overviewQ.data.outputTax.cgst)}, SGST {money(overviewQ.data.outputTax.sgst)}, IGST{' '}
+                    {money(overviewQ.data.outputTax.igst)}
+                  </span>
+                </>
+              ),
+            },
+            {
+              label: 'GST you can claim back',
+              value: money(overviewQ.data.inputTaxCredit.totalItc),
+              note: `On purchases of ${money(overviewQ.data.inputTaxCredit.taxablePurchases)} before GST${
+                Number(overviewQ.data.inputTaxCredit.onExpenses) > 0
+                  ? `, and ${money(overviewQ.data.inputTaxCredit.onExpenses)} on expenses`
+                  : ''
+              }`,
+            },
+            {
+              label: net < 0 ? 'GST credit left over' : 'GST to pay',
+              value: money(Math.abs(net)),
+              note: 'GST on sales less the GST you can claim back. Returns are taken off both.',
+            },
+          ]}
+        />
       )}
 
       {(tab === '2a' || tab === '2b') && (
-        <div className="space-y-4">
-          <Card className="p-4 space-y-3">
-            <h3 className="text-sm font-semibold text-ink">
-              Import GSTR-{tab.toUpperCase()} Portal Data (CSV or JSON)
-            </h3>
-            <Textarea value={rawImport} onChange={(e) => setRawImport(e.target.value)} rows={4} />
-            <div className="flex justify-end">
-              <Button isLoading={importMutation.isPending} onClick={() => importMutation.mutate()}>
-                <Upload className="h-4 w-4" />
-                Upload &amp; Reconcile GSTR-{tab.toUpperCase()}
-              </Button>
-            </div>
-          </Card>
-
-          <Card className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-surface-subtle border-b border-line text-left">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Supplier GSTIN</th>
-                  <th className="px-4 py-3 font-medium">Supplier</th>
-                  <th className="px-4 py-3 font-medium">Invoice #</th>
-                  <th className="px-4 py-3 font-medium">Date</th>
-                  <th className="px-4 py-3 font-medium text-right">Taxable</th>
-                  <th className="px-4 py-3 font-medium text-right">ITC Tax</th>
-                  <th className="px-4 py-3 font-medium">Match Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {(portalQ.data?.portalRecords ?? []).map((r) => (
-                  <tr key={r.id}>
-                    <td className="px-4 py-3 font-mono text-xs">{r.supplierGstin}</td>
-                    <td className="px-4 py-3">{r.supplierName || '-'}</td>
-                    <td className="px-4 py-3 font-medium">{r.invoiceNumber}</td>
-                    <td className="px-4 py-3">{formatDate(r.invoiceDate)}</td>
-                    <td className="px-4 py-3 text-right">{formatCurrency(r.taxableAmount, currency)}</td>
-                    <td className="px-4 py-3 text-right font-semibold">{formatCurrency(r.totalTax, currency)}</td>
-                    <td className="px-4 py-3">{renderMatchBadge(r.matchStatus)}</td>
-                  </tr>
-                ))}
-                {(portalQ.data?.portalRecords ?? []).length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-ink-secondary">
-                      No GSTR-{tab.toUpperCase()} records imported for {period}.
-                    </td>
-                  </tr>
+        <>
+          {canAdd && (
+          <Sheet title={`Add rows from GSTR-${tab.toUpperCase()}`}>
+            <div className="p-4 space-y-3">
+              <p className="text-sm text-ink-secondary">
+                Download GSTR-{tab.toUpperCase()} of {monthName(period)} from the GST portal as Excel, open the sheet B2B, and
+                copy the rows with their headings.
+              </p>
+              <Textarea
+                label="Paste the rows here"
+                placeholder={SAMPLE_ROWS}
+                value={rawImport}
+                onChange={(e) => setRawImport(e.target.value)}
+                rows={5}
+              />
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  disabled={!rawImport.trim()}
+                  isLoading={importMutation.isPending}
+                  onClick={() => importMutation.mutate()}
+                >
+                  Add and match
+                </Button>
+                {(portalQ.data?.portalRecords.length ?? 0) > 0 && (
+                  <Button variant="ghost" onClick={() => setClearing(true)}>
+                    Remove the rows of this month
+                  </Button>
                 )}
-              </tbody>
-            </table>
-          </Card>
-        </div>
+              </div>
+            </div>
+          </Sheet>
+          )}
+
+          <DataTable
+            columns={portalColumns}
+            data={portalQ.data?.portalRecords ?? []}
+            rowKey={(r) => r.id}
+            isLoading={portalQ.isLoading}
+            error={portalQ.isError ? apiErrorMessage(portalQ.error) : null}
+            emptyTitle={`No GSTR-${tab.toUpperCase()} rows for this month`}
+            emptyMessage="Paste them in the box above, or pick another month."
+          />
+        </>
       )}
 
       {tab === 'itc' && (
-        <div className="space-y-4">
-          <div className="flex items-center gap-3">
-            <span className="text-sm text-ink-secondary">Compare Purchase Bills against:</span>
-            {(['2A', '2B'] as const).map((rt) => (
-              <button
-                key={rt}
-                type="button"
-                onClick={() => setItcReturnType(rt)}
-                className={`px-3 py-1.5 rounded border text-xs font-semibold ${
-                  itcReturnType === rt ? 'bg-brand text-white border-brand' : 'bg-surface border-line text-ink'
-                }`}
-              >
-                GSTR-{rt}
-              </button>
-            ))}
-          </div>
+        <>
+          <Choice
+            label="Match your purchases with"
+            className="w-64"
+            value={itcReturnType}
+            onChange={setItcReturnType}
+            options={[
+              { id: '2A', label: 'GSTR-2A' },
+              { id: '2B', label: 'GSTR-2B' },
+            ]}
+          />
 
-          <Card className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-surface-subtle border-b border-line text-left">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Source</th>
-                  <th className="px-4 py-3 font-medium">Supplier / GSTIN</th>
-                  <th className="px-4 py-3 font-medium">Invoice #</th>
-                  <th className="px-4 py-3 font-medium">Date</th>
-                  <th className="px-4 py-3 font-medium text-right">Tax Amount</th>
-                  <th className="px-4 py-3 font-medium text-right">Invoice Total</th>
-                  <th className="px-4 py-3 font-medium">ITC Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {(portalQ.data?.portalRecords ?? []).map((r) => (
-                  <tr key={`p-${r.id}`}>
-                    <td className="px-4 py-3 text-xs font-semibold">Portal ({itcReturnType})</td>
-                    <td className="px-4 py-3">
-                      <div>{r.supplierName || 'Portal Supplier'}</div>
-                      <div className="font-mono text-xs text-ink-secondary">{r.supplierGstin}</div>
-                    </td>
-                    <td className="px-4 py-3 font-medium">{r.invoiceNumber}</td>
-                    <td className="px-4 py-3">{formatDate(r.invoiceDate)}</td>
-                    <td className="px-4 py-3 text-right">{formatCurrency(r.totalTax, currency)}</td>
-                    <td className="px-4 py-3 text-right">{formatCurrency(r.invoiceTotal, currency)}</td>
-                    <td className="px-4 py-3">{renderMatchBadge(r.matchStatus)}</td>
-                  </tr>
-                ))}
-                {(portalQ.data?.missingInPortal ?? []).map((b) => (
-                  <tr key={`b-${b.id}`}>
-                    <td className="px-4 py-3 text-xs font-semibold">Books (Purchase)</td>
-                    <td className="px-4 py-3">
-                      <div>{b.supplierName}</div>
-                      <div className="font-mono text-xs text-ink-secondary">{b.supplierGstin}</div>
-                    </td>
-                    <td className="px-4 py-3 font-medium">{b.invoiceNumber}</td>
-                    <td className="px-4 py-3">{formatDate(b.invoiceDate)}</td>
-                    <td className="px-4 py-3 text-right">{formatCurrency(b.totalTax, currency)}</td>
-                    <td className="px-4 py-3 text-right">{formatCurrency(b.invoiceTotal, currency)}</td>
-                    <td className="px-4 py-3">{renderMatchBadge(b.matchStatus)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </Card>
-        </div>
+          <DataTable
+            columns={matchColumns}
+            data={[...(portalQ.data?.portalRecords ?? []), ...(portalQ.data?.missingInPortal ?? [])]}
+            rowKey={(r) => `${r.matchStatus === 'missing_in_portal' ? 'b' : 'p'}-${r.id}`}
+            isLoading={portalQ.isLoading}
+            error={portalQ.isError ? apiErrorMessage(portalQ.error) : null}
+            emptyTitle="Nothing to match this month"
+            emptyMessage="Add GSTR-2A or 2B rows first, or pick another month."
+          />
+        </>
       )}
+
+      <ConfirmDialog
+        open={clearing}
+        onClose={() => setClearing(false)}
+        onConfirm={() => clearMutation.mutate()}
+        title={`Remove the GSTR-${portalType} rows of ${monthName(period)}?`}
+        message="Only the pasted rows go. Your purchases stay as they are, and you can paste the rows again."
+        confirmLabel="Remove rows"
+        isLoading={clearMutation.isPending}
+      />
     </div>
   );
 }

@@ -15,6 +15,8 @@ const createPaymentSchema = z.object({
   supplierId: z.string().uuid().optional(),
   salesInvoiceId: z.string().uuid().optional(),
   purchaseId: z.string().uuid().optional(),
+  creditNoteId: z.string().uuid().optional(),
+  debitNoteId: z.string().uuid().optional(),
   bankAccountId: z.string().uuid().nullable().optional(),
   paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   amount: z.coerce.number().positive(),
@@ -23,6 +25,10 @@ const createPaymentSchema = z.object({
   notes: z.string().trim().max(1000).optional(),
   idempotencyKey: z.string().trim().max(160).optional(),
 });
+
+const correctPaymentSchema = createPaymentSchema
+  .pick({ amount: true, paymentMethod: true, bankAccountId: true, referenceNumber: true, notes: true })
+  .extend({ paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) });
 
 const createTdsSchema = z.object({
   direction: z.enum(['receivable', 'payable']).default('receivable'),
@@ -39,15 +45,21 @@ const createTdsSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 
+const useAdvanceSchema = z.object({
+  partyType: z.enum(['customer', 'supplier']),
+  billId: z.string().uuid(),
+});
+
 function canAccessPayments(
   req: Request,
   partyType: 'customer' | 'supplier',
-  action: 'view' | 'create',
+  action: 'view' | 'create' | 'delete',
 ): boolean {
   const code: PermissionCode = `${partyType === 'customer' ? 'payment_receipts' : 'payments_made'}:${action}`;
   return req.tenant!.isOwner || req.tenant!.permissions.has(code);
 }
 
+/** Routes for money in and out, correcting and undoing a payment, paid-ahead money and TDS. */
 export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new PaymentService(dbProvider);
@@ -61,6 +73,7 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
           .extend({
             partyType: z.enum(['customer', 'supplier']).optional(),
             direction: z.enum(['incoming', 'outgoing']).optional(),
+            partyId: z.string().uuid().optional(),
             paymentMethod: z.string().optional(),
             fromDate: z.string().optional(),
             toDate: z.string().optional(),
@@ -88,6 +101,12 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
         if (!canAccessPayments(req, req.body.partyType, 'create')) {
           throw new ForbiddenError('Insufficient permissions to record this payment');
         }
+        // Giving money back needs the same permission as the note it is given back for.
+        const noteCode: PermissionCode =
+          req.body.partyType === 'customer' ? 'credit_notes:create' : 'debit_notes:create';
+        if (req.body.isRefund && !req.tenant!.isOwner && !req.tenant!.permissions.has(noteCode)) {
+          throw new ForbiddenError('You may not give money back. Ask the owner or a manager');
+        }
         const headerIdem = req.headers['idempotency-key'];
         const idempotencyKey =
           req.body.idempotencyKey || (typeof headerIdem === 'string' ? headerIdem : undefined);
@@ -114,7 +133,14 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
         req.query.direction === 'payable' || req.query.direction === 'receivable'
           ? req.query.direction
           : undefined;
-      const items = await service.listTdsEntries(req.tenant!.organizationId, direction);
+      const allowed = (['receivable', 'payable'] as const).filter(
+        (d) =>
+          (!direction || d === direction) &&
+          canAccessPayments(req, d === 'receivable' ? 'customer' : 'supplier', 'view'),
+      );
+      const items = allowed.length
+        ? await service.listTdsEntries(req.tenant!.organizationId, allowed.length === 1 ? allowed[0] : undefined)
+        : [];
       res.json({ success: true, data: { items } });
     } catch (err) {
       next(err);
@@ -127,12 +153,132 @@ export function createPaymentRouter(dbProvider: DatabaseProvider): Router {
     validateBody(createTdsSchema),
     async (req: Request, res: Response, next) => {
       try {
+        const side = req.body.direction === 'payable' ? 'supplier' : 'customer';
+        if (!canAccessPayments(req, side, 'create')) {
+          throw new ForbiddenError('Insufficient permissions to record this TDS');
+        }
         const data = await service.createTdsEntry(
           req.tenant!.organizationId,
           req.auth!.userId,
           req.body,
         );
         res.status(201).json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.delete(
+    '/tds/:id',
+    requirePermission('payments_made:delete', 'payment_receipts:delete'),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { organizationId } = req.tenant!;
+        const id = String(req.params.id);
+        if (!canAccessPayments(req, await service.getSide(organizationId, 'tds_entries', id), 'delete')) {
+          throw new ForbiddenError('Insufficient permissions to remove this entry');
+        }
+        const data = await service.removeTdsEntry(organizationId, req.auth!.userId, id);
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/accounts',
+    requirePermission(
+      'payment_receipts:create',
+      'payments_made:create',
+      'expenses:create',
+      'invoices:create',
+      'pos:create',
+      'invoices:delete',
+      'purchase_bills:create',
+    ),
+    async (req: Request, res: Response, next) => {
+      try {
+        const data = await service.listAccountNames(req.tenant!.organizationId);
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/use-advance',
+    requirePermission('payment_receipts:create', 'payments_made:create'),
+    validateBody(useAdvanceSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { partyType, billId } = req.body as z.infer<typeof useAdvanceSchema>;
+        if (!canAccessPayments(req, partyType, 'create')) {
+          throw new ForbiddenError('Insufficient permissions to record this payment');
+        }
+        const data = await service.useAdvanceOnBill(
+          req.tenant!.organizationId,
+          req.auth!.userId,
+          partyType,
+          billId,
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/:id',
+    requirePermission('payment_receipts:view', 'payments_made:view'),
+    async (req: Request, res: Response, next) => {
+      try {
+        const data = await service.getPayment(req.tenant!.organizationId, String(req.params.id));
+        if (!canAccessPayments(req, data.partyType as 'customer' | 'supplier', 'view')) {
+          throw new ForbiddenError('Insufficient permissions to see this payment');
+        }
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // Changing money that was saved needs the same permission as taking it out.
+  router.put(
+    '/:id',
+    requirePermission('payment_receipts:delete', 'payments_made:delete'),
+    validateBody(correctPaymentSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { organizationId } = req.tenant!;
+        const id = String(req.params.id);
+        if (!canAccessPayments(req, await service.getSide(organizationId, 'payments', id), 'delete')) {
+          throw new ForbiddenError('Insufficient permissions to change this payment');
+        }
+        const data = await service.correctPayment(organizationId, req.auth!.userId, id, req.body);
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/:id/undo',
+    requirePermission('payment_receipts:delete', 'payments_made:delete'),
+    async (req: Request, res: Response, next) => {
+      try {
+        const { organizationId } = req.tenant!;
+        const id = String(req.params.id);
+        if (!canAccessPayments(req, await service.getSide(organizationId, 'payments', id), 'delete')) {
+          throw new ForbiddenError('Insufficient permissions to undo this payment');
+        }
+        const data = await service.undoPayment(organizationId, req.auth!.userId, id);
+        res.json({ success: true, data });
       } catch (err) {
         next(err);
       }

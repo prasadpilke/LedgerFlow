@@ -70,6 +70,10 @@ export interface AppDependencies {
   notificationProvider: NotificationProvider;
 }
 
+/**
+ * Puts the Express app together: security headers, CORS, login, then one router per module. Tests build the same
+ * app with their own database.
+ */
 export function createApp(deps: AppDependencies): Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -266,7 +270,7 @@ export function createApp(deps: AppDependencies): Express {
     '/organizations',
     authenticate,
     requireBusinessContext,
-    createOrganizationRouter(deps.dbProvider, deps.storageProvider),
+    createOrganizationRouter(deps.dbProvider),
   );
   v1.use('/business-images', authenticate, requireBusinessContext, createBusinessImageRouter(deps.dbProvider));
   v1.use('/products', authenticate, requireBusinessContext, createProductRouter(deps.dbProvider, deps.storageProvider));

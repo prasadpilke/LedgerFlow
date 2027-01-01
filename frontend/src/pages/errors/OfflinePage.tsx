@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Button } from '../../components/ui/Button';
 import { ErrorPageTemplate } from './ErrorPageTemplate';
 
+/** What to do without a connection. */
 export function OfflinePage() {
   const navigate = useNavigate();
 
@@ -17,10 +18,10 @@ export function OfflinePage() {
   return (
     <ErrorPageTemplate
       code="Offline"
-      title="No Internet Connection"
-      description="Your device appears to be offline. Reconnect to a network and retry to sync with your business workspace."
+      title="You have no internet"
+      description="Connect to Wi-Fi or mobile data, then try again."
       icon={WifiOff}
-      actions={<Button onClick={handleRetry}>Retry Connection</Button>}
+      actions={<Button onClick={handleRetry}>Try again</Button>}
     />
   );
 }

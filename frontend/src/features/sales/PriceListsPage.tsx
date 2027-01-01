@@ -1,21 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Edit2, Plus, Tag, Trash2 } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { QuickAddCustomerModal, QuickAddProductModal } from '../../components/quick-add';
-import { Badge } from '../../components/ui/Badge';
+import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { Line, LineField, Lines } from '../../components/ui/Lines';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Product } from '../../types/api';
+import type { Customer, Product } from '../../types/api';
 import { formatSellingPrice } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
-import { quantityInputProps } from '../../utils/unitPrecision';
 
 interface PriceListSummary {
   id: string;
@@ -26,7 +26,8 @@ interface PriceListSummary {
   itemCount: number;
 }
 
-interface PriceListDetail extends PriceListSummary {
+interface PriceListDetail {
+  priceList: PriceListSummary;
   items: Array<{
     id: string;
     productId: string;
@@ -41,10 +42,13 @@ interface PriceListDetail extends PriceListSummary {
 
 interface RuleDraft {
   productId: string;
-  minQuantity: string;
   customPrice: string;
+  /** No bill uses these two yet, so the form keeps what is saved without showing it. */
+  minQuantity: string;
   discountPercent: string;
 }
+
+const EMPTY_RULE: RuleDraft = { productId: '', customPrice: '', minQuantity: '1', discountPercent: '0' };
 
 export function PriceListsPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -58,9 +62,7 @@ export function PriceListsPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [customerId, setCustomerId] = useState('');
-  const [rules, setRules] = useState<RuleDraft[]>([
-    { productId: '', minQuantity: '1', customPrice: '', discountPercent: '0' },
-  ]);
+  const [rules, setRules] = useState<RuleDraft[]>([EMPTY_RULE]);
   const [custQuickOpen, setCustQuickOpen] = useState(false);
   const [custInitialName, setCustInitialName] = useState('');
   const [prodQuickOpen, setProdQuickOpen] = useState(false);
@@ -77,26 +79,35 @@ export function PriceListsPage() {
   const customersQ = useQuery({
     queryKey: ['customers-lookup-pl'],
     enabled: modalOpen,
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
+    queryFn: () => apiClient.getAll<Customer>('/customers?status=active'),
   });
 
   const productsQ = useQuery({
     queryKey: ['products-lookup-pl'],
     enabled: modalOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
+    queryFn: () => apiClient.getAll<Product>('/products?status=active'),
+  });
+
+  const switchMutation = useMutation({
+    mutationFn: (p: PriceListSummary) => apiClient.put(`/price-lists/${p.id}`, { isActive: !p.isActive }),
+    onSuccess: (_, p) => {
+      qc.invalidateQueries({ queryKey: ['price-lists'] });
+      showToast('success', p.isActive ? 'Switched off. Usual prices count again' : 'Switched on');
+    },
+    onError: (err) => showToast('error', 'The price list was not changed', apiErrorMessage(err)),
   });
 
   const saveMutation = useMutation({
     mutationFn: () => {
       const payload = {
         name,
-        customerId: customerId || null,
+        customerId,
         items: rules
           .filter((r) => r.productId)
           .map((r) => ({
             productId: r.productId,
             minQuantity: Number(r.minQuantity || 1),
-            customPrice: r.customPrice ? Number(r.customPrice) : null,
+            customPrice: Number(r.customPrice),
             discountPercent: Number(r.discountPercent || 0),
           })),
       };
@@ -107,10 +118,10 @@ export function PriceListsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['price-lists'] });
       setModalOpen(false);
-      showToast('success', editingId ? 'Price list updated' : 'Price list created');
+      showToast('success', 'Price list saved');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', apiErrorMessage(err));
+      showToast('error', 'The price list was not saved', apiErrorMessage(err));
     },
   });
 
@@ -118,7 +129,7 @@ export function PriceListsPage() {
     setEditingId(null);
     setName('');
     setCustomerId('');
-    setRules([{ productId: '', minQuantity: '1', customPrice: '', discountPercent: '0' }]);
+    setRules([EMPTY_RULE]);
     setModalOpen(true);
   };
 
@@ -126,8 +137,8 @@ export function PriceListsPage() {
     try {
       const detail = await apiClient.get<PriceListDetail>(`/price-lists/${id}`);
       setEditingId(id);
-      setName(detail.name);
-      setCustomerId(detail.customerId ?? '');
+      setName(detail.priceList.name);
+      setCustomerId(detail.priceList.customerId ?? '');
       setRules(
         detail.items.length > 0
           ? detail.items.map((it) => ({
@@ -136,82 +147,92 @@ export function PriceListsPage() {
               customPrice: it.customPrice ?? '',
               discountPercent: it.discountPercent,
             }))
-          : [{ productId: '', minQuantity: '1', customPrice: '', discountPercent: '0' }],
+          : [EMPTY_RULE],
       );
       setModalOpen(true);
     } catch (err) {
-      showToast('error', 'Could not load price list', apiErrorMessage(err));
+      showToast('error', 'The price list did not open', apiErrorMessage(err));
     }
   };
 
   const columns: ColumnDef<PriceListSummary>[] = [
-    {
-      key: 'name',
-      header: 'Price List Name',
-      render: (p) => (
-        <div className="flex items-center gap-2">
-          <Tag className="w-4 h-4 text-brand" />
-          <span className="font-medium text-ink">{p.name}</span>
-        </div>
-      ),
-    },
+    { key: 'name', header: 'Price list', render: (p) => <span className="font-semibold">{p.name}</span> },
     {
       key: 'customerName',
-      header: 'Assigned Customer',
-      render: (p) => p.customerName || <span className="text-xs text-ink-muted">General / Unassigned</span>,
+      header: 'For',
+      render: (p) => p.customerName || <span className="text-ink-secondary">No customer, so it is not used</span>,
     },
-    { key: 'itemCount', header: 'Product Rules', align: 'right', render: (p) => String(p.itemCount) },
+    { key: 'itemCount', header: 'Products', align: 'right', render: (p) => String(p.itemCount) },
     {
       key: 'isActive',
       header: 'Status',
-      render: (p) => <Badge variant={p.isActive ? 'success' : 'neutral'}>{p.isActive ? 'Active' : 'Inactive'}</Badge>,
+      render: (p) => <StatusBadge status={p.isActive ? 'active' : 'inactive'} />,
     },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (p) =>
-        canManage ? (
-          <Button size="sm" variant="ghost" onClick={() => openEdit(p.id)}>
-            <Edit2 className="w-3.5 h-3.5 mr-1" />
-            Edit Rules
-          </Button>
-        ) : null,
+        canManage && (
+          <RowActions>
+            <Button size="sm" variant="ghost" aria-label={`Edit ${p.name}`} onClick={() => openEdit(p.id)}>
+              Edit
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Switch ${p.name} ${p.isActive ? 'off' : 'on'}`}
+              onClick={() => switchMutation.mutate(p)}
+            >
+              {p.isActive ? 'Switch off' : 'Switch on'}
+            </Button>
+          </RowActions>
+        ),
     },
   ];
 
-  const products = productsQ.data?.items ?? [];
+  const customers = mergeCreated(customersQ.data?.items, extraCustomers);
+  const products = mergeCreated(productsQ.data?.items, extraProducts);
+  const unitOf = (productId: string) => products.find((p) => p.id === productId)?.unitShortName;
+  const updateRule = (idx: number, patch: Partial<RuleDraft>) =>
+    setRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Customer Price Lists"
-        subtitle="Configure custom product pricing and tier discounts applied automatically during invoicing"
+        title="Price lists"
+        subtitle="Special rates for one customer. They are filled in by themselves when you make a bill, a quotation or an order for them."
         actions={
           canCreate ? (
             <Button onClick={openCreate}>
-              <Plus className="w-4 h-4 mr-1.5" />
-              New Price List
+              <Plus className="h-4 w-4" />
+              New price list
             </Button>
           ) : undefined
         }
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data ?? []}
-          rowKey={(p) => p.id}
-          isLoading={listQ.isLoading}
-          emptyTitle="No custom price lists configured"
-        />
-      </Card>
+      <DataTable
+        columns={columns}
+        data={listQ.data ?? []}
+        rowKey={(p) => p.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        emptyTitle="No price lists yet"
+        emptyMessage="Make one when a customer has agreed rates of their own."
+      />
 
-      <Modal
+      <Slip
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editingId ? 'Edit Customer Price List' : 'Create Customer Price List'}
-        maxWidth="max-w-3xl"
+        title={editingId ? 'Edit price list' : 'New price list'}
+        hint="Special rates for a customer who does not pay the usual price."
+        width="wide"
+        facts={[
+          { label: 'Name of the list', value: name },
+          { label: 'Customer', value: customers.find((c) => c.id === customerId)?.name },
+          { label: 'Products', value: rules.filter((r) => r.productId).length },
+        ]}
       >
         <form
           className="space-y-4"
@@ -222,17 +243,18 @@ export function PriceListsPage() {
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Input
-              label="Price List Name"
+              label="Name of the list"
               required
-              placeholder="e.g. Wholesale Tier A"
+              placeholder="Dealer rates"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
             <Select
-              label="Assign Customer (Optional)"
+              label="For which customer?"
+              required
               value={customerId}
               onChange={(e) => setCustomerId(e.target.value)}
-              addNewLabel="Add New Customer"
+              addNewLabel="New customer"
               onAddNew={
                 hasPermission('customers:create')
                   ? (q) => {
@@ -242,8 +264,8 @@ export function PriceListsPage() {
                   : undefined
               }
             >
-              <option value="">Any / Shared List</option>
-              {mergeCreated(customersQ.data?.items, extraCustomers).map((c) => (
+              <option value="">Choose a customer</option>
+              {customers.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
@@ -251,34 +273,20 @@ export function PriceListsPage() {
             </Select>
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-ink">Product Pricing Rules</label>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() =>
-                  setRules((p) => [
-                    ...p,
-                    { productId: '', minQuantity: '1', customPrice: '', discountPercent: '0' },
-                  ])
-                }
-              >
-                + Add Product
-              </Button>
-            </div>
+          <Lines title="Their rates" addLabel="Add another product" onAdd={() => setRules((p) => [...p, EMPTY_RULE])}>
             {rules.map((r, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-end">
-                <div className="col-span-5">
+              <Line
+                key={idx}
+                number={idx + 1}
+                onRemove={rules.length > 1 ? () => setRules((p) => p.filter((_, i) => i !== idx)) : undefined}
+              >
+                <LineField size="wide">
                   <Select
+                    label="Product and usual price"
+                    required
                     value={r.productId}
-                    onChange={(e) =>
-                      setRules((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, productId: e.target.value } : x)),
-                      )
-                    }
-                    addNewLabel="Add New Product"
+                    onChange={(e) => updateRule(idx, { productId: e.target.value })}
+                    addNewLabel="New product"
                     onAddNew={
                       hasPermission('products:create')
                         ? (q) => {
@@ -289,84 +297,39 @@ export function PriceListsPage() {
                         : undefined
                     }
                   >
-                    <option value="">Select product...</option>
-                    {mergeCreated(products, extraProducts).map((pr) => (
+                    <option value="">Choose a product</option>
+                    {products.map((pr) => (
                       <option key={pr.id} value={pr.id}>
                         {pr.name} ({formatSellingPrice(pr.sellingPrice, currency)})
                       </option>
                     ))}
                   </Select>
-                </div>
-                <div className="col-span-2">
+                </LineField>
+                <LineField size="money">
                   <Input
-                    label={idx === 0 ? 'Min Qty' : undefined}
-                    {...quantityInputProps(
-                      mergeCreated(products, extraProducts).find((pr) => pr.id === r.productId)?.unitShortName,
-                    )}
-                    value={r.minQuantity}
-                    onChange={(e) =>
-                      setRules((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, minQuantity: e.target.value } : x)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="col-span-2">
-                  <Input
-                    label={idx === 0 ? 'Custom Rate' : undefined}
+                    label={unitOf(r.productId) ? `Rate for one ${unitOf(r.productId)}` : 'Their rate'}
                     type="number"
-                    min="0"
+                    required
+                    min="0.01"
                     step="0.01"
-                    placeholder="Fixed ₹"
                     value={r.customPrice}
-                    onChange={(e) =>
-                      setRules((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, customPrice: e.target.value } : x)),
-                      )
-                    }
+                    onChange={(e) => updateRule(idx, { customPrice: e.target.value })}
                   />
-                </div>
-                <div className="col-span-2">
-                  <Input
-                    label={idx === 0 ? 'Disc %' : undefined}
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="0.01"
-                    value={r.discountPercent}
-                    onChange={(e) =>
-                      setRules((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, discountPercent: e.target.value } : x)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="col-span-1 flex justify-end">
-                  {rules.length > 1 && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setRules((p) => p.filter((_, i) => i !== idx))}
-                    >
-                      <Trash2 className="w-4 h-4 text-status-danger" />
-                    </Button>
-                  )}
-                </div>
-              </div>
+                </LineField>
+              </Line>
             ))}
-          </div>
+          </Lines>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={saveMutation.isPending}>
-              {editingId ? 'Save Changes' : 'Create Price List'}
+              Save price list
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
 
       <QuickAddCustomerModal
         open={custQuickOpen}
@@ -386,11 +349,7 @@ export function PriceListsPage() {
         initialName={prodInitialName}
         onCreated={(prod) => {
           setExtraProducts((p) => [...p, prod]);
-          if (pendingRuleIdx !== null) {
-            setRules((prev) =>
-              prev.map((x, i) => (i === pendingRuleIdx ? { ...x, productId: prod.id } : x)),
-            );
-          }
+          if (pendingRuleIdx !== null) updateRule(pendingRuleIdx, { productId: prod.id });
           setPendingRuleIdx(null);
         }}
       />

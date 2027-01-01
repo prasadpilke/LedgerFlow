@@ -1,3 +1,5 @@
+/** The shapes of what the server sends. */
+
 export interface ApiErrorPayload {
   code: string;
   message: string;
@@ -62,6 +64,8 @@ export interface OrganizationMembershipSummary {
   isOwner: boolean;
   isActive: boolean;
   designation?: string | null;
+  /** New bills and stock entries of this person start with this warehouse. */
+  assignedWarehouseId?: string | null;
 }
 
 export interface AuthMeData {
@@ -72,6 +76,8 @@ export interface AuthMeData {
   roles: string[];
   permissions: string[];
   requiresOnboarding: boolean;
+  /** Set when the only business of this person is closed to them. */
+  closedAccess?: 'staff_off' | 'business_on_hold' | null;
 }
 
 export interface Product {
@@ -87,6 +93,13 @@ export interface Product {
   unitId: string;
   unitName: string;
   unitShortName: string;
+  /** Set when single pieces of a full unit are sold too, such as PCS out of a BOX of 12. */
+  looseUnitId?: string | null;
+  looseUnitShortName?: string | null;
+  piecesPerUnit?: number | null;
+  /** Null means the selling price divided by the pieces. */
+  loosePrice?: string | null;
+  looseBarcode?: string | null;
   /** Null when the user may not see costs. */
   purchasePrice: string | null;
   sellingPrice: string | null;
@@ -100,13 +113,33 @@ export interface Product {
   hasVariants?: boolean;
   /** Sent when the list is limited to one warehouse. */
   variants?: Array<
-    Pick<ProductVariant, 'id' | 'variantName' | 'sku' | 'barcode' | 'sellingPrice' | 'currentStock'>
+    Pick<ProductVariant, 'id' | 'variantName' | 'sku' | 'barcode' | 'sellingPrice' | 'currentStock'> & {
+      purchasePrice?: string | null;
+    }
   >;
   trackBatches?: boolean;
+  /** Work such as fitting or delivery, sold without stock. */
+  isService?: boolean;
   imageUrl: string | null;
   status: 'active' | 'archived';
   createdAt: string;
   updatedAt: string;
+}
+
+/** One product with its variants, and its stock in every warehouse. */
+export interface ProductDetail extends Omit<Product, 'variants'> {
+  variants?: Array<Omit<ProductVariant, 'variantName' | 'currentStock'> & { name: string }>;
+  warehouseStock?: Array<{
+    id: string;
+    warehouseId: string;
+    warehouseName: string;
+    warehouseCode: string;
+    variantId: string | null;
+    variantName: string | null;
+    quantity: string;
+    inTransitQuantity: string;
+    avgCost: string;
+  }>;
 }
 
 export interface Category {
@@ -231,6 +264,10 @@ export interface SalesInvoiceItem {
   unitNameSnapshot: string;
   descriptionSnapshot: string | null;
   quantity: string;
+  /** More than 1 when the line sells loose pieces: how many make one full unit. */
+  piecesPerUnit?: number;
+  /** The batches the goods were taken from. */
+  batches?: Array<{ batchNumber: string; expiryDate: string | null }>;
   unitPrice: string;
   discountType?: 'percent' | 'amount';
   discountPercent: string;
@@ -249,6 +286,12 @@ export interface SalesInvoiceItem {
 export interface Purchase {
   id: string;
   supplierId: string;
+  supplierGstinSnapshot?: string | null;
+  warehouseId?: string;
+  warehouseName?: string | null;
+  shippingCharges?: string;
+  additionalCharges?: string;
+  roundOff?: string;
   purchaseNumber: string;
   supplierInvoiceNumber: string | null;
   supplierNameSnapshot: string;
@@ -282,6 +325,14 @@ export interface PaymentRecord {
   referenceNumber: string | null;
   notes: string | null;
   createdAt: string;
+  bankAccountId: string | null;
+  /** The bank or cash account the money is in. */
+  accountName?: string | null;
+  /** The bills it paid. */
+  billNumbers?: string | null;
+  billPartyName?: string | null;
+  /** The credit or debit note of a refund. */
+  noteNumber?: string | null;
 }
 
 export interface Warehouse {
@@ -323,6 +374,9 @@ export interface ProductBatch {
   sku: string;
   variantId: string | null;
   variantName: string | null;
+  unitShortName: string;
+  looseUnitShortName: string | null;
+  piecesPerUnit: number | null;
   warehouseId: string;
   warehouseName: string;
   batchNumber: string;
@@ -354,6 +408,9 @@ export interface Expense {
   totalAmount: string;
   paymentMethod: string;
   referenceNumber: string | null;
+  bankAccountId?: string | null;
+  gstAmount?: string;
+  vendorGstin?: string | null;
   status: string;
   createdByName: string;
 }

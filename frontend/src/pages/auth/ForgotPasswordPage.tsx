@@ -12,6 +12,7 @@ const schema = z.object({
   email: z.string().trim().email('Enter a valid email address'),
 });
 
+/** Asks for a link to set a new password. */
 export function ForgotPasswordPage() {
   const [sent, setSent] = useState(false);
   const {
@@ -33,25 +34,25 @@ export function ForgotPasswordPage() {
   };
 
   return (
-    <AuthLayout title="Reset your password" subtitle="We will send a password reset link to your email">
+    <AuthLayout title="Reset your password" subtitle="We will send a link to your email">
       {sent ? (
         <div className="space-y-4">
-          <div className="p-3.5 rounded-md bg-status-successBg border border-status-successBorder text-xs text-status-successText">
-            If an account matches that email, a password reset link has been sent.
+          <div className="p-3.5 rounded-md bg-status-successBg border border-status-successBorder text-sm text-status-successText">
+            If there is an account with that email, the link is on its way.
           </div>
-          <Link to="/login" className="block text-center text-sm font-medium text-brand hover:underline">
-            Return to Sign In
+          <Link to="/login/email" className="block text-center text-sm font-medium text-brand hover:underline">
+            Back to login
           </Link>
         </div>
       ) : (
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
           {errors.root?.message && (
-            <div className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-xs text-status-errorText">
+            <div className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-sm text-status-errorText">
               {errors.root.message}
             </div>
           )}
           <Input
-            label="Email Address"
+            label="Email"
             type="email"
             required
             placeholder="owner@yourbusiness.in"
@@ -59,11 +60,11 @@ export function ForgotPasswordPage() {
             {...register('email')}
           />
           <Button type="submit" className="w-full" isLoading={isSubmitting}>
-            Send Reset Link
+            Send link
           </Button>
-          <p className="text-center text-xs text-ink-secondary">
-            <Link to="/login" className="font-medium text-brand hover:underline">
-              Back to Sign In
+          <p className="text-center text-sm">
+            <Link to="/login/email" className="font-medium text-brand hover:underline">
+              Back to login
             </Link>
           </p>
         </form>

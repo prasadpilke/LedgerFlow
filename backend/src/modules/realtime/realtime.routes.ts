@@ -3,6 +3,7 @@ import { realtimeBus, type RealtimeEventPayload } from '../../lib/realtimeBus.js
 
 const HEARTBEAT_INTERVAL_MS = 25_000;
 
+/** One open connection per browser, over which the server says what changed. */
 export function createRealtimeRouter(): Router {
   const router = Router();
 

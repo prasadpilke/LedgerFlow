@@ -4,14 +4,15 @@ import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { GST_TYPES } from '../../utils/gstOptions.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { PurchaseOrderService } from './purchaseOrder.service.js';
 
 const createPoSchema = z.object({
   supplierId: z.string().uuid(),
   warehouseId: z.string().uuid().optional(),
-  orderDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  expectedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  orderDate: isoDate.optional(),
+  expectedDate: isoDate.optional(),
   discountAmount: z.coerce.number().min(0).optional().default(0),
   notes: z.string().trim().max(2000).optional(),
   submitForApproval: z.boolean().optional().default(false),
@@ -20,8 +21,8 @@ const createPoSchema = z.object({
       z.object({
         productId: z.string().uuid(),
         variantId: z.string().uuid().nullable().optional(),
-        quantity: z.coerce.number().positive(),
-        unitCost: z.coerce.number().min(0),
+        quantity: z.coerce.number().positive().max(MAX_NUMBER),
+        unitCost: z.coerce.number().min(0).max(MAX_NUMBER),
         discountAmount: z.coerce.number().min(0).optional().default(0),
         gstType: z.enum(GST_TYPES).nullable().optional(),
         taxRate: z.coerce.number().min(0).max(100).optional(),
@@ -34,6 +35,7 @@ const statusSchema = z.object({
   status: z.enum(['approved', 'ordered', 'cancelled']),
 });
 
+/** Routes of purchase orders. */
 export function createPurchaseOrderRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new PurchaseOrderService(dbProvider);

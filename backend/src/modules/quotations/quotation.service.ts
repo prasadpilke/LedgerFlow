@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, ilike, isNull, ne, or, sql } from 'drizzle-orm';
 import {
   customerPriceLists,
   customers,
@@ -42,6 +42,21 @@ function headerDiscount(
   return Math.max(0, Number(dec(quotation.discountAmount).minus(onItems)));
 }
 
+/** A refused quotation is over. One that ran out can still be used when the seller says so. */
+function assertStillOpen(
+  qtn: { status: string; expiryDate: string | null },
+  evenIfExpired?: boolean,
+): void {
+  if (qtn.status === 'rejected') {
+    throw new ConflictError('This quotation was rejected. Make a copy of it to offer it again');
+  }
+  const ranOut = qtn.status === 'expired' || (qtn.expiryDate !== null && qtn.expiryDate < todayIsoDate());
+  if (ranOut && !evenIfExpired) {
+    throw new ConflictError('This quotation has expired. Confirm that its rates still count');
+  }
+}
+
+/** Quotations, and turning one into an invoice or a sales order. */
 export class QuotationService {
   private readonly salesService: SalesService;
   private readonly inventoryService: InventoryService;
@@ -56,9 +71,15 @@ export class QuotationService {
     query: { page: number; limit: number; search?: string; status?: string },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(quotations.organizationId, organizationId)];
+      const conditions = [eq(quotations.organizationId, organizationId), isNull(quotations.deletedAt)];
       if (query.status && query.status !== 'all') {
-        conditions.push(eq(quotations.status, query.status));
+        // Nobody marks a quotation as expired; the date does.
+        const ranOut = sql`(${quotations.status} IN ('draft', 'sent') AND ${quotations.expiryDate} < ${todayIsoDate()})`;
+        conditions.push(
+          query.status === 'expired'
+            ? sql`(${quotations.status} = 'expired' OR ${ranOut})`
+            : sql`(${quotations.status} = ${query.status} AND NOT COALESCE(${ranOut}, false))`,
+        );
       }
       if (query.search) {
         const p = `%${query.search}%`;
@@ -97,14 +118,21 @@ export class QuotationService {
       const [quotation] = await tx
         .select()
         .from(quotations)
-        .where(and(eq(quotations.id, quotationId), eq(quotations.organizationId, organizationId)))
+        .where(
+          and(
+            eq(quotations.id, quotationId),
+            eq(quotations.organizationId, organizationId),
+            isNull(quotations.deletedAt),
+          ),
+        )
         .limit(1);
       if (!quotation) throw new NotFoundError('Quotation not found');
 
       const items = await tx
         .select()
         .from(quotationItems)
-        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)));
+        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)))
+        .orderBy(asc(quotationItems.lineNo));
 
       return { quotation, items };
     });
@@ -190,7 +218,7 @@ export class QuotationService {
           quotationDate,
           expiryDate: input.validUntil || null,
           customerNameSnapshot:
-            customerRow?.name || input.customerName?.trim() || 'Prospective Customer',
+            customerRow?.name || input.customerName?.trim() || 'Walk-in customer',
           placeOfSupply: placeOfSupply || null,
           isInterState,
           gstApplicable,
@@ -218,6 +246,8 @@ export class QuotationService {
             productNameSnapshot: item.productNameSnapshot,
             skuSnapshot: item.skuSnapshot,
             unitNameSnapshot: item.unitNameSnapshot,
+            piecesPerUnit: item.piecesPerUnit,
+            lineNo: item.lineNo,
             hsnSacSnapshot: item.hsnSacSnapshot,
             quantity: item.quantity,
             unitPrice: item.unitPrice,
@@ -255,7 +285,13 @@ export class QuotationService {
       const [existing] = await tx
         .select()
         .from(quotations)
-        .where(and(eq(quotations.id, quotationId), eq(quotations.organizationId, organizationId)))
+        .where(
+          and(
+            eq(quotations.id, quotationId),
+            eq(quotations.organizationId, organizationId),
+            isNull(quotations.deletedAt),
+          ),
+        )
         .limit(1);
       if (!existing) throw new NotFoundError('Quotation not found');
       if (existing.status === 'converted') {
@@ -298,6 +334,7 @@ export class QuotationService {
         variantId: item.variantId,
         hsnSac: item.hsnSacSnapshot,
         quantity: Number(item.quantity),
+        loose: item.piecesPerUnit > 1,
         unitPrice: Number(item.unitPrice),
         discountType: item.discountType as 'percent' | 'amount',
         discountPercent: Number(item.discountPercent),
@@ -312,7 +349,7 @@ export class QuotationService {
     organizationId: string,
     userId: string,
     quotationId: string,
-    options?: { finalizeImmediately?: boolean; warehouseId?: string },
+    options?: { finalizeImmediately?: boolean; warehouseId?: string; evenIfExpired?: boolean },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       await tx.execute(sql`
@@ -323,28 +360,33 @@ export class QuotationService {
       const [qtn] = await tx
         .select()
         .from(quotations)
-        .where(and(eq(quotations.id, quotationId), eq(quotations.organizationId, organizationId)))
+        .where(
+          and(
+            eq(quotations.id, quotationId),
+            eq(quotations.organizationId, organizationId),
+            isNull(quotations.deletedAt),
+          ),
+        )
         .limit(1);
 
       if (!qtn) throw new NotFoundError('Quotation not found');
       if (qtn.status === 'converted' || qtn.convertedInvoiceId) {
         throw new ConflictError('Quotation has already been converted');
       }
-      if (qtn.status === 'rejected' || qtn.status === 'expired') {
-        throw new BadRequestError(`Cannot convert a ${qtn.status} quotation`);
-      }
+      assertStillOpen(qtn, options?.evenIfExpired);
 
       const qItems = await tx
         .select()
         .from(quotationItems)
-        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)));
+        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)))
+        .orderBy(asc(quotationItems.lineNo));
 
       const invResult = await this.salesService.createInvoiceInTx(tx, organizationId, userId, {
         customerId: qtn.customerId,
         walkInCustomerName: qtn.customerId ? undefined : qtn.customerNameSnapshot,
         warehouseId: options?.warehouseId,
         placeOfSupply: qtn.placeOfSupply ?? undefined,
-        notes: qtn.notes ?? `Converted from ${qtn.quotationNumber}`,
+        notes: qtn.notes ?? undefined,
         termsAndConditions: qtn.termsAndConditions ?? undefined,
         quotationId: qtn.id,
         discountAmount: headerDiscount(qtn, qItems),
@@ -354,6 +396,7 @@ export class QuotationService {
           variantId: i.variantId,
           hsnSac: i.hsnSacSnapshot,
           quantity: Number(i.quantity),
+          loose: i.piecesPerUnit > 1,
           unitPrice: Number(i.unitPrice),
           discountType: i.discountType as 'percent' | 'amount',
           discountPercent: Number(i.discountPercent),
@@ -385,7 +428,12 @@ export class QuotationService {
     });
   }
 
-  async convertToSalesOrder(organizationId: string, userId: string, quotationId: string) {
+  async convertToSalesOrder(
+    organizationId: string,
+    userId: string,
+    quotationId: string,
+    options?: { evenIfExpired?: boolean },
+  ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       await tx.execute(sql`
         SELECT id FROM quotations
@@ -395,18 +443,32 @@ export class QuotationService {
       const [qtn] = await tx
         .select()
         .from(quotations)
-        .where(and(eq(quotations.id, quotationId), eq(quotations.organizationId, organizationId)))
+        .where(
+          and(
+            eq(quotations.id, quotationId),
+            eq(quotations.organizationId, organizationId),
+            isNull(quotations.deletedAt),
+          ),
+        )
         .limit(1);
       if (!qtn) throw new NotFoundError('Quotation not found');
 
       if (qtn.status === 'converted' || qtn.convertedInvoiceId) {
         throw new ConflictError('Quotation has already been converted');
       }
+      assertStillOpen(qtn, options?.evenIfExpired);
 
       const [existingOrder] = await tx
         .select({ id: salesOrders.id })
         .from(salesOrders)
-        .where(and(eq(salesOrders.organizationId, organizationId), eq(salesOrders.quotationId, quotationId)))
+        .where(
+          and(
+            eq(salesOrders.organizationId, organizationId),
+            eq(salesOrders.quotationId, quotationId),
+            isNull(salesOrders.deletedAt),
+            ne(salesOrders.status, 'cancelled'),
+          ),
+        )
         .limit(1);
       if (existingOrder) {
         throw new ConflictError('Quotation has already been converted to a sales order');
@@ -429,7 +491,8 @@ export class QuotationService {
       const qItems = await tx
         .select()
         .from(quotationItems)
-        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)));
+        .where(and(eq(quotationItems.organizationId, organizationId), eq(quotationItems.quotationId, quotationId)))
+        .orderBy(asc(quotationItems.lineNo));
 
       const warehouseId = await this.inventoryService.getDefaultWarehouseId(tx, organizationId);
 
@@ -463,6 +526,9 @@ export class QuotationService {
           productNameSnapshot: i.productNameSnapshot,
           skuSnapshot: i.skuSnapshot,
           unitNameSnapshot: i.unitNameSnapshot,
+          piecesPerUnit: i.piecesPerUnit,
+          lineNo: i.lineNo,
+          gstType: i.gstType,
           quantity: round4(i.quantity),
           fulfilledQuantity: '0.0000',
           unitPrice: round4(i.unitPrice),

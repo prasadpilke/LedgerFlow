@@ -1,3 +1,5 @@
+/** What the middleware adds to a request: the person, and the business they work in. */
+
 import type { PermissionCode } from '../modules/organizations/constants.js';
 
 export interface AuthContext {

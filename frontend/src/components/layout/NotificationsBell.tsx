@@ -1,8 +1,9 @@
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useDismiss } from '../../hooks/useDismiss';
+import { alertLink } from '../../lib/alertLinks';
 import { useAuth } from '../../providers/AuthProvider';
 import { apiClient } from '../../services/apiClient';
 
@@ -20,6 +21,7 @@ interface NotificationListResponse {
   }>;
 }
 
+/** The bell in the top bar with the number of unread alerts. */
 export function NotificationsBell() {
   const { activeOrg } = useAuth();
   const [notifOpen, setNotifOpen] = useState(false);
@@ -32,6 +34,14 @@ export function NotificationsBell() {
     enabled: Boolean(activeOrg?.organizationId),
     refetchInterval: 60_000,
   });
+  const qc = useQueryClient();
+  const readMutation = useMutation({
+    mutationFn: (id: string) => apiClient.post(`/notifications/${id}/read`),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['notifications-bell'] });
+      void qc.invalidateQueries({ queryKey: ['notifications-page'] });
+    },
+  });
   const unreadCount = notificationsQuery.data?.unreadCount ?? 0;
 
   return (
@@ -40,39 +50,44 @@ export function NotificationsBell() {
         type="button"
         onClick={() => setNotifOpen((o) => !o)}
         aria-label="Notifications"
-        className="relative h-9 w-9 inline-flex items-center justify-center rounded-md border border-line text-ink-secondary hover:bg-surface-subtle hover:text-ink shrink-0"
+        className="relative h-10 w-10 inline-flex items-center justify-center rounded-md text-bar-on hover:bg-bar-raised transition-colors shrink-0"
       >
-        <Bell className="h-4 w-4" strokeWidth={1.75} />
+        <Bell className="h-5 w-5" strokeWidth={1.75} />
         {unreadCount > 0 && (
-          <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#DC2626] text-[#FFFFFF] text-[10px] font-semibold flex items-center justify-center">
+          <span className="absolute top-0.5 right-0 min-w-[18px] h-[18px] px-1 rounded bg-[#C81E1E] text-[#FFFFFF] text-xs font-bold flex items-center justify-center">
             {unreadCount > 9 ? '9+' : unreadCount}
           </span>
         )}
       </button>
       {notifOpen && (
-        <div className="absolute right-0 mt-1.5 w-80 bg-surface border border-line rounded-lg shadow-modal z-50 overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-line flex items-center justify-between">
-            <span className="text-xs font-semibold text-ink">Notifications</span>
+        <div className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:top-auto sm:right-0 sm:mt-2 sm:w-96 bg-surface border border-line rounded-md shadow-modal z-50 overflow-hidden lf-pop-in">
+          <div className="px-4 py-3 border-b border-line flex items-center justify-between">
+            <span className="text-base font-semibold text-ink">Notifications</span>
             <Link
               to="/notifications"
               onClick={() => setNotifOpen(false)}
-              className="text-xs text-brand hover:underline font-medium"
+              className="text-sm text-brand hover:underline font-medium"
             >
               View all
             </Link>
           </div>
           <div className="max-h-72 overflow-y-auto divide-y divide-line">
             {(notificationsQuery.data?.items ?? []).length === 0 ? (
-              <p className="p-4 text-xs text-ink-secondary text-center">No alerts right now</p>
+              <p className="px-4 py-5 text-sm text-ink-secondary">Nothing needs your attention.</p>
             ) : (
               notificationsQuery.data?.items.slice(0, 6).map((n) => (
-                <div
+                <Link
                   key={n.id}
-                  className={`p-3 text-xs ${n.isRead ? 'opacity-70' : 'bg-brand-light/30'}`}
+                  to={alertLink(n) ?? '/notifications'}
+                  onClick={() => {
+                    setNotifOpen(false);
+                    if (!n.isRead) readMutation.mutate(n.id);
+                  }}
+                  className={`block px-4 py-3 text-sm hover:bg-surface-subtle ${n.isRead ? 'opacity-70' : 'bg-brand-light/50'}`}
                 >
-                  <p className="font-medium text-ink">{n.title}</p>
+                  <p className="font-semibold text-ink">{n.title}</p>
                   <p className="text-ink-secondary mt-0.5 line-clamp-2">{n.message}</p>
-                </div>
+                </Link>
               ))
             )}
           </div>

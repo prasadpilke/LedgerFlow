@@ -16,18 +16,18 @@ export function LinkMobilePage() {
   const handleVerify = async (mobileNumber: string, otp: string) => {
     await apiClient.post('/auth/link-mobile', { mobileNumber, otp });
     await refreshSession();
-    showToast('success', 'Mobile number linked', 'Use it with an OTP the next time you sign in.');
+    showToast('success', 'Mobile number added', 'Use it with an OTP the next time you log in.');
     navigate('/dashboard', { replace: true });
   };
 
   return (
     <AuthLayout
-      title="Link your mobile number"
-      subtitle="LedgerFlow now signs in with a mobile OTP. Link your number once to use it from now on."
+      title="Add your mobile number"
+      subtitle="From now on you can log in with an OTP and no password."
     >
-      <MobileOtpForm onVerify={handleVerify} submitLabel="Verify & Link" />
-      <Link to="/dashboard" className="block text-center text-xs font-medium text-ink-secondary hover:text-ink mt-5">
-        Skip for now
+      <MobileOtpForm onVerify={handleVerify} submitLabel="Add number" />
+      <Link to="/dashboard" className="block text-center text-sm font-semibold text-brand hover:underline mt-5">
+        Not now
       </Link>
     </AuthLayout>
   );

@@ -1,16 +1,18 @@
-import { sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
+import { salesInvoices } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
-import { BadRequestError, NotFoundError } from '../../utils/errors.js';
+import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
+import { closeRequests } from '../approvals/mayApprove.js';
 import type { PermissionCode } from '../organizations/constants.js';
 import { salesDocPermission } from '../sales/docTypeAccess.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
+import { recountOrder, relinkSources, reopenSources } from '../sales/sourceDocs.js';
 
 export type SoftDeletableEntity =
   | 'sales_invoice'
   | 'purchase'
   | 'expense'
-  | 'payment'
   | 'quotation'
   | 'sales_order'
   | 'purchase_order'
@@ -49,14 +51,6 @@ const ENTITY_MAP: Record<SoftDeletableEntity, EntityMeta> = {
     numCol: 'expense_number',
     partyCol: 'vendor_payee',
     dateCol: 'expense_date',
-    amountCol: 'amount',
-  },
-  payment: {
-    table: 'payments',
-    label: 'Payment',
-    numCol: 'payment_number',
-    partyCol: 'party_type',
-    dateCol: 'payment_date',
     amountCol: 'amount',
   },
   quotation: {
@@ -101,6 +95,20 @@ const ENTITY_MAP: Record<SoftDeletableEntity, EntityMeta> = {
   },
 };
 
+/**
+ * A finished paper moved stock, dues or money. Throwing it away would leave those changed, so it
+ * has to be cancelled first. Kinds that are not named here can always go to the trash.
+ */
+const CAN_BE_TRASHED: Partial<Record<SoftDeletableEntity, string[]>> = {
+  sales_invoice: ['draft', 'cancelled'],
+  purchase: ['draft', 'cancelled'],
+  expense: ['draft', 'cancelled'],
+  sales_order: ['draft', 'confirmed', 'cancelled'],
+  purchase_order: ['draft', 'pending_approval', 'approved', 'ordered', 'cancelled'],
+  quotation: ['draft', 'sent', 'accepted', 'rejected', 'expired'],
+};
+
+/** Puts records in the trash and brings them back. Nothing is removed for good here. */
 export class TrashService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -124,7 +132,6 @@ export class TrashService {
 
       for (const t of types) {
         const meta = ENTITY_MAP[t];
-        const statusExpr = t === 'payment' ? 'direction' : 'status';
         const res = await tx.execute(sql`
           SELECT
             id,
@@ -132,7 +139,7 @@ export class TrashService {
             COALESCE(${sql.raw(meta.partyCol)}::text, '-') AS party,
             ${sql.raw(meta.dateCol)}::text AS doc_date,
             COALESCE(${sql.raw(meta.amountCol)}, 0)::numeric(14,2)::text AS amount,
-            COALESCE(${sql.raw(statusExpr)}::text, 'deleted') AS status,
+            COALESCE(status::text, 'deleted') AS status,
             deleted_at::text AS deleted_at
           FROM ${sql.raw(meta.table)}
           WHERE organization_id = ${organizationId}
@@ -167,10 +174,9 @@ export class TrashService {
     entityId: string,
   ): Promise<PermissionCode> {
     const kind = await this.dbProvider.withTenant(organizationId, async (tx) => {
-      if (entityType !== 'sales_invoice' && entityType !== 'payment') return '';
+      if (entityType !== 'sales_invoice') return '';
       const res = await tx.execute(sql`
-        SELECT ${sql.raw(entityType === 'payment' ? 'party_type' : 'doc_type')} AS kind
-        FROM ${sql.raw(ENTITY_MAP[entityType].table)}
+        SELECT doc_type AS kind FROM sales_invoices
         WHERE id = ${entityId} AND organization_id = ${organizationId}
       `);
       if (!res.rows[0]) throw new NotFoundError(`${ENTITY_MAP[entityType].label} not found`);
@@ -180,22 +186,20 @@ export class TrashService {
     switch (entityType) {
       case 'sales_invoice':
         return salesDocPermission(kind, 'delete');
-      case 'payment':
-        return kind === 'customer' ? 'payment_receipts:delete' : 'payments_made:delete';
       case 'purchase':
         return 'purchase_bills:delete';
       case 'expense':
         return 'expenses:delete';
       case 'quotation':
-        return 'quotations:delete';
+        return 'quotations:edit';
       case 'sales_order':
-        return 'sales_orders:delete';
+        return 'sales_orders:edit';
       case 'purchase_order':
-        return 'purchase_orders:delete';
+        return 'purchase_orders:edit';
       case 'job_work_order':
         return 'recurring_job_work:edit';
       case 'journal_voucher':
-        return 'settings:edit';
+        return 'books:create';
     }
   }
 
@@ -210,17 +214,23 @@ export class TrashService {
 
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const found = await tx.execute(sql`
-        SELECT id, ${sql.raw(meta.numCol)}::text AS doc_num, ${sql.raw(meta.dateCol)}::text AS doc_date, deleted_at
+        SELECT id, ${sql.raw(meta.numCol)}::text AS doc_num, ${sql.raw(meta.dateCol)}::text AS doc_date, status, deleted_at
         FROM ${sql.raw(meta.table)}
         WHERE id = ${entityId}
           AND organization_id = ${organizationId}
         LIMIT 1
       `);
       const row = found.rows[0] as
-        | { id: string; doc_num: string; doc_date: string; deleted_at: string | null }
+        | { id: string; doc_num: string; doc_date: string; status: string; deleted_at: string | null }
         | undefined;
       if (!row) throw new NotFoundError(`${meta.label} not found`);
       if (row.deleted_at) throw new BadRequestError(`${meta.label} is already in Trash`);
+      const allowed = CAN_BE_TRASHED[entityType];
+      if (allowed && !allowed.includes(row.status)) {
+        throw new ConflictError(
+          `${row.doc_num} already changed stock, dues or money. Cancel it first, then it can go to Trash`,
+        );
+      }
 
       await assertNotPeriodLocked(tx, organizationId, row.doc_date);
 
@@ -230,6 +240,15 @@ export class TrashService {
         WHERE id = ${entityId}
           AND organization_id = ${organizationId}
       `);
+      await closeRequests(tx, organizationId, entityId, userId, 'cancelled', 'It was moved to Trash');
+      if (entityType === 'sales_invoice') {
+        // What the draft was made from can be billed again.
+        const [draft] = await tx
+          .select()
+          .from(salesInvoices)
+          .where(and(eq(salesInvoices.id, entityId), eq(salesInvoices.organizationId, organizationId)));
+        await reopenSources(tx, organizationId, draft);
+      }
 
       await writeAuditLog(tx, {
         organizationId,
@@ -275,6 +294,14 @@ export class TrashService {
         WHERE id = ${entityId}
           AND organization_id = ${organizationId}
       `);
+      if (entityType === 'sales_invoice') {
+        const [draft] = await tx
+          .select()
+          .from(salesInvoices)
+          .where(and(eq(salesInvoices.id, entityId), eq(salesInvoices.organizationId, organizationId)));
+        if (draft.salesOrderId) await recountOrder(tx, organizationId, draft.salesOrderId);
+        await relinkSources(tx, organizationId, draft);
+      }
 
       await writeAuditLog(tx, {
         organizationId,

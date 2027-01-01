@@ -1,3 +1,5 @@
+/** After a change, refreshes every list it touches, in this tab and in the others. */
+
 import type { QueryClient } from '@tanstack/react-query';
 import { matchesEntityQueryKey, type EntityRootKey } from './queryKeys';
 

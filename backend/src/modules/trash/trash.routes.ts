@@ -10,7 +10,6 @@ const entityTypes = [
   'sales_invoice',
   'purchase',
   'expense',
-  'payment',
   'quotation',
   'sales_order',
   'purchase_order',
@@ -23,6 +22,7 @@ const mutationSchema = z.object({
   entityId: z.string().uuid(),
 });
 
+/** Routes of the trash. */
 export function createTrashRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new TrashService(dbProvider);

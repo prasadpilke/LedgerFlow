@@ -22,16 +22,14 @@ export function BusinessGstinSetup() {
     },
     onSuccess: () => {
       syncEntity(qc, 'settings', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Business GSTIN saved', 'GST is now calculated on this bill.');
+      showToast('success', 'GSTIN saved', 'GST is now added to this bill.');
     },
-    onError: (err) => showToast('error', 'Could not save GSTIN', apiErrorMessage(err)),
+    onError: (err) => showToast('error', 'The GSTIN was not saved', apiErrorMessage(err)),
   });
 
   return (
-    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-md border border-line bg-surface-bg">
-      <p className="text-xs text-ink-secondary">
-        This business has no GSTIN, so the bill is made without GST.
-      </p>
+    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-md border border-line bg-surface-subtle">
+      <p className="text-sm text-ink-secondary">Your business has no GSTIN yet, so this bill is made without GST.</p>
       {hasPermission('settings:edit') &&
         (open ? (
           <form
@@ -60,7 +58,7 @@ export function BusinessGstinSetup() {
           </form>
         ) : (
           <Button type="button" size="sm" variant="secondary" onClick={() => setOpen(true)}>
-            Add Business GSTIN
+            Add business GSTIN
           </Button>
         ))}
     </div>

@@ -1,21 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Archive, Edit2, Eye, Plus } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { QuickAddCustomerModal } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { PageHeader, StatusBadge } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Customer, PaginatedData } from '../../types/api';
-import { formatCurrency } from '../../utils/format';
+import { codeLabel, formatDues } from '../../utils/format';
 
+/** The list of customers. */
 export function CustomersPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -57,6 +58,19 @@ export function CustomersPage() {
       showToast('success', 'Customer archived');
       setArchiving(null);
     },
+    onError: (err) => {
+      setArchiving(null);
+      showToast('error', 'The customer was not archived', apiErrorMessage(err));
+    },
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: (id: string) => apiClient.post(`/customers/${id}/restore`),
+    onSuccess: () => {
+      syncEntity(qc, 'customers', { businessId: activeOrg?.organizationId });
+      showToast('success', 'Customer brought back');
+    },
+    onError: (err) => showToast('error', 'The customer was not brought back', apiErrorMessage(err)),
   });
 
   const columns: ColumnDef<Customer>[] = [
@@ -64,61 +78,59 @@ export function CustomersPage() {
       key: 'name',
       header: 'Customer',
       render: (c) => (
-        <div>
-          <Link to={`/contacts/customers/${c.id}`} className="font-medium text-brand hover:underline">
+        <>
+          <Link to={`/contacts/customers/${c.id}`} className="font-semibold text-brand hover:underline">
             {c.name}
           </Link>
-          <p className="text-xs text-ink-secondary capitalize">{c.customerType.replace('_', ' ')}</p>
-        </div>
+          <span className="block text-ink-secondary">{codeLabel(c.customerType)}</span>
+        </>
       ),
     },
     {
       key: 'phone',
       header: 'Contact',
       render: (c) => (
-        <div className="text-xs">
-          <p>{c.phone || '-'}</p>
-          <p className="text-ink-secondary">{c.email || ''}</p>
-        </div>
+        <>
+          {c.phone || '-'}
+          {c.email && <span className="block [overflow-wrap:anywhere] text-ink-secondary">{c.email}</span>}
+        </>
       ),
     },
     { key: 'state', header: 'State', render: (c) => c.state || '-' },
     { key: 'gstin', header: 'GSTIN', render: (c) => c.gstin || '-' },
     {
       key: 'outstandingAmount',
-      header: 'Outstanding',
+      header: 'Owes you',
       align: 'right',
       render: (c) => (
-        <span className={Number(c.outstandingAmount ?? 0) > 0 ? 'font-medium text-status-warningText' : ''}>
-          {formatCurrency(c.outstandingAmount ?? c.openingBalance, currency)}
+        <span className={Number(c.outstandingAmount ?? 0) > 0 ? 'font-semibold text-status-warningText' : ''}>
+          {formatDues(c.outstandingAmount ?? c.openingBalance, currency)}
         </span>
       ),
     },
     { key: 'status', header: 'Status', render: (c) => <StatusBadge status={c.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (c) => (
-        <div className="flex items-center justify-end gap-1">
-          <Link to={`/contacts/customers/${c.id}`} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
-            <Eye className="h-4 w-4" />
-          </Link>
+        <RowActions>
           {hasPermission('customers:edit') && (
-            <button type="button" onClick={() => openEdit(c)} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
-              <Edit2 className="h-4 w-4" />
-            </button>
+            <Button size="sm" variant="ghost" onClick={() => openEdit(c)}>
+              Edit
+            </Button>
           )}
           {c.status === 'active' && hasPermission('customers:delete') && (
-            <button
-              type="button"
-              onClick={() => setArchiving(c)}
-              className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
-            >
-              <Archive className="h-4 w-4" />
-            </button>
+            <Button size="sm" variant="ghost" onClick={() => setArchiving(c)}>
+              Archive
+            </Button>
           )}
-        </div>
+          {c.status === 'archived' && hasPermission('customers:edit') && (
+            <Button size="sm" variant="secondary" onClick={() => restoreMutation.mutate(c.id)}>
+              Bring back
+            </Button>
+          )}
+        </RowActions>
       ),
     },
   ];
@@ -127,12 +139,12 @@ export function CustomersPage() {
     <div>
       <PageHeader
         title="Customers"
-        subtitle="Manage customer profiles, GSTIN details, and receivables"
+        subtitle="Everyone who buys from you, and what they owe."
         actions={
           hasPermission('customers:create') && (
             <Button onClick={openCreate}>
               <Plus className="h-4 w-4" />
-              Add Customer
+              New customer
             </Button>
           )
         }
@@ -143,12 +155,15 @@ export function CustomersPage() {
         data={customersQ.data?.items ?? []}
         rowKey={(c) => c.id}
         isLoading={customersQ.isLoading}
+        error={customersQ.isError ? apiErrorMessage(customersQ.error) : null}
         search={search}
         onSearchChange={(v) => {
           setSearch(v);
           setPage(1);
         }}
-        searchPlaceholder="Search by name, phone, email, or GSTIN..."
+        searchPlaceholder="Search name, phone, email or GSTIN"
+        emptyTitle="No customers here"
+        emptyMessage="Add one with New customer, or try another search."
         pagination={customersQ.data?.pagination}
         onPageChange={setPage}
         filters={
@@ -165,7 +180,7 @@ export function CustomersPage() {
             >
               <option value="active">Active</option>
               <option value="archived">Archived</option>
-              <option value="all">All</option>
+              <option value="all">Everyone</option>
             </Select>
           </div>
         }
@@ -181,8 +196,8 @@ export function CustomersPage() {
         open={Boolean(archiving)}
         onClose={() => setArchiving(null)}
         onConfirm={() => archiving && archiveMutation.mutate(archiving.id)}
-        title="Archive Customer"
-        message={`Archive "${archiving?.name}"?`}
+        title="Archive this customer?"
+        message={`${archiving?.name} will no longer be offered on new bills. Old bills stay as they are.`}
         confirmLabel="Archive"
         isLoading={archiveMutation.isPending}
       />

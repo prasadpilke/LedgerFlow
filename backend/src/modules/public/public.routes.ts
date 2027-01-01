@@ -47,6 +47,7 @@ const partnerInquirySchema = z.object({
     .transform((v) => v.replace(/[<>]/g, '').trim()),
 });
 
+/** The only routes that work without a login: shared documents, their pictures and partner enquiries. */
 export function createPublicRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const documentShareService = new DocumentShareService(dbProvider);

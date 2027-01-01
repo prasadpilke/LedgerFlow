@@ -1,23 +1,26 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Plus, RotateCcw } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { ReturnView } from '../../components/ReturnView';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, OpenRow, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
 import { Textarea } from '../../components/ui/Textarea';
+import { Tabs } from '../../components/ui/Tabs';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { useCreateParam } from '../../hooks/useCreateParam';
+import { MoneyForm } from '../payments/MoneyForm';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
-import { formatCurrency, formatDate } from '../../utils/format';
+import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
 import { quantityInputProps } from '../../utils/unitPrecision';
 
 interface SalesReturnRow {
@@ -52,6 +55,7 @@ interface InvoiceOption {
   invoiceNumber: string;
   customerId: string | null;
   customerNameSnapshot: string;
+  docType: string;
   balanceDue: string;
   status: string;
 }
@@ -64,6 +68,8 @@ interface InvoiceDetailForReturn {
     unitNameSnapshot: string;
     skuSnapshot: string;
     quantity: string;
+    /** What came back from this line earlier. */
+    returnedQuantity: string;
     unitPrice: string;
   }>;
 }
@@ -75,6 +81,7 @@ export function SalesReturnsPage() {
   const qc = useQueryClient();
   const canReturn = hasPermission('credit_notes:create');
   const canApply = hasPermission('credit_notes:edit');
+  const canRefund = canReturn && hasPermission('payment_receipts:create');
   const currency = activeOrg?.currency || 'INR';
 
   const [tab, setTab] = useState<'returns' | 'credits'>('returns');
@@ -91,6 +98,8 @@ export function SalesReturnsPage() {
   const [applyModalCn, setApplyModalCn] = useState<CreditNoteRow | null>(null);
   const [applyTargetInvoiceId, setApplyTargetInvoiceId] = useState('');
   const [applyAmount, setApplyAmount] = useState('');
+  const [refunding, setRefunding] = useState<CreditNoteRow | null>(null);
+  const [viewing, setViewing] = useState<SalesReturnRow | null>(null);
 
   useEffect(() => {
     const qInv = searchParams.get('invoiceId');
@@ -110,15 +119,17 @@ export function SalesReturnsPage() {
   });
 
   const creditNotesQ = useQuery({
-    queryKey: ['credit-notes', page],
+    queryKey: ['credit-notes', page, search],
     enabled: tab === 'credits',
-    queryFn: () => apiClient.get<PaginatedData<CreditNoteRow>>(`/credit-notes?page=${page}&limit=15`),
+    queryFn: () => apiClient.get<PaginatedData<CreditNoteRow>>(
+        `/credit-notes?page=${page}&limit=15&search=${encodeURIComponent(search)}`,
+      ),
   });
 
   const invoicesQ = useQuery({
     queryKey: ['invoices-for-return'],
     enabled: createOpen || Boolean(applyModalCn),
-    queryFn: () => apiClient.get<PaginatedData<InvoiceOption>>('/sales/invoices?limit=100'),
+    queryFn: () => apiClient.getAll<InvoiceOption>('/sales/invoices'),
   });
 
   const invoiceDetailQ = useQuery({
@@ -138,26 +149,26 @@ export function SalesReturnsPage() {
   }, [invoiceDetailQ.data]);
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/sales-returns', {
-        salesInvoiceId: selectedInvoiceId,
-        reason,
-        items: Object.entries(returnLines)
-          .filter(([, v]) => Number(v.qty) > 0)
-          .map(([salesInvoiceItemId, v]) => ({
-            salesInvoiceItemId,
-            quantity: Number(v.qty),
-            condition: v.condition,
-          })),
-      }),
+    mutationFn: async () => {
+      const items = Object.entries(returnLines)
+        .filter(([, v]) => Number(v.qty) > 0)
+        .map(([salesInvoiceItemId, v]) => ({
+          salesInvoiceItemId,
+          quantity: Number(v.qty),
+          condition: v.condition,
+        }));
+      if (selectedInvoiceId && items.length === 0) throw new FormError('Type how many came back');
+      return apiClient.post('/sales-returns', { salesInvoiceId: selectedInvoiceId, reason, items });
+    },
     onSuccess: () => {
       syncEntity(qc, 'salesReturns', { businessId: activeOrg?.organizationId });
       setCreateOpen(false);
+      setSelectedInvoiceId('');
       setReason('');
-      showToast('success', 'Sales return recorded & credit note issued');
+      showToast('success', 'Return saved, with a credit note');
     },
     onError: (err) => {
-      showToast('error', 'Return failed', apiErrorMessage(err));
+      showToast('error', 'The return was not saved', apiErrorMessage(err));
     },
   });
 
@@ -170,15 +181,17 @@ export function SalesReturnsPage() {
     onSuccess: () => {
       syncEntity(qc, 'creditNotes', { businessId: activeOrg?.organizationId });
       setApplyModalCn(null);
-      showToast('success', 'Credit note applied to invoice');
+      showToast('success', 'The bill is lower by this amount');
     },
     onError: (err) => {
-      showToast('error', 'Apply failed', apiErrorMessage(err));
+      showToast('error', 'The credit note was not used', apiErrorMessage(err));
     },
   });
 
-  const finalizedInvoices = (invoicesQ.data?.items ?? []).filter((i) =>
-    ['finalized', 'partially_paid', 'paid'].includes(i.status),
+  const finalizedInvoices = (invoicesQ.data?.items ?? []).filter(
+    (i) =>
+      ['finalized', 'partially_paid', 'paid'].includes(i.status) &&
+      ['tax_invoice', 'pos_bill', 'export_tax'].includes(i.docType),
   );
   const unpaidInvoices = (invoicesQ.data?.items ?? []).filter(
     (i) =>
@@ -188,19 +201,36 @@ export function SalesReturnsPage() {
   );
 
   const returnCols: ColumnDef<SalesReturnRow>[] = [
-    { key: 'returnNumber', header: 'Return #', render: (r) => <span className="font-mono font-medium">{r.returnNumber}</span> },
-    { key: 'returnDate', header: 'Date', render: (r) => formatDate(r.returnDate) },
-    { key: 'invoiceNumber', header: 'Original Invoice', render: (r) => <span className="font-mono text-xs">{r.invoiceNumber}</span> },
-    { key: 'customerName', header: 'Customer', render: (r) => r.customerName },
-    { key: 'reason', header: 'Reason', render: (r) => <span className="text-xs text-ink-secondary">{r.reason}</span> },
-    { key: 'totalAmount', header: 'Credit Value', align: 'right', render: (r) => <span className="font-semibold">{formatCurrency(r.totalAmount, currency)}</span> },
+    {
+      key: 'customerName',
+      header: 'Customer',
+      render: (r) => (
+        <>
+          <OpenRow onClick={() => setViewing(r)}>{r.customerName}</OpenRow>
+          <span className="block text-ink-secondary">{r.returnNumber}</span>
+        </>
+      ),
+    },
+    { key: 'returnDate', header: 'Taken back on', render: (r) => formatDate(r.returnDate) },
+    { key: 'invoiceNumber', header: 'From bill', render: (r) => (
+        <Link to={`/sales/invoices/${r.salesInvoiceId}`} className="font-semibold text-brand hover:underline">
+          {r.invoiceNumber}
+        </Link>
+      ) },
+    { key: 'reason', header: 'Why', render: (r) => <span className="whitespace-normal">{r.reason}</span> },
+    {
+      key: 'totalAmount',
+      header: 'Value',
+      align: 'right',
+      render: (r) => <span className="font-semibold">{formatCurrency(r.totalAmount, currency)}</span>,
+    },
     { key: 'status', header: 'Status', render: (r) => <StatusBadge status={r.status} /> },
     {
       key: 'actions',
-      header: 'Share',
+      header: '',
       align: 'right',
       render: (r) => (
-        <div className="flex justify-end">
+        <RowActions>
           <WhatsAppShareButton
             compact
             variant="ghost"
@@ -212,24 +242,55 @@ export function SalesReturnsPage() {
             totalAmount={r.totalAmount}
             currency={currency}
           />
-        </div>
+        </RowActions>
       ),
     },
   ];
 
   const creditCols: ColumnDef<CreditNoteRow>[] = [
-    { key: 'creditNoteNumber', header: 'Credit Note #', render: (c) => <span className="font-mono font-medium">{c.creditNoteNumber}</span> },
-    { key: 'issueDate', header: 'Issued', render: (c) => formatDate(c.issueDate) },
-    { key: 'returnNumber', header: 'Return Ref', render: (c) => <span className="font-mono text-xs">{c.returnNumber || '-'}</span> },
-    { key: 'totalAmount', header: 'Total Credit', align: 'right', render: (c) => formatCurrency(c.totalAmount, currency) },
-    { key: 'remainingAmount', header: 'Open Balance', align: 'right', render: (c) => <span className="font-semibold">{formatCurrency(c.remainingAmount, currency)}</span> },
+    {
+      key: 'customerName',
+      header: 'Customer',
+      render: (c) => (
+        <>
+          <span className="font-semibold">{c.customerName || 'No saved customer'}</span>
+          <span className="block text-ink-secondary">{c.creditNoteNumber}</span>
+        </>
+      ),
+    },
+    { key: 'issueDate', header: 'Date', render: (c) => formatDate(c.issueDate) },
+    { key: 'totalAmount', header: 'Amount', align: 'right', render: (c) => formatCurrency(c.totalAmount, currency) },
+    {
+      key: 'remainingAmount',
+      header: 'Not used yet',
+      align: 'right',
+      render: (c) => <span className="font-semibold">{formatCurrency(c.remainingAmount, currency)}</span>,
+    },
     { key: 'status', header: 'Status', render: (c) => <StatusBadge status={c.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (c) => (
-        <div className="flex justify-end gap-1.5">
+        <RowActions>
+          {canApply && c.customerId && Number(c.remainingAmount) > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setApplyModalCn(c);
+                setApplyTargetInvoiceId('');
+                setApplyAmount(c.remainingAmount);
+              }}
+            >
+              Use on a bill
+            </Button>
+          )}
+          {canRefund && Number(c.remainingAmount) > 0 && (
+            <Button size="sm" variant="secondary" onClick={() => setRefunding(c)}>
+              Give money back
+            </Button>
+          )}
           <WhatsAppShareButton
             compact
             variant="ghost"
@@ -241,20 +302,69 @@ export function SalesReturnsPage() {
             totalAmount={c.totalAmount}
             currency={currency}
           />
-          {canApply && Number(c.remainingAmount) > 0 && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                setApplyModalCn(c);
-                setApplyTargetInvoiceId('');
-                setApplyAmount(c.remainingAmount);
-              }}
-            >
-              <ArrowRight className="w-3.5 h-3.5 mr-1" />
-              Apply to Invoice
-            </Button>
-          )}
+        </RowActions>
+      ),
+    },
+  ];
+
+  const lineOf = (id: string) => returnLines[id] ?? { qty: '0', condition: 'saleable' as const };
+  const updateReturnLine = (id: string, change: Partial<{ qty: string; condition: 'saleable' | 'damaged' }>) =>
+    setReturnLines((p) => ({ ...p, [id]: { ...lineOf(id), ...change } }));
+
+  const left = (it: { quantity: string; returnedQuantity: string }) =>
+    Math.max(0, Number((Number(it.quantity) - Number(it.returnedQuantity)).toFixed(3)));
+
+  const itemColumns: ColumnDef<InvoiceDetailForReturn['items'][number]>[] = [
+    {
+      key: 'productNameSnapshot',
+      header: 'Product',
+      render: (it) => <span className="font-semibold">{it.productNameSnapshot}</span>,
+    },
+    {
+      key: 'quantity',
+      header: 'They bought',
+      align: 'right',
+      render: (it) => `${formatNumber(it.quantity, 3)} ${it.unitNameSnapshot}`,
+    },
+    {
+      key: 'left',
+      header: 'Can still come back',
+      align: 'right',
+      render: (it) => (left(it) > 0 ? formatNumber(left(it), 3) : 'All returned'),
+    },
+    {
+      key: 'back',
+      header: 'Taking back',
+      render: (it) => (
+        <div className="w-28">
+          <Input
+            {...quantityInputProps(
+              // Older bills may hold part quantities of a whole unit.
+              Number.isInteger(Number(it.quantity)) ? it.unitNameSnapshot : null,
+              { allowZero: true },
+            )}
+            max={left(it)}
+            aria-label={`${it.productNameSnapshot} to take back`}
+            value={lineOf(it.id).qty}
+            onChange={(e) => updateReturnLine(it.id, { qty: e.target.value })}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'condition',
+      header: 'Condition',
+      render: (it) => (
+        <div className="w-52 max-w-full">
+          <Select
+            searchable={false}
+            aria-label={`Condition of ${it.productNameSnapshot}`}
+            value={lineOf(it.id).condition}
+            onChange={(e) => updateReturnLine(it.id, { condition: e.target.value as 'saleable' | 'damaged' })}
+          >
+            <option value="saleable">Good, back into stock</option>
+            <option value="damaged">Damaged, not for sale</option>
+          </Select>
         </div>
       ),
     },
@@ -265,71 +375,82 @@ export function SalesReturnsPage() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Sales Returns & Credit Notes"
-        subtitle="Record customer item returns with saleable/damaged stock disposition and apply credit notes"
+        title="Sales returns"
+        subtitle="Take goods back from a customer. The bill they came from gets lower at once, and what is left stays on a credit note."
         actions={
           canReturn ? (
             <Button onClick={() => setCreateOpen(true)}>
-              <Plus className="w-4 h-4 mr-1.5" />
-              Record Sales Return
+              <Plus className="h-4 w-4" />
+              New return
             </Button>
           ) : undefined
         }
       />
 
-      <div className="flex gap-2 border-b border-line pb-2">
-        <Button
-          size="sm"
-          variant={tab === 'returns' ? 'primary' : 'secondary'}
-          onClick={() => {
-            setTab('returns');
+      <Tabs
+        label="Sales returns"
+        value={tab}
+        onChange={(id) => {
+          setTab(id);
+          setSearch('');
+          setPage(1);
+        }}
+        tabs={[
+          { id: 'returns', label: 'Goods taken back' },
+          { id: 'credits', label: 'Credit notes' },
+        ]}
+      />
+
+      {tab === 'returns' ? (
+        <DataTable
+          columns={returnCols}
+          data={returnsQ.data?.items ?? []}
+          rowKey={(r) => r.id}
+          isLoading={returnsQ.isLoading}
+          error={returnsQ.isError ? apiErrorMessage(returnsQ.error) : null}
+          search={search}
+          onSearchChange={(v) => {
+            setSearch(v);
             setPage(1);
           }}
-        >
-          <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
-          Sales Returns
-        </Button>
-        <Button
-          size="sm"
-          variant={tab === 'credits' ? 'primary' : 'secondary'}
-          onClick={() => {
-            setTab('credits');
+          searchPlaceholder="Search return no. or bill no."
+          emptyTitle="Nothing taken back"
+          emptyMessage="Use New return when a customer brings goods back."
+          pagination={returnsQ.data?.pagination}
+          onPageChange={setPage}
+        />
+      ) : (
+        <DataTable
+          columns={creditCols}
+          data={creditNotesQ.data?.items ?? []}
+          rowKey={(c) => c.id}
+          isLoading={creditNotesQ.isLoading}
+          search={search}
+          onSearchChange={(v) => {
+            setSearch(v);
             setPage(1);
           }}
-        >
-          Credit Notes
-        </Button>
-      </div>
+          searchPlaceholder="Search customer or note no."
+          error={creditNotesQ.isError ? apiErrorMessage(creditNotesQ.error) : null}
+          emptyTitle={search ? 'No credit note found' : 'No credit notes yet'}
+          emptyMessage={search ? 'Try another name or number.' : 'Each return makes one.'}
+          pagination={creditNotesQ.data?.pagination}
+          onPageChange={setPage}
+        />
+      )}
 
-      <Card className="p-0 overflow-hidden">
-        {tab === 'returns' ? (
-          <DataTable
-            columns={returnCols}
-            data={returnsQ.data?.items ?? []}
-            rowKey={(r) => r.id}
-            isLoading={returnsQ.isLoading}
-            search={search}
-            onSearchChange={(v) => {
-              setSearch(v);
-              setPage(1);
-            }}
-            searchPlaceholder="Search return # or invoice #..."
-            pagination={returnsQ.data?.pagination}
-            onPageChange={setPage}
-          />
-        ) : (
-          <DataTable
-            columns={creditCols}
-            data={creditNotesQ.data?.items ?? []}
-            rowKey={(c) => c.id}
-            isLoading={creditNotesQ.isLoading}
-            pagination={creditNotesQ.data?.pagination}
-            onPageChange={setPage}
-          />
-        )}
-      </Card>
-
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Record Sales Return" maxWidth="max-w-3xl">
+      <Slip
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="New return"
+        hint="Good pieces go back into stock. The value is taken off this bill, and the rest is kept on a credit note."
+        width="full"
+        facts={[
+          { label: 'Customer', value: invoiceDetailQ.data?.invoice.customerNameSnapshot },
+          { label: 'Bill no.', value: invoiceDetailQ.data?.invoice.invoiceNumber },
+          { label: 'Products coming back', value: Object.values(returnLines).filter((l) => Number(l.qty) > 0).length },
+        ]}
+      >
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -338,110 +459,52 @@ export function SalesReturnsPage() {
           }}
         >
           <Select
-            label="Finalized Sales Invoice"
+            label="From which bill?"
             required
             value={selectedInvoiceId}
             onChange={(e) => setSelectedInvoiceId(e.target.value)}
           >
-            <option value="">Select finalized invoice...</option>
+            <option value="">Choose a bill</option>
             {finalizedInvoices.map((inv) => (
               <option key={inv.id} value={inv.id}>
-                {inv.invoiceNumber} | {inv.customerNameSnapshot}
+                {inv.customerNameSnapshot}, {inv.invoiceNumber}
               </option>
             ))}
           </Select>
 
           {invoiceDetailQ.data && (
-            <div className="border border-line rounded-md overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-canvas text-xs text-ink-secondary uppercase">
-                  <tr>
-                    <th className="px-3 py-2 text-left">Item</th>
-                    <th className="px-3 py-2 text-right">Billed Qty</th>
-                    <th className="px-3 py-2 text-right">Return Qty</th>
-                    <th className="px-3 py-2 text-left">Condition</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {invoiceDetailQ.data.items.map((it) => {
-                    const st = returnLines[it.id] ?? { qty: '0', condition: 'saleable' };
-                    return (
-                      <tr key={it.id}>
-                        <td className="px-3 py-2">
-                          <span className="font-medium text-ink">{it.productNameSnapshot}</span>
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono">{it.quantity}</td>
-                        <td className="px-3 py-2 text-right">
-                          <input
-                            {...quantityInputProps(
-                                // Older bills may hold part quantities of a whole unit.
-                                Number.isInteger(Number(it.quantity)) ? it.unitNameSnapshot : null,
-                                { allowZero: true },
-                              )}
-                            max={it.quantity}
-                            className="w-24 h-8 px-2 text-right rounded border border-line-strong bg-surface text-ink text-xs"
-                            value={st.qty}
-                            onChange={(e) =>
-                              setReturnLines((p) => ({
-                                ...p,
-                                [it.id]: { ...st, qty: e.target.value },
-                              }))
-                            }
-                          />
-                        </td>
-                        <td className="px-3 py-2">
-                          <div className="w-48">
-                            <Select
-                              size="sm"
-                              searchable={false}
-                              aria-label="Return item condition"
-                              value={st.condition}
-                              onChange={(e) =>
-                                setReturnLines((p) => ({
-                                  ...p,
-                                  [it.id]: {
-                                    ...st,
-                                    condition: e.target.value as 'saleable' | 'damaged',
-                                  },
-                                }))
-                              }
-                            >
-                              <option value="saleable">Saleable (Restock)</option>
-                              <option value="damaged">Damaged (Exclude Stock)</option>
-                            </Select>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <DataTable columns={itemColumns} data={invoiceDetailQ.data.items} rowKey={(it) => it.id} />
           )}
 
           <Textarea
-            label="Reason for Return"
+            label="Why did it come back?"
             required
             rows={2}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
           />
 
-          <div className="flex justify-end gap-2">
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={createMutation.isPending}>
-              Submit Return &amp; Issue Credit Note
+              Save return
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
 
-      <Modal
+      <Slip
         open={Boolean(applyModalCn)}
         onClose={() => setApplyModalCn(null)}
-        title={`Apply Credit Note ${applyModalCn?.creditNoteNumber || ''}`}
+        title={`Use credit note ${applyModalCn?.creditNoteNumber || ''}`}
+        hint="Choose the bill the customer should pay less on."
+        facts={[
+          { label: 'Customer', value: applyModalCn?.customerName },
+          { label: 'Left on it', value: formatCurrency(applyModalCn?.remainingAmount, currency) },
+          { label: 'Using now', value: applyAmount && formatCurrency(applyAmount, currency) },
+        ]}
       >
         <form
           className="space-y-4"
@@ -450,44 +513,67 @@ export function SalesReturnsPage() {
             applyMutation.mutate();
           }}
         >
-          <p className="text-xs text-ink-secondary">
-            Available open balance:{' '}
-            <strong className="text-ink">
-              {formatCurrency(applyModalCn?.remainingAmount ?? 0, currency)}
-            </strong>
+          <p className="lg:hidden text-sm text-ink-secondary">
+            {formatCurrency(applyModalCn?.remainingAmount, currency)} is left on it.
           </p>
           <Select
-            label="Target Unpaid Invoice"
+            label="On which bill?"
             required
             value={applyTargetInvoiceId}
-            onChange={(e) => setApplyTargetInvoiceId(e.target.value)}
+            onChange={(e) => {
+              setApplyTargetInvoiceId(e.target.value);
+              const bill = unpaidInvoices.find((b) => b.id === e.target.value);
+              const most = Math.min(Number(bill?.balanceDue ?? Infinity), Number(applyModalCn?.remainingAmount ?? 0));
+              setApplyAmount(String(most));
+            }}
           >
-            <option value="">Select unpaid invoice...</option>
+            <option value="">Choose an unpaid bill</option>
             {unpaidInvoices.map((inv) => (
               <option key={inv.id} value={inv.id}>
-                {inv.invoiceNumber} | Due: {formatCurrency(inv.balanceDue, currency)}
+                {inv.invoiceNumber}, {formatCurrency(inv.balanceDue, currency)} to pay
               </option>
             ))}
           </Select>
           <Input
-            label="Amount to Apply"
+            label="Amount"
             type="number"
             min="0.01"
+            max={Math.min(
+              Number(unpaidInvoices.find((b) => b.id === applyTargetInvoiceId)?.balanceDue ?? Infinity),
+              Number(applyModalCn?.remainingAmount ?? 0),
+            )}
             step="0.01"
             required
             value={applyAmount}
             onChange={(e) => setApplyAmount(e.target.value)}
           />
-          <div className="flex justify-end gap-2">
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setApplyModalCn(null)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={applyMutation.isPending}>
-              Apply Credit
+              Use it
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
+
+      <ReturnView
+        row={viewing}
+        side="sales"
+        party={viewing?.customerName}
+        bill={viewing?.invoiceNumber}
+        currency={currency}
+        onClose={() => setViewing(null)}
+      />
+      <MoneyForm
+        open={Boolean(refunding)}
+        onClose={() => setRefunding(null)}
+        side="customer"
+        isRefund
+        partyId={refunding?.customerId ?? ''}
+        note={refunding}
+      />
     </div>
   );
 }

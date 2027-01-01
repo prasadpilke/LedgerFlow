@@ -1,38 +1,58 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Ban, CheckCircle, CreditCard, Edit2, Printer } from 'lucide-react';
+import { Printer } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { SignatoryBlock } from '../../components/SignatoryBlock';
-import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
+import { BillPaper, type BillDesign, type PaperSize } from '../../components/BillPaper';
+import {
+  AccountChoice,
+  MethodOptions,
+  newPaymentDetails,
+  newSaveKey,
+  PaymentFields,
+  paymentPayload,
+  type PaymentMethod,
+} from '../../components/PaymentFields';
+import { Button, LinkButton } from '../../components/ui/Button';
+import { PageHeader, Sheet } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
+import { LoadError } from '../../components/ui/LoadError';
 import { Modal } from '../../components/ui/Modal';
-import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
 import { Select } from '../../components/ui/Select';
+import { Choice } from '../../components/ui/Tabs';
+import { UndoPayment } from '../../components/UndoPayment';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { salesDocPermission } from '../../lib/salesDocAccess';
+import { salesDocHeading, salesDocList, salesDocName } from '../../lib/salesDocs';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { DocumentSignatory, SalesInvoice, SalesInvoiceItem } from '../../types/api';
-import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
-import { resolveImageUrl } from '../../utils/imageUrl';
+import { codeLabel, formatCurrency, formatDate } from '../../utils/format';
 
 interface InvoiceDetailResponse {
   invoice: SalesInvoice;
   items: SalesInvoiceItem[];
   payments: Array<{
     id: string;
+    paymentId: string;
     paymentNumber: string;
     paymentDate: string;
     paymentMethod: string;
     referenceNumber: string | null;
     allocatedAmount: string;
   }>;
+  /** Credit notes and TDS that made the bill less. */
+  otherSettlements: Array<{ kind: 'note' | 'tds'; id: string; number: string; day: string; amount: string }>;
+  /** The quotation, order or other paper this bill was made from. */
+  madeFrom: Array<{ kind: 'quotation' | 'order' | 'document'; id: string; number: string }>;
+  /** Money the customer has paid ahead and that can still be used. */
+  advance: string;
   organization: {
     name: string;
     addressLine1: string | null;
+    addressLine2: string | null;
     city: string | null;
     state: string | null;
     pinCode: string | null;
@@ -41,20 +61,33 @@ interface InvoiceDetailResponse {
     gstRegistered: boolean;
     gstin: string | null;
     currency: string;
+    logoUrl: string | null;
   };
   invoiceSettings: {
-    showBusinessGstin: boolean;
     showBusinessAddress: boolean;
     showBankDetails: boolean;
     bankDetails: string | null;
-    defaultPaymentTerms: string | null;
     footerText?: string | null;
-    printTemplate?: string;
-    paperSize?: string;
+    printTemplate?: BillDesign;
+    paperSize?: PaperSize;
+    counterPaperSize?: PaperSize | null;
     visibleFields?: Record<string, boolean>;
   } | null;
   signatory: DocumentSignatory | null;
 }
+
+/** Goods travel with these papers, so these can have an e-way bill. */
+const TRAVELS = ['tax_invoice', 'pos_bill', 'export_tax', 'dispatch_challan'];
+/** Goods can come back on these. */
+const RETURNABLE = ['tax_invoice', 'pos_bill', 'export_tax'];
+/** Nobody pays on these. */
+const NOT_PAYABLE = ['proforma', 'export_proforma', 'dispatch_challan'];
+
+const SOURCE: Record<InvoiceDetailResponse['madeFrom'][number]['kind'], { label: string; to: (id: string) => string }> = {
+  quotation: { label: 'quotation', to: () => '/sales/quotations' },
+  order: { label: 'sales order', to: () => '/sales/orders' },
+  document: { label: 'paper', to: (id) => `/sales/invoices/${id}` },
+};
 
 /** The number the e-way bill portal returned for this invoice. */
 function EwayBillNumberField({ invoice }: { invoice: SalesInvoice }) {
@@ -68,29 +101,27 @@ function EwayBillNumberField({ invoice }: { invoice: SalesInvoice }) {
     onSuccess: () => {
       syncEntity(qc, 'invoices');
       qc.invalidateQueries({ queryKey: ['eway-bills'] });
-      showToast('success', value ? 'E-way bill number saved' : 'E-way bill number removed');
+      showToast('success', value ? 'E-way bill no. saved' : 'E-way bill no. removed');
     },
-    onError: (err) => showToast('error', 'Could not save the number', apiErrorMessage(err)),
+    onError: (err) => showToast('error', 'The number was not saved', apiErrorMessage(err)),
   });
 
   return (
     <form
-      className="no-print flex flex-wrap items-end gap-2"
+      className="p-4 flex items-end gap-2"
       onSubmit={(e) => {
         e.preventDefault();
         saveMutation.mutate();
       }}
     >
-      <div className="w-64">
-        <Input
-          label="E-Way Bill No. (EBN)"
-          inputMode="numeric"
-          maxLength={12}
-          placeholder="12 digits from ewaybillgst.gov.in"
-          value={value}
-          onChange={(e) => setValue(e.target.value.replace(/\D/g, ''))}
-        />
-      </div>
+      <Input
+        label="E-way bill no."
+        inputMode="numeric"
+        maxLength={12}
+        placeholder="12 digits from ewaybillgst.gov.in"
+        value={value}
+        onChange={(e) => setValue(e.target.value.replace(/\D/g, ''))}
+      />
       <Button
         type="submit"
         variant="secondary"
@@ -111,11 +142,21 @@ export function InvoiceDetailPage() {
 
   const [payModal, setPayModal] = useState(false);
   const [payAmount, setPayAmount] = useState('');
-  const [payMethod, setPayMethod] = useState<'cash' | 'upi' | 'card' | 'bank_transfer'>('upi');
-  const [payRef, setPayRef] = useState('');
+  const [payDetails, setPayDetails] = useState(newPaymentDetails());
+  const [payKey, setPayKey] = useState('');
 
   const [cancelModal, setCancelModal] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
+  const [givingBack, setGivingBack] = useState<'now' | 'later'>('later');
+  const [refundMethod, setRefundMethod] = useState<PaymentMethod>('cash');
+  const [refundAccount, setRefundAccount] = useState('');
+
+  const openPayment = (due: string) => {
+    setPayAmount(String(Number(due)));
+    setPayDetails(newPaymentDetails());
+    setPayKey(newSaveKey(`inv-pay-${id}`));
+    setPayModal(true);
+  };
 
   const detailQ = useQuery({
     queryKey: ['invoice-detail', id],
@@ -124,13 +165,16 @@ export function InvoiceDetailPage() {
   });
 
   const finalizeMutation = useMutation({
-    mutationFn: () => apiClient.post(`/sales/invoices/${id}/finalize`, {}),
-    onSuccess: () => {
+    mutationFn: () => apiClient.post<{ invoice: SalesInvoice }>(`/sales/invoices/${id}/finalize`, {}),
+    onSuccess: ({ invoice }) => {
       syncEntity(qc, 'invoices');
-      showToast('success', 'Invoice finalized and stock updated');
+      showToast('success', 'Bill finished');
+      // A draft cannot hold a payment, so this is the moment to ask for it.
+      const open = Number(invoice.balanceDue) > 0 && !NOT_PAYABLE.includes(invoice.docType ?? '');
+      if (open && hasPermission('payment_receipts:create')) openPayment(invoice.balanceDue);
     },
     onError: (err) => {
-      showToast('error', 'Finalize failed', apiErrorMessage(err));
+      showToast('error', 'The bill was not finished', apiErrorMessage(err));
     },
   });
 
@@ -140,72 +184,120 @@ export function InvoiceDetailPage() {
         partyType: 'customer',
         salesInvoiceId: id,
         amount: Number(payAmount),
-        paymentMethod: payMethod,
-        referenceNumber: payRef || undefined,
-        idempotencyKey: `inv-pay-${id}-${Date.now()}`,
+        ...paymentPayload(payDetails),
+        idempotencyKey: payKey,
       }),
     onSuccess: () => {
       syncEntity(qc, 'payments');
-      showToast('success', 'Payment recorded');
+      showToast('success', 'Payment saved');
       setPayModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Payment failed', apiErrorMessage(err));
+      showToast('error', 'The payment was not saved', apiErrorMessage(err));
     },
   });
 
+  const advanceMutation = useMutation({
+    mutationFn: () => apiClient.post('/payments/use-advance', { partyType: 'customer', billId: id }),
+    onSuccess: () => {
+      syncEntity(qc, 'payments');
+      showToast('success', 'The money they paid ahead is used for this bill');
+    },
+    onError: (err) => showToast('error', 'The money was not used', apiErrorMessage(err)),
+  });
+
   const cancelMutation = useMutation({
-    mutationFn: () => apiClient.post(`/sales/invoices/${id}/cancel`, { reason: cancelReason }),
+    mutationFn: () =>
+      apiClient.post(`/sales/invoices/${id}/cancel`, {
+        reason: cancelReason,
+        refund:
+          paid > 0 && givingBack === 'now'
+            ? { paymentMethod: refundMethod, bankAccountId: refundAccount || undefined }
+            : undefined,
+      }),
     onSuccess: () => {
       syncEntity(qc, 'invoices');
-      showToast('success', 'Invoice cancelled and stock reversed');
+      syncEntity(qc, 'payments');
+      showToast('success', 'Bill cancelled');
       setCancelModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Cancellation failed', apiErrorMessage(err));
+      showToast('error', 'The bill was not cancelled', apiErrorMessage(err));
     },
   });
 
   const d = detailQ.data;
   const inv = d?.invoice;
   const org = d?.organization;
-  const currency = org?.currency || 'INR';
-  // A bill made without GST carries no GSTIN; zero-rated export bills still do.
+  const design = d?.invoiceSettings;
+  const currency = inv?.currencyCode || org?.currency || 'INR';
+  // A bill made without GST carries no GSTIN; zero-rated export bills still do. A bill with GST keeps
+  // the GSTIN it was made with, also after GST was switched off.
   const showsGstin = Boolean(
-    org?.gstRegistered && org.gstin && (inv?.gstApplicable || inv?.docType?.startsWith('export')),
+    org?.gstin && (inv?.gstApplicable || (org.gstRegistered && inv?.docType?.startsWith('export'))),
   );
+
+  const ownTerms = inv?.termsAndConditions || inv?.paymentTerms;
+  // "Due on receipt" would contradict a later due date, which is printed at the top.
+  const terms =
+    inv?.dueDate && inv.dueDate > inv.invoiceDate && /^due on receipt$/i.test(ownTerms ?? '') ? null : ownTerms;
+
+  const isDraft = inv?.status === 'draft';
+  const isCancelled = inv?.status === 'cancelled';
+  const canCreate = hasPermission(salesDocPermission(inv?.docType, 'create'));
+  const canEdit = hasPermission(salesDocPermission(inv?.docType, 'edit'));
+  const canCancel =
+    inv && !isCancelled && inv.status !== 'converted' && hasPermission(salesDocPermission(inv.docType, 'delete'));
+  const canReturn =
+    inv &&
+    ['finalized', 'partially_paid', 'paid'].includes(inv.status) &&
+    RETURNABLE.includes(inv.docType ?? '') &&
+    hasPermission('credit_notes:create');
+  const paid = (d?.payments ?? []).reduce((sum, p) => sum + Number(p.allocatedAmount), 0);
+  const advance = Number(d?.advance ?? 0);
+  const canUseAdvance =
+    advance > 0 &&
+    (inv?.status === 'finalized' || inv?.status === 'partially_paid') &&
+    hasPermission('payment_receipts:create');
 
   return (
     <div className="space-y-5">
       <div className="no-print">
-        <Link to="/sales/invoices" className="inline-flex items-center gap-1 text-xs text-ink-secondary hover:text-ink mb-3">
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Back to All Invoices
-        </Link>
-
         <PageHeader
-          title={inv ? `Invoice ${inv.invoiceNumber}` : 'Invoice Details'}
-          subtitle={inv ? `${inv.customerNameSnapshot} · ${formatDate(inv.invoiceDate)}` : undefined}
+          back={salesDocList(inv?.docType)}
+          title={inv ? `${inv.customerNameSnapshot}, ${inv.invoiceNumber}` : 'Invoice'}
           actions={
             inv && (
               <>
+                {isDraft && (canCreate || canEdit) && (
+                  <Button onClick={() => finalizeMutation.mutate()} isLoading={finalizeMutation.isPending}>
+                    Finish this bill
+                  </Button>
+                )}
+                {(inv.status === 'finalized' || inv.status === 'partially_paid') &&
+                  Number(inv.balanceDue) > 0 &&
+                  hasPermission('payment_receipts:create') && (
+                    <Button
+                      onClick={() => openPayment(inv.balanceDue)}
+                    >
+                      Take a payment
+                    </Button>
+                  )}
+                {isDraft && canEdit && (
+                  <LinkButton variant="secondary" to={`/sales/invoices/${inv.id}/edit`}>
+                    Edit
+                  </LinkButton>
+                )}
                 <Button variant="secondary" onClick={() => window.print()}>
-                  <Printer className="h-4 w-4" />
-                  Print / PDF
+                  <Printer className="h-4 w-4" strokeWidth={1.75} />
+                  Print or save as PDF
                 </Button>
                 <WhatsAppShareButton
+                  size="md"
                   documentType="INVOICE"
                   documentId={inv.id}
                   documentNumber={inv.invoiceNumber}
-                  documentLabel={
-                    inv.docType === 'proforma'
-                      ? 'Proforma Bill'
-                      : inv.docType === 'pos_bill'
-                        ? 'POS Receipt'
-                        : inv.docType === 'dispatch_challan'
-                          ? 'Dispatch Challan'
-                          : 'Invoice'
-                  }
+                  documentLabel={salesDocName(inv.docType)}
                   customerName={inv.customerNameSnapshot}
                   customerPhone={inv.customerPhoneSnapshot}
                   totalAmount={inv.grandTotal}
@@ -213,345 +305,306 @@ export function InvoiceDetailPage() {
                   businessName={org?.name}
                   currency={currency}
                 />
-                {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'edit')) && (
-                  <Link
-                    to={`/sales/invoices/${inv.id}/edit`}
-                    className="inline-flex items-center gap-1.5 h-[38px] px-4 rounded-md border border-line-strong bg-surface text-ink text-sm font-medium hover:bg-surface-subtle"
-                  >
-                    <Edit2 className="h-4 w-4" />
-                    Edit
-                  </Link>
-                )}
-                {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'create'), salesDocPermission(inv.docType, 'edit')) && (
-                  <Button onClick={() => finalizeMutation.mutate()} isLoading={finalizeMutation.isPending}>
-                    <CheckCircle className="h-4 w-4" />
-                    Finalize Invoice
-                  </Button>
-                )}
-                {(inv.status === 'finalized' || inv.status === 'partially_paid') &&
-                  Number(inv.balanceDue) > 0 &&
-                  hasPermission('payment_receipts:create') && (
-                    <Button
-                      onClick={() => {
-                        setPayAmount(inv.balanceDue);
-                        setPayModal(true);
-                      }}
-                    >
-                      <CreditCard className="h-4 w-4" />
-                      Record Payment
-                    </Button>
-                  )}
-                {inv.status !== 'draft' && inv.status !== 'cancelled' && hasPermission('credit_notes:create') && (
-                  <Link
-                    to={`/sales/returns?invoiceId=${inv.id}`}
-                    className="inline-flex items-center gap-1.5 h-[38px] px-4 rounded-md border border-line-strong bg-surface text-ink text-sm font-medium hover:bg-surface-subtle"
-                  >
-                    Sales Return
-                  </Link>
-                )}
-                {inv.status !== 'cancelled' && hasPermission(salesDocPermission(inv.docType, 'delete')) && (
-                  <Button variant="danger" onClick={() => setCancelModal(true)}>
-                    <Ban className="h-4 w-4" />
-                    Cancel Invoice
-                  </Button>
-                )}
               </>
             )
           }
         />
       </div>
 
-      {inv &&
-        inv.status !== 'cancelled' &&
-        hasPermission(salesDocPermission(inv.docType, 'create'), salesDocPermission(inv.docType, 'edit')) && (
-          <EwayBillNumberField key={inv.id} invoice={inv} />
-        )}
+      {detailQ.isError && <LoadError onRetry={() => void detailQ.refetch()} />}
 
       {inv && org && (
-        <Card
-          className={`p-6 sm:p-8 print-only-container space-y-6 mx-auto ${
-            d.invoiceSettings?.paperSize === 'thermal_80mm'
-              ? 'max-w-[360px]'
-              : d.invoiceSettings?.paperSize === 'A5'
-                ? 'max-w-xl'
-                : ''
-          }`}
-        >
-          <div
-            className={`flex flex-col sm:flex-row justify-between gap-4 border-b border-line pb-5 ${
-              d.invoiceSettings?.printTemplate === 'modern' ? 'bg-surface-subtle -m-6 sm:-m-8 p-6 sm:p-8 mb-4 rounded-t-lg' : ''
-            }`}
-          >
-            <div>
-              <h2 className="text-lg font-bold text-ink">{org.name}</h2>
-              {d.invoiceSettings?.showBusinessAddress !== false && (
-                <p className="text-xs text-ink-secondary mt-1">
-                  {[org.addressLine1, org.city, org.state, org.pinCode].filter(Boolean).join(', ')}
-                </p>
-              )}
-              {showsGstin && d.invoiceSettings?.showBusinessGstin !== false && (
-                <p className="text-xs font-medium text-ink mt-0.5">GSTIN: {org.gstin}</p>
-              )}
-            </div>
-            <div className="sm:text-right">
-              <p className="text-xs font-semibold uppercase tracking-wider text-ink-secondary">
-                {inv.docType === 'pos_bill'
-                  ? 'POS Receipt'
-                  : inv.docType === 'proforma'
-                    ? 'Proforma Bill'
-                    : inv.docType === 'dispatch_challan'
-                      ? 'Dispatch Challan'
-                      : inv.docType === 'export_tax'
-                        ? 'Export Tax Invoice'
-                        : inv.docType === 'export_proforma'
-                          ? 'Export Proforma'
-                          : inv.docType === 'sales_adjustment'
-                            ? 'Sales Adjustment'
-                            : inv.gstApplicable
-                              ? 'Tax Invoice'
-                              : 'Sales Invoice'}
-              </p>
-              <p className="text-base font-bold text-ink mt-0.5">{inv.invoiceNumber}</p>
-              <p className="text-xs text-ink-secondary">Date: {formatDate(inv.invoiceDate)}</p>
-              {inv.dueDate && <p className="text-xs text-ink-secondary">Due: {formatDate(inv.dueDate)}</p>}
-              <div className="mt-1.5">
-                <StatusBadge status={inv.status} />
-              </div>
-            </div>
+        <>
+          <div className="max-w-4xl mx-auto">
+            <BillPaper
+              title={salesDocHeading(inv)}
+              status={inv.status}
+              business={{
+                name: org.name,
+                address:
+                  design?.showBusinessAddress === false
+                    ? null
+                    : [org.addressLine1, org.addressLine2, org.city, org.state, org.pinCode].filter(Boolean).join(', '),
+                phone: org.phone,
+                email: org.email,
+                logoUrl: org.logoUrl,
+                gstin: showsGstin ? org.gstin : null,
+              }}
+              party={{
+                name: inv.customerNameSnapshot,
+                phone: inv.customerPhoneSnapshot,
+                email: inv.customerEmailSnapshot,
+                address: inv.billingAddressSnapshot,
+                gstin: inv.customerGstinSnapshot,
+                logoUrl: inv.customerLogoUrl,
+              }}
+              facts={[
+                { label: 'No.', value: inv.invoiceNumber },
+                { label: 'Date', value: formatDate(inv.invoiceDate) },
+                { label: 'Due on', value: inv.dueDate && formatDate(inv.dueDate) },
+                { label: 'Place of supply', value: inv.placeOfSupply || org.state },
+                { label: 'Your order no.', value: inv.customerPoNumber },
+                { label: 'LUT or bond no.', value: inv.lutBondNumber },
+                { label: 'Port code', value: inv.portCode },
+                { label: 'Shipping bill no.', value: inv.shippingBillNumber },
+                { label: 'Shipping bill date', value: inv.shippingBillDate && formatDate(inv.shippingBillDate) },
+                { label: 'E-way bill no.', value: inv.ewayBillNumber },
+              ]}
+              items={d.items.map((it) => ({
+                name: it.productNameSnapshot,
+                code: it.skuSnapshot,
+                hsnSac: it.hsnSacSnapshot,
+                unit: it.unitNameSnapshot,
+                quantity: it.quantity,
+                unitPrice: it.unitPrice,
+                discountAmount: it.discountAmount,
+                taxRate: it.taxRate,
+                taxAmount: it.taxAmount,
+                lineTotal: it.lineTotal,
+                batches: it.batches,
+              }))}
+              withGst={inv.gstApplicable}
+              sums={{
+                ...inv,
+                creditedAmount: d.otherSettlements.reduce((sum, s) => sum + Number(s.amount), 0).toFixed(2),
+              }}
+              currency={currency}
+              remarks={[
+                { label: 'Cancelled because', text: inv.cancellationReason },
+                { label: 'Notes', text: inv.notes },
+                { label: 'Bank details', text: design?.showBankDetails ? design.bankDetails : null },
+                {
+                  label: 'Payments received',
+                  text: [
+                    ...d.payments.map((p) =>
+                      [
+                        `${formatDate(p.paymentDate)}, ${formatCurrency(p.allocatedAmount, currency)}`,
+                        codeLabel(p.paymentMethod),
+                        p.referenceNumber,
+                        p.paymentNumber,
+                      ]
+                        .filter(Boolean)
+                        .join(', '),
+                    ),
+                    ...d.otherSettlements.map(
+                      (s) =>
+                        `${formatDate(s.day)}, ${formatCurrency(s.amount, currency)}, ${s.kind === 'note' ? 'Credit note' : 'TDS'} ${s.number}`,
+                    ),
+                  ].join('\n'),
+                },
+                { label: 'Terms', text: terms },
+              ]}
+              footerText={design?.footerText}
+              signatory={d.signatory}
+              paper={(inv.docType === 'pos_bill' && design?.counterPaperSize) || design?.paperSize}
+              design={design?.printTemplate}
+              show={design?.visibleFields}
+            />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-            <div>
-              <p className="font-semibold uppercase text-ink-secondary mb-1">Bill To</p>
-              {inv.customerLogoUrl && (
-                <img
-                  src={resolveImageUrl(inv.customerLogoUrl)}
-                  alt={`${inv.customerNameSnapshot} logo`}
-                  className="h-12 max-w-[160px] object-contain mb-1"
-                />
-              )}
-              <p className="text-sm font-semibold text-ink">{inv.customerNameSnapshot}</p>
-              {inv.customerPhoneSnapshot && <p className="text-ink-secondary">Phone: {inv.customerPhoneSnapshot}</p>}
-              {inv.customerEmailSnapshot && <p className="text-ink-secondary">Email: {inv.customerEmailSnapshot}</p>}
-              {inv.billingAddressSnapshot && <p className="text-ink-secondary">{inv.billingAddressSnapshot}</p>}
-              {inv.customerGstinSnapshot && <p className="font-medium text-ink mt-0.5">GSTIN: {inv.customerGstinSnapshot}</p>}
-            </div>
-            <div className="sm:text-right">
-              <p className="font-semibold uppercase text-ink-secondary mb-1">Supply Details</p>
-              <p className="text-ink">Place of Supply: {inv.placeOfSupply || org.state || '-'}</p>
-              {inv.ewayBillNumber && <p className="text-ink">E-Way Bill No: {inv.ewayBillNumber}</p>}
-            </div>
-          </div>
-
-          <div className="overflow-x-auto border border-line rounded">
-            <table className="w-full text-left border-collapse text-xs sm:text-sm">
-              <thead>
-                <tr className="bg-surface-bg border-b border-line text-xs font-semibold text-ink-secondary">
-                  <th className="p-2.5">#</th>
-                  <th className="p-2.5">Item</th>
-                  <th className="p-2.5 text-right">Qty</th>
-                  <th className="p-2.5 text-right">Rate</th>
-                  <th className="p-2.5 text-right">Disc</th>
-                  <th className="p-2.5 text-right">Taxable</th>
-                  {inv.gstApplicable && <th className="p-2.5 text-right">Tax</th>}
-                  <th className="p-2.5 text-right">Total</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {d.items.map((item, idx) => (
-                  <tr key={item.id}>
-                    <td className="p-2.5 text-ink-secondary">{idx + 1}</td>
-                    <td className="p-2.5">
-                      <p className="font-medium text-ink">{item.productNameSnapshot}</p>
-                      <p className="text-xs text-ink-secondary">{item.skuSnapshot}</p>
-                    </td>
-                    <td className="p-2.5 text-right">
-                      {formatNumber(item.quantity, 3)} {item.unitNameSnapshot}
-                    </td>
-                    <td className="p-2.5 text-right">{formatCurrency(item.unitPrice, currency)}</td>
-                    <td className="p-2.5 text-right">{formatCurrency(item.discountAmount, currency)}</td>
-                    <td className="p-2.5 text-right">{formatCurrency(item.taxableAmount, currency)}</td>
-                    {inv.gstApplicable && (
-                      <td className="p-2.5 text-right">
-                        {formatCurrency(item.taxAmount, currency)} ({formatNumber(item.taxRate)}%)
-                      </td>
+          <div className="no-print max-w-4xl mx-auto grid gap-5 md:grid-cols-2 items-start">
+            {(d.payments.length > 0 || d.otherSettlements.length > 0 || canUseAdvance) && (
+              <Sheet title="Money for this bill">
+                <ul className="divide-y divide-line">
+                  {d.payments.map((p) => (
+                    <li key={p.id} className="flex flex-wrap items-center gap-x-3 px-4 py-2 text-sm">
+                      <span className="min-w-0 flex-1">
+                        <span className="font-semibold">{formatCurrency(p.allocatedAmount, currency)}</span>
+                        <span className="block text-ink-secondary">
+                          {[codeLabel(p.paymentMethod), formatDate(p.paymentDate), p.paymentNumber].join(', ')}
+                        </span>
+                      </span>
+                      {!isCancelled && (
+                        <UndoPayment
+                          payment={{ id: p.paymentId, paymentNumber: p.paymentNumber, partyType: 'customer' }}
+                        />
+                      )}
+                    </li>
+                  ))}
+                  {d.otherSettlements.map((s) => (
+                    <li key={s.id} className="px-4 py-2 text-sm">
+                      <span className="font-semibold">{formatCurrency(s.amount, currency)}</span>
+                      <span className="block text-ink-secondary">
+                        {s.kind === 'note' ? 'Credit note' : 'TDS'} {s.number}, {formatDate(s.day)}
+                      </span>
+                    </li>
+                  ))}
+                  {canUseAdvance && (
+                    <li className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+                      <span className="min-w-0 flex-1">
+                        {inv.customerNameSnapshot} has paid {formatCurrency(advance, currency)} ahead.
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => advanceMutation.mutate()}
+                        isLoading={advanceMutation.isPending}
+                      >
+                        Use it for this bill
+                      </Button>
+                    </li>
+                  )}
+                </ul>
+              </Sheet>
+            )}
+            {d.madeFrom.length > 0 && (
+              <Sheet title="Made from">
+                <ul className="p-4 space-y-1 text-sm">
+                  {d.madeFrom.map((s) => (
+                    <li key={s.id}>
+                      <Link to={SOURCE[s.kind].to(s.id)} className="font-semibold text-brand hover:underline">
+                        {s.number}
+                      </Link>{' '}
+                      <span className="text-ink-secondary">({SOURCE[s.kind].label})</span>
+                    </li>
+                  ))}
+                </ul>
+              </Sheet>
+            )}
+            {!isCancelled && !isDraft && TRAVELS.includes(inv.docType ?? '') && (canCreate || canEdit) && (
+              <Sheet title="Sending goods by road?">
+                <EwayBillNumberField key={inv.id} invoice={inv} />
+              </Sheet>
+            )}
+            {(canReturn || canCancel) && (
+              <Sheet title="Something to put right?">
+                <div className="p-4 space-y-3">
+                  <p className="text-sm text-ink-secondary">
+                    {isDraft
+                      ? 'A cancelled draft stays in the list, marked cancelled. Your stock does not change.'
+                      : 'Take back only some of the goods, or cancel the whole bill. A cancelled bill stays in the list, and goods that had left your stock go back in.'}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {canReturn && (
+                      <LinkButton size="sm" variant="secondary" to={`/sales/returns?invoiceId=${inv.id}`}>
+                        Take goods back
+                      </LinkButton>
                     )}
-                    <td className="p-2.5 text-right font-medium">{formatCurrency(item.lineTotal, currency)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="flex flex-col sm:flex-row justify-between gap-6">
-            <div className="text-xs text-ink-secondary space-y-2 max-w-md">
-              {inv.notes && (
-                <div>
-                  <p className="font-semibold text-ink">Notes</p>
-                  <p>{inv.notes}</p>
-                </div>
-              )}
-              {inv.cancellationReason && (
-                <div className="p-2.5 rounded bg-status-errorBg border border-status-errorBorder text-status-errorText">
-                  <p className="font-semibold">Cancellation Reason</p>
-                  <p>{inv.cancellationReason}</p>
-                </div>
-              )}
-              {d.invoiceSettings?.showBankDetails && d.invoiceSettings.bankDetails && (
-                <div>
-                  <p className="font-semibold text-ink">Bank Details</p>
-                  <p className="whitespace-pre-line">{d.invoiceSettings.bankDetails}</p>
-                </div>
-              )}
-            </div>
-
-            <div className="w-full max-w-xs space-y-1.5 text-sm">
-              <div className="flex justify-between">
-                <span className="text-ink-secondary">Subtotal</span>
-                <span>{formatCurrency(inv.subtotal, currency)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-ink-secondary">Discount</span>
-                <span>-{formatCurrency(inv.discountAmount, currency)}</span>
-              </div>
-              {inv.gstApplicable && (
-                inv.isInterState ? (
-                  <div className="flex justify-between">
-                    <span className="text-ink-secondary">IGST</span>
-                    <span>{formatCurrency(inv.igstAmount, currency)}</span>
+                    {canCancel && (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => {
+                          // Without a saved customer there is no account to keep the money in.
+                          setGivingBack(inv.customerId ? 'later' : 'now');
+                          setCancelModal(true);
+                        }}
+                      >
+                        Cancel this bill
+                      </Button>
+                    )}
                   </div>
-                ) : (
-                  <>
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">CGST</span>
-                      <span>{formatCurrency(inv.cgstAmount, currency)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-ink-secondary">SGST</span>
-                      <span>{formatCurrency(inv.sgstAmount, currency)}</span>
-                    </div>
-                  </>
-                )
-              )}
-              {Number((inv as unknown as { shippingCharges?: string }).shippingCharges || 0) > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-ink-secondary">Shipping Charges</span>
-                  <span>{formatCurrency((inv as unknown as { shippingCharges: string }).shippingCharges, currency)}</span>
                 </div>
-              )}
-              {Number((inv as unknown as { packagingCharges?: string }).packagingCharges || 0) > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-ink-secondary">Packaging Charges</span>
-                  <span>{formatCurrency((inv as unknown as { packagingCharges: string }).packagingCharges, currency)}</span>
-                </div>
-              )}
-              {Number((inv as unknown as { additionalCharges?: string }).additionalCharges || 0) > 0 && (
-                <div className="flex justify-between">
-                  <span className="text-ink-secondary">Additional Charges</span>
-                  <span>{formatCurrency((inv as unknown as { additionalCharges: string }).additionalCharges, currency)}</span>
-                </div>
-              )}
-              <div className="flex justify-between text-base font-bold border-t border-line pt-2">
-                <span>Grand Total</span>
-                <span>{formatCurrency(inv.grandTotal, currency)}</span>
-              </div>
-              <div className="flex justify-between text-status-successText">
-                <span>Amount Paid</span>
-                <span>{formatCurrency(inv.paidAmount, currency)}</span>
-              </div>
-              <div className="flex justify-between font-semibold text-status-warningText">
-                <span>Balance Due</span>
-                <span>{formatCurrency(inv.balanceDue, currency)}</span>
-              </div>
-            </div>
+              </Sheet>
+            )}
           </div>
-
-          <div className="border-t border-line pt-4 flex flex-col sm:flex-row justify-between items-end gap-4 text-xs text-ink-secondary">
-            <div className="max-w-lg">
-              {(inv as unknown as { termsAndConditions?: string }).termsAndConditions && (
-                <p className="mb-1">
-                  <strong className="text-ink">Terms: </strong>
-                  {(inv as unknown as { termsAndConditions: string }).termsAndConditions}
-                </p>
-              )}
-              {d.invoiceSettings?.footerText && <p>{d.invoiceSettings.footerText}</p>}
-            </div>
-            {d.signatory && <SignatoryBlock signatory={d.signatory} businessName={org.name} />}
-          </div>
-
-          {d.payments.length > 0 && (
-            <div className="border-t border-line pt-4">
-              <p className="text-xs font-semibold uppercase text-ink-secondary mb-2">
-                Recorded Payments
-              </p>
-              <div className="divide-y divide-line text-xs">
-                {d.payments.map((p) => (
-                  <div key={p.id} className="py-1.5 flex justify-between">
-                    <span>
-                      {p.paymentNumber} · {formatDate(p.paymentDate)} ·{' '}
-                      <span className="uppercase">{p.paymentMethod}</span>
-                      {p.referenceNumber ? ` (${p.referenceNumber})` : ''}
-                    </span>
-                    <span className="font-medium">{formatCurrency(p.allocatedAmount, currency)}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </Card>
+        </>
       )}
 
-      <SlideOverDrawer open={payModal} onClose={() => setPayModal(false)} title="Record Customer Payment">
-        <div className="space-y-4">
+      <Slip
+        open={payModal}
+        onClose={() => setPayModal(false)}
+        title="Take a payment"
+        facts={[
+          { label: 'Customer', value: inv?.customerNameSnapshot },
+          { label: 'Bill no.', value: inv?.invoiceNumber },
+          { label: 'Still to pay', value: formatCurrency(inv?.balanceDue, currency) },
+          { label: 'Paying now', value: payAmount && formatCurrency(payAmount, currency) },
+        ]}
+      >
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            payMutation.mutate();
+          }}
+        >
           <Input
             label="Amount"
             type="number"
+            min="0.01"
+            max={Number(inv?.balanceDue ?? 0) || undefined}
             step="0.01"
             value={payAmount}
             onChange={(e) => setPayAmount(e.target.value)}
             required
           />
-          <Select
-            label="Payment Method"
-            value={payMethod}
-            onChange={(e) => setPayMethod(e.target.value as typeof payMethod)}
-          >
-            <option value="upi">UPI</option>
-            <option value="cash">Cash</option>
-            <option value="card">Card</option>
-            <option value="bank_transfer">Bank Transfer</option>
-          </Select>
-          <Input
-            label="Reference #"
-            value={payRef}
-            onChange={(e) => setPayRef(e.target.value)}
-          />
-          <DrawerFooter>
-            <Button variant="secondary" onClick={() => setPayModal(false)}>
+          <PaymentFields value={payDetails} onChange={setPayDetails} moneyIn />
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={() => setPayModal(false)}>
               Cancel
             </Button>
-            <Button onClick={() => payMutation.mutate()} isLoading={payMutation.isPending}>
-              Record Payment
+            <Button type="submit" isLoading={payMutation.isPending}>
+              Save payment
             </Button>
-          </DrawerFooter>
-        </div>
-      </SlideOverDrawer>
+          </SlipFooter>
+        </form>
+      </Slip>
 
-      <Modal open={cancelModal} onClose={() => setCancelModal(false)} title="Cancel Invoice">
+      <Modal open={cancelModal} onClose={() => setCancelModal(false)} title="Cancel this bill?">
         <div className="space-y-4">
-          <p className="text-xs text-ink-secondary">
-            Finalized invoices are never deleted. Cancelling creates an audit record and reverses dispatched stock.
-          </p>
+          <p className="text-sm text-ink-secondary">This cannot be undone. The reason is kept with the bill.</p>
+          {inv?.irn && (
+            <p className="text-sm font-semibold text-status-warningText">
+              This bill has an IRN. Cancel the IRN on the e-invoice portal too.
+            </p>
+          )}
+          {inv?.ewayBillNumber && (
+            <p className="text-sm font-semibold text-status-warningText">
+              This bill has an e-way bill. Cancel that on the e-way bill portal too.
+            </p>
+          )}
+          {paid > 0 && (
+            <div className="space-y-3 rounded-md border border-line p-3">
+              <p className="text-sm text-ink">
+                {inv?.customerNameSnapshot} has paid {formatCurrency(paid, currency)} on this bill. What happens with it?
+              </p>
+              {inv?.customerId ? (
+                <Choice
+                  label="What happens with the money?"
+                  options={[
+                    { id: 'later', label: 'Keep it as paid ahead' },
+                    { id: 'now', label: 'Give it back now' },
+                  ]}
+                  value={givingBack}
+                  onChange={setGivingBack}
+                />
+              ) : (
+                <p className="text-sm text-ink-secondary">The customer is not saved, so the money is given back now.</p>
+              )}
+              {givingBack === 'now' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Select
+                    label="Given back by"
+                    searchable={false}
+                    value={refundMethod}
+                    onChange={(e) => {
+                      setRefundMethod(e.target.value as PaymentMethod);
+                      setRefundAccount('');
+                    }}
+                  >
+                    {MethodOptions()}
+                  </Select>
+                  <AccountChoice
+                    method={refundMethod}
+                    moneyIn={false}
+                    value={refundAccount}
+                    onChange={setRefundAccount}
+                  />
+                </div>
+              )}
+            </div>
+          )}
           <Input
-            label="Cancellation Reason"
+            label="Why?"
             required
             value={cancelReason}
             onChange={(e) => setCancelReason(e.target.value)}
-            placeholder="Order returned / billing error"
+            placeholder="Wrong customer"
           />
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setCancelModal(false)}>
-              Keep Invoice
+              Keep the bill
             </Button>
             <Button
               variant="danger"
@@ -559,7 +612,7 @@ export function InvoiceDetailPage() {
               onClick={() => cancelMutation.mutate()}
               isLoading={cancelMutation.isPending}
             >
-              Confirm Cancellation
+              Cancel the bill
             </Button>
           </div>
         </div>

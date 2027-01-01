@@ -9,6 +9,7 @@ const createShareLinkSchema = z.object({
   documentId: z.string().uuid('Invalid document ID'),
 });
 
+/** Makes the link that is sent on WhatsApp. */
 export function createDocumentShareRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new DocumentShareService(dbProvider);

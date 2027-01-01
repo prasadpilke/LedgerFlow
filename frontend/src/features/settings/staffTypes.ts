@@ -1,4 +1,6 @@
-import type { PermissionFeature } from './PermissionMatrix';
+/** The shape of staff and roles as the server sends them. */
+
+import type { PermissionFeature } from './AccessEditor';
 
 export interface StaffRow {
   membershipId: string;

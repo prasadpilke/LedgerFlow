@@ -2,14 +2,20 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
+import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
+import { LoadError } from '../../components/ui/LoadError';
+import { MoreFields } from '../../components/ui/MoreFields';
 import { Select } from '../../components/ui/Select';
+import { SlipFooter, SlipSheet } from '../../components/ui/Slip';
+import { ToggleRow } from '../../components/ui/ToggleSwitch';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Warehouse } from '../../types/api';
-import { PermissionMatrix } from './PermissionMatrix';
+import { formatMobile } from '../../utils/format';
+import { AccessEditor, menuFacts } from './AccessEditor';
+import { JobCards } from './JobCards';
 import type { RolesResponse, StaffRow } from './staffTypes';
 
 const EMPTY_FORM = {
@@ -22,6 +28,7 @@ const EMPTY_FORM = {
   isActive: true,
 };
 
+/** Adds a staff member or changes what they may do. */
 export function StaffFormPage() {
   const { membershipId } = useParams<{ membershipId: string }>();
   const isEdit = Boolean(membershipId);
@@ -70,9 +77,6 @@ export function StaffFormPage() {
         isActive: member.isActive,
       });
       setPermissions(member.permissions);
-    } else if (roles[0]) {
-      setForm((p) => ({ ...p, roleId: roles[0].id }));
-      setPermissions(roles[0].permissions.filter(canGrant));
     }
     setReady(true);
   });
@@ -101,53 +105,86 @@ export function StaffFormPage() {
       };
       return isEdit
         ? apiClient.put(`/organizations/staff/${membershipId}`, { ...body, isActive: form.isActive })
-        : apiClient.post('/organizations/staff', body);
+        : apiClient.post<{ fullName: string }>('/organizations/staff', body);
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       void qc.invalidateQueries({ queryKey: ['staff'] });
+      const name = (saved as { fullName?: string }).fullName ?? form.fullName.trim();
       showToast(
         'success',
-        isEdit ? 'Staff details saved' : 'Staff member added',
-        isEdit ? undefined : `They can now log in with +91 ${form.mobileNumber} and an OTP.`,
+        isEdit ? 'Staff details saved' : `${name} was added`,
+        isEdit
+          ? undefined
+          : name === form.fullName.trim()
+            ? `They can now log in with +91 ${form.mobileNumber} and an OTP.`
+            : `+91 ${form.mobileNumber} already belongs to ${name}, so they are listed under that name.`,
       );
       navigate('/team/staff');
     },
     onError: (err) => {
-      showToast('error', 'Could not save', apiErrorMessage(err));
+      showToast('error', 'The staff details were not saved', apiErrorMessage(err));
     },
   });
 
-  const handleSave = () => {
+  const handleSave = (formElement: HTMLFormElement) => {
     const next: Record<string, string> = {};
-    if (form.fullName.trim().length < 2) next.fullName = 'Enter the staff name';
+    if (form.fullName.trim().length < 2) next.fullName = 'Enter their name';
     if (!/^[6-9]\d{9}$/.test(form.mobileNumber) && !(isEdit && !member?.mobileNumber && !form.mobileNumber)) {
       next.mobileNumber = 'Enter a valid 10-digit mobile number';
     }
+    if (!form.roleId) next.job = 'Choose their job';
     setErrors(next);
-    if (Object.keys(next).length === 0) saveMutation.mutate();
+    const first = Object.keys(next)[0];
+    if (first) formElement.querySelector<HTMLElement>(`[name="${first}"], #${first}`)?.focus();
+    else saveMutation.mutate();
   };
 
-  const loading = rolesQ.isLoading || (isEdit && staffQ.isLoading);
   const notFound = isEdit && staffQ.isSuccess && (!member || member.isOwner);
 
-  return (
-    <div className="max-w-5xl mx-auto">
-      <PageHeader
-        title={isEdit ? 'Edit Staff' : 'Add Staff'}
-        subtitle="Staff log in with this mobile number and an OTP"
-      />
+  const toStaffList = () => navigate('/team/staff');
 
+  return (
+    <SlipSheet
+      title={isEdit ? 'Edit staff' : 'Add staff'}
+      hint="They log in with their own mobile number and an OTP, so there is no password to share."
+      width="full"
+      onBack={toStaffList}
+      facts={
+        ready
+          ? [
+              { label: 'Name', value: form.fullName },
+              { label: 'Mobile no.', value: form.mobileNumber && formatMobile(`+91${form.mobileNumber}`) },
+              { label: 'Job', value: roles.find((r) => r.id === form.roleId)?.name },
+              ...menuFacts(permissions),
+            ]
+          : undefined
+      }
+    >
       {rolesQ.isError || staffQ.isError ? (
-        <Card className="p-8 text-center text-sm text-status-errorText">Unable to load this page. Please refresh.</Card>
-      ) : loading ? (
-        <Card className="p-8 text-center text-sm text-ink-secondary">Loading staff details...</Card>
+        <LoadError
+          onRetry={() => {
+            void rolesQ.refetch();
+            if (isEdit) void staffQ.refetch();
+          }}
+        />
       ) : notFound ? (
-        <Card className="p-8 text-center text-sm text-ink-secondary">This staff member could not be found.</Card>
+        <Card className="p-8 text-center text-sm text-ink-secondary">This person is not on your staff list.</Card>
+      ) : !ready ? (
+        <p className="py-8 text-center text-sm text-ink-secondary">Loading…</p>
       ) : (
-        <div className="space-y-5">
-          <Card className="p-5">
-            <h2 className="text-base font-semibold text-ink mb-4">Staff Details</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <form
+          noValidate
+          className="space-y-8"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleSave(e.currentTarget);
+          }}
+        >
+          <section aria-labelledby="staff-who" className="space-y-4">
+            <h2 id="staff-who" className="text-lg font-bold">
+              Who are they?
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Input
                 label="Name"
                 name="fullName"
@@ -157,89 +194,96 @@ export function StaffFormPage() {
                 error={errors.fullName}
               />
               <Input
-                label="Mobile Number"
+                label="Mobile no."
                 name="mobileNumber"
                 required
                 type="tel"
                 inputMode="numeric"
                 maxLength={10}
-                placeholder="10-digit number used to log in"
+                placeholder="10 digits, without +91"
                 value={form.mobileNumber}
                 onChange={(e) => set({ mobileNumber: e.target.value.replace(/\D/g, '').slice(0, 10) })}
                 error={errors.mobileNumber}
               />
-              <Select label="Role" required value={form.roleId} onChange={(e) => applyRole(e.target.value)}>
-                {roles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </Select>
-              <Input
-                label="Designation"
-                name="designation"
-                placeholder="e.g. Counter salesperson"
-                value={form.designation}
-                onChange={(e) => set({ designation: e.target.value })}
-              />
-              <Input
-                label="Department"
-                name="department"
-                value={form.department}
-                onChange={(e) => set({ department: e.target.value })}
-              />
-              {(warehousesQ.data?.length ?? 0) > 0 && (
-                <Select
-                  label="Assigned Warehouse"
-                  value={form.assignedWarehouseId}
-                  onChange={(e) => set({ assignedWarehouseId: e.target.value })}
-                >
-                  <option value="">Not assigned</option>
-                  {warehousesQ.data
-                    ?.filter((w) => !w.isShared)
-                    .map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                </Select>
-              )}
-              {isEdit && (
-                <Select
-                  label="Status"
-                  value={form.isActive ? 'active' : 'inactive'}
-                  onChange={(e) => set({ isActive: e.target.value === 'active' })}
-                >
-                  <option value="active">Active</option>
-                  <option value="inactive">Inactive (cannot log in)</option>
-                </Select>
-              )}
             </div>
-          </Card>
+            {isEdit && (
+              <ToggleRow
+                label="Can log in"
+                about="Switch this off to keep them out for a while. Nothing of theirs is deleted."
+                checked={form.isActive}
+                onChange={(isActive) => set({ isActive })}
+              />
+            )}
+            <MoreFields startOpen={Boolean(form.designation || form.department || form.assignedWarehouseId)}>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <Input
+                  label="Designation (optional)"
+                  name="designation"
+                  placeholder="Counter salesperson"
+                  value={form.designation}
+                  onChange={(e) => set({ designation: e.target.value })}
+                />
+                <Input
+                  label="Department (optional)"
+                  name="department"
+                  value={form.department}
+                  onChange={(e) => set({ department: e.target.value })}
+                />
+                {(warehousesQ.data?.length ?? 0) > 0 && (
+                  <Select
+                    label="Their warehouse (optional)"
+                    description="Their new bills start with it"
+                    value={form.assignedWarehouseId}
+                    onChange={(e) => set({ assignedWarehouseId: e.target.value })}
+                  >
+                    <option value="">None in particular</option>
+                    {warehousesQ.data
+                      ?.filter((w) => !w.isShared)
+                      .map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name}
+                        </option>
+                      ))}
+                  </Select>
+                )}
+              </div>
+            </MoreFields>
+          </section>
 
-          <Card className="p-5">
-            <h2 className="text-base font-semibold text-ink">Set Permissions</h2>
-            <p className="text-sm text-ink-secondary mb-4">
-              Applies to {activeOrg?.organizationName} only. Choosing a role fills these in; adjust them as needed.
+          <section id="job" tabIndex={-1} aria-labelledby="staff-job" className="space-y-3 outline-none">
+            <h2 id="staff-job" className="text-lg font-bold">
+              What is their job?
+            </h2>
+            {errors.job && <p className="text-sm text-status-errorText">{errors.job}</p>}
+            <JobCards roles={roles} value={form.roleId} onChange={applyRole} />
+          </section>
+
+          <section aria-labelledby="staff-access">
+            <h2 id="staff-access" className="text-lg font-bold">
+              What may they do?
+            </h2>
+            <p className="mt-0.5 mb-4 text-sm text-ink-secondary">
+              {form.roleId ? 'The job has filled this in.' : 'The job fills this in.'} Press a word to allow it or to take it away. It counts for{' '}
+              {activeOrg?.organizationName} only.
             </p>
-            <PermissionMatrix
+            <AccessEditor
               features={rolesQ.data?.features ?? []}
               value={permissions}
               onChange={setPermissions}
               canGrant={canGrant}
             />
-          </Card>
+          </section>
 
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => navigate('/team/staff')}>
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={toStaffList}>
               Cancel
             </Button>
-            <Button onClick={handleSave} isLoading={saveMutation.isPending}>
-              {isEdit ? 'Save' : 'Add Staff'}
+            <Button type="submit" isLoading={saveMutation.isPending}>
+              {isEdit ? 'Save staff details' : 'Add staff'}
             </Button>
-          </div>
-        </div>
+          </SlipFooter>
+        </form>
       )}
-    </div>
+    </SlipSheet>
   );
 }

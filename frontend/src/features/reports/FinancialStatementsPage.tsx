@@ -1,12 +1,14 @@
 import { useQuery } from '@tanstack/react-query';
-import { BarChart3, DollarSign, Printer, Receipt, TrendingUp } from 'lucide-react';
+import { Printer } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatCard } from '../../components/ui/Card';
-import { Input } from '../../components/ui/Input';
+import { PageHeader, Sheet } from '../../components/ui/Card';
+import { DateRange } from '../../components/ui/DateRange';
+import { LoadError } from '../../components/ui/LoadError';
+import { Tabs } from '../../components/ui/Tabs';
 import { useAuth } from '../../providers/AuthProvider';
 import { apiClient } from '../../services/apiClient';
-import { formatCurrency, todayIso } from '../../utils/format';
+import { codeLabel, financialYearStart, formatCurrency, formatDate, todayIso } from '../../utils/format';
 
 interface StatementsResponse {
   dateRange: { fromDate: string; toDate: string };
@@ -20,6 +22,8 @@ interface StatementsResponse {
     cogs: string;
     grossProfit: string;
     operatingExpenses: string;
+    otherIncome: Array<{ label: string; amount: string }>;
+    otherExpenses: Array<{ label: string; amount: string }>;
     netProfit: string;
   };
   balanceSheet: {
@@ -33,12 +37,26 @@ interface StatementsResponse {
   };
 }
 
+/** One line of a statement. Totals are ruled off, as in a ledger. */
+function Line({ label, value, total = false }: { label: string; value: string; total?: boolean }) {
+  return (
+    <div
+      className={`px-4 py-2.5 flex justify-between gap-3 text-sm ${
+        total ? 'border-t border-t-line-strong border-b-[3px] border-double border-b-ink font-display font-bold text-base' : ''
+      }`}
+    >
+      <dt>{label}</dt>
+      <dd className="shrink-0">{value}</dd>
+    </div>
+  );
+}
+
 export function FinancialStatementsPage() {
   const { activeOrg } = useAuth();
   const currency = activeOrg?.currency || 'INR';
 
   const [tab, setTab] = useState<'tb' | 'pl' | 'bs'>('tb');
-  const [fromDate, setFromDate] = useState(`${todayIso().slice(0, 4)}-04-01`);
+  const [fromDate, setFromDate] = useState(financialYearStart());
   const [toDate, setToDate] = useState(todayIso());
 
   const q = useQuery({
@@ -50,149 +68,138 @@ export function FinancialStatementsPage() {
   });
 
   const data = q.data;
+  const money = (amount: string) => formatCurrency(amount, currency);
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Financial Statements"
-        subtitle="Live Trial Balance, Profit & Loss, and Balance Sheet computed from recorded transactions"
+        title="Financial statements"
+        subtitle="Trial balance, profit and loss, and balance sheet, made from the entries already in your books."
         actions={
-          <div className="flex flex-wrap items-end gap-2 no-print">
-            <div className="w-40">
-              <Input label="From" type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-            </div>
-            <div className="w-40">
-              <Input label="As Of / To" type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} />
-            </div>
+          <div className="flex flex-wrap items-center gap-2 no-print">
+            <DateRange
+              from={fromDate}
+              to={toDate}
+              onChange={(from, to) => {
+                setFromDate(from);
+                setToDate(to);
+              }}
+            />
             <Button variant="secondary" onClick={() => window.print()}>
-              <Printer className="h-4 w-4" />
-              Print / PDF
+              <Printer className="h-4 w-4" strokeWidth={1.75} />
+              Print
             </Button>
           </div>
         }
       />
 
-      <div className="flex flex-wrap gap-2 border-b border-line pb-2 no-print">
-        {(
-          [
-            { id: 'tb', label: 'Trial Balance' },
-            { id: 'pl', label: 'Profit & Loss' },
-            { id: 'bs', label: 'Balance Sheet' },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`px-4 py-2 rounded-md text-sm font-medium ${
-              tab === t.id ? 'bg-brand text-white' : 'bg-surface border border-line text-ink'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <p className="hidden print:block text-lg font-semibold">
+        {activeOrg?.organizationName}, {formatDate(fromDate)} to {formatDate(toDate)}
+      </p>
+
+      <Tabs
+        label="Statements"
+        value={tab}
+        onChange={setTab}
+        className="no-print"
+        tabs={[
+          { id: 'tb', label: 'Trial balance' },
+          { id: 'pl', label: 'Profit and loss' },
+          { id: 'bs', label: 'Balance sheet' },
+        ]}
+      />
+
+      {q.isError && <LoadError onRetry={() => void q.refetch()} />}
 
       {data && tab === 'tb' && (
-        <Card className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-surface-subtle border-b border-line text-left">
-              <tr>
-                <th className="px-4 py-3 font-medium">Code</th>
-                <th className="px-4 py-3 font-medium">Account Ledger</th>
-                <th className="px-4 py-3 font-medium">Group</th>
-                <th className="px-4 py-3 font-medium text-right">Debit</th>
-                <th className="px-4 py-3 font-medium text-right">Credit</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {data.trialBalance.rows.map((r, i) => (
-                <tr key={`${r.code}-${i}`}>
-                  <td className="px-4 py-2.5 font-mono text-xs">{r.code}</td>
-                  <td className="px-4 py-2.5 font-medium">{r.name}</td>
-                  <td className="px-4 py-2.5 uppercase text-xs text-ink-secondary">{r.group}</td>
-                  <td className="px-4 py-2.5 text-right">{Number(r.debit) > 0 ? formatCurrency(r.debit, currency) : '-'}</td>
-                  <td className="px-4 py-2.5 text-right">{Number(r.credit) > 0 ? formatCurrency(r.credit, currency) : '-'}</td>
+        <Sheet title="Trial balance">
+          <div className="overflow-x-auto">
+            <table className="lf-table w-full text-sm text-left">
+              <thead className="border-b border-line">
+                <tr>
+                  <th className="px-4 py-2 font-semibold">Account</th>
+                  <th className="px-4 py-2 font-semibold">Code</th>
+                  <th className="px-4 py-2 font-semibold">Group</th>
+                  <th className="px-4 py-2 font-semibold text-right">Debit</th>
+                  <th className="px-4 py-2 font-semibold text-right">Credit</th>
                 </tr>
-              ))}
-              <tr className="bg-surface-subtle font-bold">
-                <td colSpan={3} className="px-4 py-3">TOTAL TRIAL BALANCE</td>
-                <td className="px-4 py-3 text-right">{formatCurrency(data.trialBalance.totalDebit, currency)}</td>
-                <td className="px-4 py-3 text-right">{formatCurrency(data.trialBalance.totalCredit, currency)}</td>
-              </tr>
-            </tbody>
-          </table>
-        </Card>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {data.trialBalance.rows.map((r, i) => (
+                  <tr key={`${r.code}-${i}`}>
+                    <td className="px-4 py-2.5 font-medium">{r.name}</td>
+                    <td data-label="Code" className="px-4 py-2.5">
+                      {r.code}
+                    </td>
+                    <td data-label="Group" className="px-4 py-2.5">
+                      {codeLabel(r.group)}
+                    </td>
+                    <td data-label="Debit" className="px-4 py-2.5 text-right">
+                      {Number(r.debit) > 0 ? money(r.debit) : '-'}
+                    </td>
+                    <td data-label="Credit" className="px-4 py-2.5 text-right">
+                      {Number(r.credit) > 0 ? money(r.credit) : '-'}
+                    </td>
+                  </tr>
+                ))}
+                <tr className="border-t border-t-line-strong font-display text-base font-bold">
+                  <td className="px-4 py-3" colSpan={3}>
+                    Total
+                  </td>
+                  <td data-label="Debit" className="px-4 py-3 text-right">
+                    {money(data.trialBalance.totalDebit)}
+                  </td>
+                  <td data-label="Credit" className="px-4 py-3 text-right">
+                    {money(data.trialBalance.totalCredit)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </Sheet>
       )}
 
       {data && tab === 'pl' && (
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-            <StatCard label="Revenue (Excl. Tax)" value={formatCurrency(data.profitAndLoss.revenue, currency)} icon={TrendingUp} />
-            <StatCard label="Cost of Goods Sold" value={formatCurrency(data.profitAndLoss.cogs, currency)} icon={BarChart3} />
-            <StatCard label="Operating Expenses" value={formatCurrency(data.profitAndLoss.operatingExpenses, currency)} icon={Receipt} />
-            <StatCard label="Net Profit / (Loss)" value={formatCurrency(data.profitAndLoss.netProfit, currency)} icon={DollarSign} />
-          </div>
-          <Card className="p-5 space-y-3 max-w-2xl">
-            <div className="flex justify-between py-1.5 border-b border-line text-sm">
-              <span>Sales Revenue (Net of Tax)</span>
-              <span className="font-semibold">{formatCurrency(data.profitAndLoss.revenue, currency)}</span>
-            </div>
-            <div className="flex justify-between py-1.5 border-b border-line text-sm">
-              <span>Less: Cost of Goods Sold (COGS)</span>
-              <span>-{formatCurrency(data.profitAndLoss.cogs, currency)}</span>
-            </div>
-            <div className="flex justify-between py-1.5 border-b border-line text-sm font-semibold">
-              <span>Gross Profit</span>
-              <span>{formatCurrency(data.profitAndLoss.grossProfit, currency)}</span>
-            </div>
-            <div className="flex justify-between py-1.5 border-b border-line text-sm">
-              <span>Less: Operating &amp; Admin Expenses</span>
-              <span>-{formatCurrency(data.profitAndLoss.operatingExpenses, currency)}</span>
-            </div>
-            <div className="flex justify-between pt-2 text-base font-bold text-brand">
-              <span>Net Profit / (Loss)</span>
-              <span>{formatCurrency(data.profitAndLoss.netProfit, currency)}</span>
-            </div>
-          </Card>
-        </div>
+        <Sheet title="Profit and loss" className="max-w-2xl">
+          <dl className="divide-y divide-line">
+            <Line label="Sales before GST" value={money(data.profitAndLoss.revenue)} />
+            <Line label="Less the cost of the goods sold" value={money(data.profitAndLoss.cogs)} />
+            <Line total label="Gross profit" value={money(data.profitAndLoss.grossProfit)} />
+            <Line label="Less expenses" value={money(data.profitAndLoss.operatingExpenses)} />
+            {data.profitAndLoss.otherExpenses.map((e) => (
+              <Line key={e.label} label={`Less ${e.label}`} value={money(e.amount)} />
+            ))}
+            {data.profitAndLoss.otherIncome.map((i) => (
+              <Line key={i.label} label={`Plus ${i.label}`} value={money(i.amount)} />
+            ))}
+            <Line
+              total
+              label={Number(data.profitAndLoss.netProfit) < 0 ? 'Net loss' : 'Net profit'}
+              value={money(data.profitAndLoss.netProfit)}
+            />
+          </dl>
+        </Sheet>
       )}
 
       {data && tab === 'bs' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-          <Card className="p-5 space-y-3">
-            <h3 className="font-semibold text-base border-b border-line pb-2">Assets</h3>
-            {data.balanceSheet.assets.map((a) => (
-              <div key={a.label} className="flex justify-between text-sm py-1 border-b border-line/50">
-                <span>{a.label}</span>
-                <span className="font-medium">{formatCurrency(a.amount, currency)}</span>
-              </div>
-            ))}
-            <div className="flex justify-between pt-2 font-bold text-base">
-              <span>Total Assets</span>
-              <span>{formatCurrency(data.balanceSheet.totalAssets, currency)}</span>
-            </div>
-          </Card>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+          <Sheet title="What the business owns (assets)">
+            <dl className="divide-y divide-line">
+              {data.balanceSheet.assets.map((a) => (
+                <Line key={a.label} label={a.label} value={money(a.amount)} />
+              ))}
+              <Line total label="Total" value={money(data.balanceSheet.totalAssets)} />
+            </dl>
+          </Sheet>
 
-          <Card className="p-5 space-y-3">
-            <h3 className="font-semibold text-base border-b border-line pb-2">Liabilities &amp; Equity</h3>
-            {data.balanceSheet.liabilities.map((l) => (
-              <div key={l.label} className="flex justify-between text-sm py-1 border-b border-line/50">
-                <span>{l.label}</span>
-                <span className="font-medium">{formatCurrency(l.amount, currency)}</span>
-              </div>
-            ))}
-            {data.balanceSheet.equity.map((eq) => (
-              <div key={eq.label} className="flex justify-between text-sm py-1 border-b border-line/50">
-                <span>{eq.label}</span>
-                <span className="font-medium">{formatCurrency(eq.amount, currency)}</span>
-              </div>
-            ))}
-            <div className="flex justify-between pt-2 font-bold text-base">
-              <span>Total Liabilities &amp; Equity</span>
-              <span>{formatCurrency(data.balanceSheet.totalLiabilitiesAndEquity, currency)}</span>
-            </div>
-          </Card>
+          <Sheet title="What it owes, and the owner's share (liabilities and equity)">
+            <dl className="divide-y divide-line">
+              {[...data.balanceSheet.liabilities, ...data.balanceSheet.equity].map((l) => (
+                <Line key={l.label} label={l.label} value={money(l.amount)} />
+              ))}
+              <Line total label="Total" value={money(data.balanceSheet.totalLiabilitiesAndEquity)} />
+            </dl>
+          </Sheet>
         </div>
       )}
     </div>

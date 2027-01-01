@@ -1,3 +1,5 @@
+/** Checks that an uploaded picture really is one, by its content and not by its name. */
+
 import crypto from 'node:crypto';
 import { BadRequestError } from './errors.js';
 

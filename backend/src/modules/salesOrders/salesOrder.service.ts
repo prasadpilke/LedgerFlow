@@ -1,8 +1,9 @@
-import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
 import {
   customerPriceLists,
   customers,
   organizations,
+  quotations,
   salesOrderItems,
   salesOrders,
   warehouses,
@@ -30,6 +31,7 @@ export interface CreateSalesOrderInput {
   items: SalesLineInput[];
 }
 
+/** Orders from customers, and turning one into an invoice. */
 export class SalesOrderService {
   private readonly salesService: SalesService;
   private readonly inventoryService: InventoryService;
@@ -44,7 +46,7 @@ export class SalesOrderService {
     query: { page: number; limit: number; search?: string; status?: string },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(salesOrders.organizationId, organizationId)];
+      const conditions = [eq(salesOrders.organizationId, organizationId), isNull(salesOrders.deletedAt)];
       if (query.status && query.status !== 'all') {
         conditions.push(eq(salesOrders.status, query.status));
       }
@@ -118,7 +120,13 @@ export class SalesOrderService {
         })
         .from(salesOrders)
         .innerJoin(warehouses, eq(warehouses.id, salesOrders.warehouseId))
-        .where(and(eq(salesOrders.id, orderId), eq(salesOrders.organizationId, organizationId)))
+        .where(
+          and(
+            eq(salesOrders.id, orderId),
+            eq(salesOrders.organizationId, organizationId),
+            isNull(salesOrders.deletedAt),
+          ),
+        )
         .limit(1);
 
       if (!order) throw new NotFoundError('Sales order not found');
@@ -126,7 +134,8 @@ export class SalesOrderService {
       const items = await tx
         .select()
         .from(salesOrderItems)
-        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)));
+        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)))
+        .orderBy(asc(salesOrderItems.lineNo));
 
       return { order, items };
     });
@@ -237,6 +246,9 @@ export class SalesOrderService {
             productNameSnapshot: i.productNameSnapshot,
             skuSnapshot: i.skuSnapshot,
             unitNameSnapshot: i.unitNameSnapshot,
+            piecesPerUnit: i.piecesPerUnit,
+            lineNo: i.lineNo,
+            gstType: i.gstType,
             quantity: i.quantity,
             fulfilledQuantity: '0.0000',
             unitPrice: i.unitPrice,
@@ -270,11 +282,31 @@ export class SalesOrderService {
       const [order] = await tx
         .select()
         .from(salesOrders)
-        .where(and(eq(salesOrders.id, orderId), eq(salesOrders.organizationId, organizationId)))
+        .where(
+          and(
+            eq(salesOrders.id, orderId),
+            eq(salesOrders.organizationId, organizationId),
+            isNull(salesOrders.deletedAt),
+          ),
+        )
         .limit(1);
       if (!order) throw new NotFoundError('Sales order not found');
       if (order.status === 'fulfilled') {
         throw new ConflictError('Fulfilled sales order cannot be modified');
+      }
+      if (order.status === 'cancelled') throw new ConflictError('This order is already cancelled');
+      if (status === 'cancelled' && order.quotationId) {
+        // The quotation can become a new order or a bill again.
+        await tx
+          .update(quotations)
+          .set({ status: 'accepted', updatedAt: new Date() })
+          .where(
+            and(
+              eq(quotations.id, order.quotationId),
+              eq(quotations.organizationId, organizationId),
+              isNull(quotations.convertedInvoiceId),
+            ),
+          );
       }
 
       const [updated] = await tx
@@ -315,7 +347,13 @@ export class SalesOrderService {
       const [order] = await tx
         .select()
         .from(salesOrders)
-        .where(and(eq(salesOrders.id, orderId), eq(salesOrders.organizationId, organizationId)))
+        .where(
+          and(
+            eq(salesOrders.id, orderId),
+            eq(salesOrders.organizationId, organizationId),
+            isNull(salesOrders.deletedAt),
+          ),
+        )
         .limit(1);
       if (!order) throw new NotFoundError('Sales order not found');
       if (order.status === 'cancelled' || order.status === 'fulfilled') {
@@ -325,11 +363,15 @@ export class SalesOrderService {
       const orderItems = await tx
         .select()
         .from(salesOrderItems)
-        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)));
+        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)))
+        .orderBy(asc(salesOrderItems.lineNo));
 
       const itemMap = new Map(orderItems.map((i) => [i.id, i]));
+      if (input?.items?.length === 0) {
+        throw new BadRequestError('Enter how many pieces go on this bill');
+      }
       const fulfillLines =
-        input?.items && input.items.length > 0
+        input?.items
           ? input.items
           : orderItems
               .map((i) => ({
@@ -348,7 +390,15 @@ export class SalesOrderService {
           organizationId,
           input.items.flatMap((line) => {
             const item = itemMap.get(line.orderItemId);
-            return item ? [{ productId: item.productId, quantity: line.quantity }] : [];
+            return item
+              ? [
+                  {
+                    productId: item.productId,
+                    quantity: line.quantity,
+                    loose: item.piecesPerUnit > 1,
+                  },
+                ]
+              : [];
           }),
         );
       }
@@ -376,16 +426,33 @@ export class SalesOrderService {
           productId: ordItem.productId,
           variantId: ordItem.variantId,
           quantity: reqLine.quantity,
+          loose: ordItem.piecesPerUnit > 1,
           unitPrice: Number(ordItem.unitPrice),
           discountPercent: Number(ordItem.discountPercent),
+          gstType: ordItem.gstType ?? undefined,
           taxRate: Number(ordItem.taxRate),
         });
       }
 
+      // The discount on the whole order goes along with the goods, in proportion when split up.
+      const worth = (lines: Array<{ quantity: string | number; unitPrice?: string | number }>) =>
+        lines.reduce((sum, l) => sum.plus(dec(l.quantity).mul(dec(l.unitPrice))), dec(0));
+      const lineDiscounts = orderItems.reduce(
+        (sum, i) => sum.plus(worth([i]).mul(dec(i.discountPercent)).div(100)),
+        dec(0),
+      );
+      const orderWorth = worth(orderItems);
+      const orderDiscount = dec(order.discountAmount).minus(lineDiscounts);
+      const discountAmount =
+        orderDiscount.gt(0.05) && orderWorth.gt(0)
+          ? Number(round2(orderDiscount.mul(worth(invoiceItemsInput)).div(orderWorth)))
+          : 0;
+
       const refreshedItems = await tx
         .select()
         .from(salesOrderItems)
-        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)));
+        .where(and(eq(salesOrderItems.organizationId, organizationId), eq(salesOrderItems.salesOrderId, orderId)))
+        .orderBy(asc(salesOrderItems.lineNo));
 
       const allFulfilled = refreshedItems.every((i) =>
         dec(i.fulfilledQuantity).gte(dec(i.quantity)),
@@ -406,6 +473,7 @@ export class SalesOrderService {
         salesOrderId: order.id,
         placeOfSupply: order.placeOfSupply ?? undefined,
         notes: order.notes ?? `Fulfilled from ${order.orderNumber}`,
+        discountAmount,
         finalizeImmediately: Boolean(input?.finalizeImmediately),
         items: invoiceItemsInput,
       });

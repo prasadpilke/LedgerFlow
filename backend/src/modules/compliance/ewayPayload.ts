@@ -12,6 +12,9 @@ const UNIT_CODES: Record<string, string> = {
   MTR: 'MTR', METER: 'MTR', METERS: 'MTR', CM: 'CMS', FT: 'FTS', SQFT: 'SQF', SQM: 'SQM',
 };
 
+/** The code both government portals use for a unit. */
+export const portalUnit = (unit: string): string => UNIT_CODES[unit.trim().toUpperCase()] ?? 'OTH';
+
 const TRANSPORT_MODES = { road: '1', rail: '2', air: '3', ship: '4' } as const;
 
 /** Regular and BH-series plates, plus temporary, defence, Bhutan and Nepal registrations. */
@@ -93,7 +96,7 @@ export function buildEwayPayload(
     productDesc: item.descriptionSnapshot || item.productNameSnapshot,
     hsnCode: Number(item.hsnSacSnapshot),
     quantity: Number(item.quantity),
-    qtyUnit: UNIT_CODES[item.unitNameSnapshot.trim().toUpperCase()] ?? 'OTH',
+    qtyUnit: portalUnit(item.unitNameSnapshot),
     taxableAmount: Number(item.taxableAmount),
     cgstRate: Number(item.cgstRate),
     sgstRate: Number(item.sgstRate),

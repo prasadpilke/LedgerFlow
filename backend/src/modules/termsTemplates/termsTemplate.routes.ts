@@ -14,9 +14,20 @@ const templateSchema = z.object({
   isDefault: z.boolean().optional().default(false),
 });
 
-const READ: PermissionCode[] = ['settings:view', 'invoices:create', 'proforma:create', 'quotations:create', 'delivery_challans:create'];
-const WRITE: PermissionCode[] = ['settings:edit', 'invoices:create'];
+const READ: PermissionCode[] = [
+  'settings:view',
+  'invoices:create',
+  'invoices:edit',
+  'pos:create',
+  'proforma:create',
+  'quotations:create',
+  'sales_orders:create',
+  'delivery_challans:create',
+];
+/** Somebody who makes bills may save new terms, but the ones of the owner stay as they are. */
+const ADD: PermissionCode[] = ['settings:edit', 'invoices:create'];
 
+/** Routes of the saved terms that are printed on bills. Small enough to need no service. */
 export function createTermsTemplateRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
 
@@ -44,16 +55,19 @@ export function createTermsTemplateRouter(dbProvider: DatabaseProvider): Router 
 
   router.post(
     '/',
-    requirePermission(...WRITE),
+    requirePermission(...ADD),
     validateBody(templateSchema),
     async (req: Request, res: Response, next) => {
       try {
         const organizationId = req.tenant!.organizationId;
         const data = await dbProvider.withTenant(organizationId, async (tx) => {
-          if (req.body.isDefault) await clearDefault(tx, organizationId);
+          const { isOwner, permissions } = req.tenant!;
+          const isDefault =
+            req.body.isDefault && (isOwner || permissions.has('settings:edit'));
+          if (isDefault) await clearDefault(tx, organizationId);
           const [created] = await tx
             .insert(termsTemplates)
-            .values({ organizationId, ...req.body })
+            .values({ organizationId, ...req.body, isDefault })
             .returning();
           return created;
         });
@@ -66,7 +80,7 @@ export function createTermsTemplateRouter(dbProvider: DatabaseProvider): Router 
 
   router.put(
     '/:id',
-    requirePermission(...WRITE),
+    requirePermission('settings:edit'),
     validateBody(templateSchema),
     async (req: Request, res: Response, next) => {
       try {
@@ -93,7 +107,7 @@ export function createTermsTemplateRouter(dbProvider: DatabaseProvider): Router 
     },
   );
 
-  router.delete('/:id', requirePermission(...WRITE), async (req: Request, res: Response, next) => {
+  router.delete('/:id', requirePermission('settings:edit'), async (req: Request, res: Response, next) => {
     try {
       const organizationId = req.tenant!.organizationId;
       await dbProvider.withTenant(organizationId, async (tx) => {

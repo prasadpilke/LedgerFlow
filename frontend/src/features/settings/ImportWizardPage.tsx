@@ -1,12 +1,12 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload } from 'lucide-react';
+import { Upload } from 'lucide-react';
 import { useState, type ChangeEvent } from 'react';
-import { Badge } from '../../components/ui/Badge';
-import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
+import { Button, LinkButton } from '../../components/ui/Button';
+import { PageHeader, Sheet } from '../../components/ui/Card';
+import { DataTable } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
-import { syncEntity } from '../../lib/syncCache';
+import { syncEntity, type SyncEntity } from '../../lib/syncCache';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 
@@ -27,89 +27,126 @@ interface CommitResult {
   skippedErrorCount: number;
 }
 
-const TEMPLATES: Record<EntityType, string> = {
-  products:
-    'name,sku,unit,category,hsn_sac,purchase_price,selling_price,tax_rate,min_stock_level,opening_stock\nSample Paper A4 500 Sheets,PAP-A4-500,pcs,Stationery,4802,210,280,12,20,50',
-  customers:
-    'name,customer_type,phone,email,gstin,state,opening_balance,credit_limit\nApex Traders Pvt Ltd,business,9876543210,accounts@apextraders.in,27AAAAA0000A1Z5,Maharashtra,0,100000',
-  suppliers:
-    'name,contact_person,phone,email,gstin,state,opening_balance\nMetro Paper Distributors,Ramesh Gupta,9820012345,sales@metropaper.in,27BBBBB1111B1Z2,Maharashtra,0',
-  opening_stock:
-    'sku,quantity,warehouse_code,unit_cost\nPAP-A4-500,100,MAIN,210',
+interface ImportKind {
+  label: string;
+  /** What one line and several lines hold. */
+  one: string;
+  many: string;
+  needed: string;
+  optional: string;
+  sample: string;
+  /** What the column names alone do not say. */
+  note?: string;
+  /** Where the result can be seen, and what has to be read again to show it. */
+  list: string;
+  entity: SyncEntity;
+}
+
+const KINDS: Record<EntityType, ImportKind> = {
+  products: {
+    label: 'Products',
+    one: 'product',
+    many: 'products',
+    needed: 'name, sku, selling_price',
+    optional:
+      'unit, category, hsn_sac, barcode, purchase_price, tax_rate, min_stock_level, opening_stock, has_expiry, expiry_date, batch_number, is_service, loose_unit, pieces_per_unit, loose_price, loose_barcode',
+    sample:
+      'name,sku,unit,category,hsn_sac,purchase_price,selling_price,tax_rate,min_stock_level,opening_stock,expiry_date,loose_unit,pieces_per_unit\nSample Paper A4 500 Sheets,PAP-A4-500,pcs,Stationery,4802,210,280,12,20,50,,,\nSample Biscuit Carton,BIS-24,box,Food,1905,200,240,18,2,10,31/03/2028,pcs,24',
+    note: 'Give expiry_date for goods that expire, like 31/03/2028. Give loose_unit and pieces_per_unit when a box is also sold by the piece. Write yes under is_service for work sold without stock.',
+    list: '/inventory/products',
+    entity: 'products',
+  },
+  customers: {
+    label: 'Customers',
+    one: 'customer',
+    many: 'customers',
+    needed: 'name',
+    optional: 'customer_type, phone, email, gstin, state, address, opening_balance, credit_limit',
+    sample:
+      'name,customer_type,phone,email,gstin,state,opening_balance,credit_limit\nSample Traders,business,9876543210,accounts@example.com,,Maharashtra,0,100000',
+    list: '/contacts/customers',
+    entity: 'customers',
+  },
+  suppliers: {
+    label: 'Suppliers',
+    one: 'supplier',
+    many: 'suppliers',
+    needed: 'name',
+    optional: 'contact_person, phone, email, gstin, state, address, opening_balance',
+    sample:
+      'name,contact_person,phone,email,gstin,state,opening_balance\nSample Paper Mill,Ramesh Gupta,9820012345,sales@example.com,,Maharashtra,0',
+    list: '/contacts/suppliers',
+    entity: 'suppliers',
+  },
+  opening_stock: {
+    label: 'Opening stock',
+    one: 'stock line',
+    many: 'stock lines',
+    needed: 'sku, quantity',
+    optional: 'warehouse_code, unit_cost, expiry_date, batch_number',
+    sample: 'sku,quantity,warehouse_code,unit_cost,expiry_date\nPAP-A4-500,100,MAIN,210,',
+    note: 'Products that keep expiry dates need an expiry_date here, like 31/03/2028. Each product can get opening stock once in each place. Use Correct stock to change it later.',
+    list: '/inventory/stock',
+    entity: 'inventories',
+  },
 };
+
+const count = (n: number, kind: ImportKind) => `${n} ${n === 1 ? kind.one : kind.many}`;
 
 export function ImportWizardPage() {
   const { showToast } = useToast();
   const qc = useQueryClient();
 
   const [entityType, setEntityType] = useState<EntityType>('products');
-  const [csvText, setCsvText] = useState(TEMPLATES.products);
+  const [csvText, setCsvText] = useState('');
   const [preview, setPreview] = useState<PreviewResult | null>(null);
-  const [commitResult, setCommitResult] = useState<CommitResult | null>(null);
+  const [saved, setSaved] = useState<CommitResult | null>(null);
+  const kind = KINDS[entityType];
+
+  /** Anything found or saved before belongs to the old text. */
+  const changeText = (text: string) => {
+    setCsvText(text);
+    setPreview(null);
+    setSaved(null);
+  };
 
   const previewMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post<PreviewResult>('/imports/preview', {
-        entityType,
-        csvText,
-      }),
+    mutationFn: () => apiClient.post<PreviewResult>('/imports/preview', { entityType, csvText }),
     onSuccess: (data) => {
       setPreview(data);
-      setCommitResult(null);
-      showToast(
-        data.errorCount > 0 ? 'info' : 'success',
-        `Preview ready: ${data.validCount} valid, ${data.errorCount} errors`,
-      );
+      setSaved(null);
     },
-    onError: (err) => {
-      showToast('error', 'Preview failed', apiErrorMessage(err));
-    },
+    onError: (err) => showToast('error', 'The file could not be read', apiErrorMessage(err)),
   });
 
   const commitMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post<CommitResult>('/imports/commit', {
-        entityType,
-        csvText,
-      }),
+    mutationFn: () => apiClient.post<CommitResult>('/imports/commit', { entityType, csvText }),
     onSuccess: (data) => {
-      setCommitResult(data);
-      const target =
-        data.entityType === 'customers'
-          ? 'customers'
-          : data.entityType === 'suppliers'
-            ? 'suppliers'
-            : data.entityType === 'opening_stock'
-              ? 'inventories'
-              : 'products';
-      syncEntity(qc, target);
-      showToast('success', `Imported ${data.importedCount} rows successfully`);
+      syncEntity(qc, KINDS[data.entityType].entity);
+      // Emptied, so the same lines cannot be saved twice
+      changeText('');
+      setSaved(data);
     },
-    onError: (err) => {
-      showToast('error', 'Import failed', apiErrorMessage(err));
-    },
+    onError: (err) => showToast('error', 'Nothing was saved', apiErrorMessage(err)),
   });
 
   const handleFileUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setCsvText(reader.result);
-        setPreview(null);
-        setCommitResult(null);
-      }
+      if (typeof reader.result === 'string') changeText(reader.result);
     };
     reader.readAsText(file);
   };
 
   const downloadSample = () => {
-    const blob = new Blob([TEMPLATES[entityType]], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([kind.sample], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ledgerflow-${entityType}-template.csv`;
+    a.download = `ledgerflow-${entityType}-sample.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -117,134 +154,130 @@ export function ImportWizardPage() {
   return (
     <div className="space-y-5 max-w-5xl">
       <PageHeader
-        title="CSV Data Import Wizard"
-        subtitle="Validate, preview errors, and bulk import products, customers, suppliers, or opening stock"
-        actions={
-          <Button variant="secondary" size="sm" onClick={downloadSample}>
-            <Download className="w-4 h-4 mr-1.5" />
-            Download Sample Template
-          </Button>
-        }
+        title="Import data"
+        subtitle="Bring in products, customers, suppliers or opening stock from a CSV file. You see any mistakes before anything is saved."
       />
 
-      <Card className="p-5 space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
-          <Select
-            label="Import Entity Type"
-            value={entityType}
-            onChange={(e) => {
-              const next = e.target.value as EntityType;
-              setEntityType(next);
-              setCsvText(TEMPLATES[next]);
-              setPreview(null);
-              setCommitResult(null);
-            }}
-          >
-            <option value="products">Products Catalog (+ Opening Stock)</option>
-            <option value="customers">Customers Directory</option>
-            <option value="suppliers">Suppliers Directory</option>
-            <option value="opening_stock">Warehouse Opening Stock Adjustments</option>
-          </Select>
-
-          <div>
-            <label className="block text-xs font-medium text-ink-secondary mb-1.5">
-              Upload `.csv` File (or paste CSV text below)
-            </label>
-            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-md border border-line-strong bg-surface text-xs font-medium text-ink cursor-pointer hover:bg-canvas">
-              <Upload className="w-3.5 h-3.5 text-brand" />
-              <span>Choose CSV File</span>
-              <input type="file" accept=".csv,text/csv" className="hidden" onChange={handleFileUpload} />
-            </label>
-          </div>
+      {saved && (
+        <div
+          role="status"
+          className="p-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-status-successBorder bg-status-successBg text-sm text-status-successText"
+        >
+          <p>
+            <strong className="font-semibold">Saved: {count(saved.importedCount, KINDS[saved.entityType])}.</strong>{' '}
+            {saved.skippedErrorCount > 0 &&
+              `${count(saved.skippedErrorCount, KINDS[saved.entityType])} with a mistake left out.`}
+          </p>
+          <LinkButton to={KINDS[saved.entityType].list} size="sm" variant="secondary">
+            See the list
+          </LinkButton>
         </div>
-
-        <Textarea
-          label="CSV Content (Header Row + Data Rows)"
-          rows={8}
-          className="font-mono text-xs"
-          value={csvText}
-          onChange={(e) => {
-            setCsvText(e.target.value);
-            setPreview(null);
-          }}
-        />
-
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button
-            variant="secondary"
-            onClick={() => previewMutation.mutate()}
-            isLoading={previewMutation.isPending}
-          >
-            <FileSpreadsheet className="w-4 h-4 mr-1.5" />
-            1. Validate &amp; Preview
-          </Button>
-          {preview && preview.validCount > 0 && (
-            <Button
-              onClick={() => commitMutation.mutate()}
-              isLoading={commitMutation.isPending}
-            >
-              <CheckCircle2 className="w-4 h-4 mr-1.5" />
-              2. Commit {preview.validCount} Valid Rows
-            </Button>
-          )}
-        </div>
-      </Card>
-
-      {commitResult && (
-        <Card className="p-4 border-l-4 border-l-status-success flex items-center justify-between">
-          <div>
-            <p className="font-semibold text-ink">
-              Import Completed: {commitResult.importedCount} rows imported
-            </p>
-            <p className="text-xs text-ink-secondary">
-              Skipped {commitResult.skippedErrorCount} invalid rows. Audit log entry recorded.
-            </p>
-          </div>
-          <Badge variant="success">Committed</Badge>
-        </Card>
       )}
 
-      {preview && (
-        <Card className="p-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <Badge variant="neutral">Total Rows: {preview.totalRows}</Badge>
-            <Badge variant="success">Valid: {preview.validCount}</Badge>
-            <Badge variant={preview.errorCount > 0 ? 'danger' : 'neutral'}>
-              Errors: {preview.errorCount}
-            </Badge>
+      <Sheet title="1. The file">
+        <form
+          className="p-4 space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            previewMutation.mutate();
+          }}
+        >
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-full sm:w-64">
+              <Select
+                label="What is in it?"
+                searchable={false}
+                value={entityType}
+                onChange={(e) => {
+                  setEntityType(e.target.value as EntityType);
+                  changeText('');
+                }}
+              >
+                {Object.entries(KINDS).map(([id, k]) => (
+                  <option key={id} value={id}>
+                    {k.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <label className="inline-flex items-center gap-2 h-11 px-4 rounded-md border border-line-strong bg-surface text-sm font-semibold text-ink cursor-pointer hover:border-brand hover:text-brand focus-within:ring-2 focus-within:ring-brand/30">
+              <Upload className="h-4 w-4" />
+              Choose a CSV file
+              <input type="file" accept=".csv,text/csv" className="sr-only" onChange={handleFileUpload} />
+            </label>
+            <Button type="button" variant="ghost" onClick={downloadSample}>
+              Download a sample
+            </Button>
           </div>
 
+          <dl className="text-sm space-y-1">
+            <div>
+              <dt className="inline font-medium text-ink">Columns it must have: </dt>
+              <dd className="inline text-ink-secondary">{kind.needed}</dd>
+            </div>
+            <div>
+              <dt className="inline font-medium text-ink">Columns it may have: </dt>
+              <dd className="inline text-ink-secondary">{kind.optional}</dd>
+            </div>
+            {kind.note && <p className="text-ink-secondary">{kind.note}</p>}
+          </dl>
+
+          <Textarea
+            label="What the file says"
+            rows={8}
+            required
+            placeholder={`Choose a file, or paste the lines here. The first line holds the column names:\n\n${kind.sample}`}
+            value={csvText}
+            onChange={(e) => changeText(e.target.value)}
+          />
+
+          <Button type="submit" disabled={!csvText.trim()} isLoading={previewMutation.isPending}>
+            Check the lines
+          </Button>
+        </form>
+      </Sheet>
+
+      {preview && (
+        <Sheet title="2. What was found">
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-ink">
+              <strong className="font-semibold">{count(preview.validCount, kind)} can be saved.</strong>{' '}
+              {preview.errorCount > 0 &&
+                `${count(preview.errorCount, kind)} with a mistake will be left out. Correct them above and check again, or save the rest now.`}
+            </p>
+            {preview.validCount > 0 && (
+              <Button onClick={() => commitMutation.mutate()} isLoading={commitMutation.isPending}>
+                Save {count(preview.validCount, kind)}
+              </Button>
+            )}
+          </div>
           {preview.errors.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-status-danger flex items-center gap-1.5">
-                <AlertCircle className="w-4 h-4" />
-                Row Validation Errors (Will be skipped on commit)
-              </h3>
-              <div className="border border-line rounded-md overflow-hidden max-h-60 overflow-y-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-canvas text-ink-secondary uppercase">
-                    <tr>
-                      <th className="px-3 py-2 text-left">Row #</th>
-                      <th className="px-3 py-2 text-left">Error</th>
-                      <th className="px-3 py-2 text-left">Raw Input</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {preview.errors.map((err) => (
-                      <tr key={err.rowNumber}>
-                        <td className="px-3 py-2 font-mono">{err.rowNumber}</td>
-                        <td className="px-3 py-2 text-status-danger font-medium">{err.error}</td>
-                        <td className="px-3 py-2 font-mono text-ink-muted truncate max-w-md">
-                          {JSON.stringify(err.raw)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+            <div className="border-t border-line max-h-96 overflow-y-auto">
+              <DataTable
+                bare
+                columns={[
+                  { key: 'rowNumber', header: 'Line', render: (row) => row.rowNumber },
+                  {
+                    key: 'error',
+                    header: 'What is wrong',
+                    render: (row) => <span className="text-status-errorText whitespace-normal">{row.error}</span>,
+                  },
+                  {
+                    key: 'raw',
+                    header: 'What the line says',
+                    render: (row) => (
+                      <span className="whitespace-normal break-words">
+                        {Object.values(row.raw).filter(Boolean).join(', ')}
+                      </span>
+                    ),
+                  },
+                ]}
+                data={preview.errors}
+                rowKey={(row) => String(row.rowNumber)}
+              />
             </div>
           )}
-        </Card>
+        </Sheet>
       )}
     </div>
   );

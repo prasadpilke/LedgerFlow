@@ -1,3 +1,5 @@
+/** The saved pictures of a business, and uploading a new one. */
+
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { syncEntity } from '../lib/syncCache';
 import { useAuth } from '../providers/AuthProvider';
@@ -6,7 +8,7 @@ import { apiClient, apiErrorMessage, FormError } from '../services/apiClient';
 import type { BusinessImage } from '../types/api';
 
 export const IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp';
-const MAX_IMAGE_BYTES = 1024 * 1024;
+export const MAX_IMAGE_BYTES = 1024 * 1024;
 
 /** Uploads a signature, stamp or buyer company logo for the active business. */
 export async function uploadBusinessImage(

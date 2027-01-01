@@ -1,3 +1,5 @@
+/** The GST choices of a product and the rates that exist. */
+
 import type { Decimal } from 'decimal.js';
 import { dec } from './money.js';
 

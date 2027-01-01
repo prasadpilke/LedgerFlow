@@ -3,9 +3,11 @@ import { customers, products, suppliers } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, NotFoundError } from '../../utils/errors.js';
+import { dec, round2 } from '../../utils/money.js';
 
 export type CleanupEntityType = 'products' | 'customers' | 'suppliers';
 
+/** Finds products, customers and suppliers that were entered twice, and moves everything of one to the other. */
 export class CleanupService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -117,6 +119,16 @@ export class CleanupService {
           .where(and(eq(products.id, targetId), eq(products.organizationId, organizationId), isNull(products.deletedAt)))
           .limit(1);
         if (!src || !tgt) throw new NotFoundError('Both source and target products must exist');
+        if (
+          src.unitId !== tgt.unitId ||
+          src.looseUnitId !== tgt.looseUnitId ||
+          src.piecesPerUnit !== tgt.piecesPerUnit ||
+          src.trackBatches !== tgt.trackBatches
+        ) {
+          throw new BadRequestError(
+            'These products are counted differently. Give both the same unit, loose pieces and expiry setting first',
+          );
+        }
 
         // Merge warehouse stock balances cleanly before reassigning historical records
         await tx.execute(sql`
@@ -126,11 +138,21 @@ export class CleanupService {
           WHERE organization_id = ${organizationId} AND product_id = ${sourceId} AND variant_id IS NULL
           ON CONFLICT (organization_id, product_id, warehouse_id) WHERE variant_id IS NULL
           DO UPDATE SET
+            avg_cost = CASE
+              WHEN GREATEST(stock_balances.quantity, 0) + GREATEST(EXCLUDED.quantity, 0) > 0
+              THEN (GREATEST(stock_balances.quantity, 0) * stock_balances.avg_cost
+                    + GREATEST(EXCLUDED.quantity, 0) * EXCLUDED.avg_cost)
+                   / (GREATEST(stock_balances.quantity, 0) + GREATEST(EXCLUDED.quantity, 0))
+              ELSE stock_balances.avg_cost
+            END,
             quantity = stock_balances.quantity + EXCLUDED.quantity,
             in_transit_quantity = stock_balances.in_transit_quantity + EXCLUDED.in_transit_quantity,
             updated_at = NOW()
         `);
-        await tx.execute(sql`DELETE FROM stock_balances WHERE organization_id = ${organizationId} AND product_id = ${sourceId}`);
+        await tx.execute(sql`DELETE FROM stock_balances WHERE organization_id = ${organizationId} AND product_id = ${sourceId} AND variant_id IS NULL`);
+        if (src.hasVariants) {
+          await tx.update(products).set({ hasVariants: true }).where(eq(products.id, targetId));
+        }
 
         const productRefTables = [
           'sales_invoice_items',
@@ -145,6 +167,7 @@ export class CleanupService {
           'stock_transfer_items',
           'stock_count_items',
           'product_variants',
+          'stock_balances',
           'product_batches',
           'customer_price_list_items',
         ];
@@ -156,8 +179,23 @@ export class CleanupService {
 
         await tx
           .update(products)
-          .set({ status: 'archived', deletedAt: new Date(), updatedAt: new Date() })
+          .set({
+            status: 'archived',
+            deletedAt: new Date(),
+            updatedAt: new Date(),
+            barcode: null,
+            looseBarcode: null,
+          })
           .where(and(eq(products.id, sourceId), eq(products.organizationId, organizationId)));
+        // Labels printed for the other one keep working where there is room for its barcode.
+        await tx
+          .update(products)
+          .set({
+            barcode: tgt.barcode ?? src.barcode,
+            looseBarcode: tgt.looseBarcode ?? src.looseBarcode,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(products.id, targetId), eq(products.organizationId, organizationId)));
       } else if (type === 'customers') {
         const [src] = await tx
           .select()
@@ -190,9 +228,22 @@ export class CleanupService {
           );
         }
 
+        // What was owed before the first bill moves along with the bills.
         await tx
           .update(customers)
-          .set({ status: 'archived', deletedAt: new Date(), updatedAt: new Date() })
+          .set({
+            openingBalance: round2(dec(tgt.openingBalance).plus(dec(src.openingBalance))),
+            updatedAt: new Date(),
+          })
+          .where(and(eq(customers.id, targetId), eq(customers.organizationId, organizationId)));
+        await tx
+          .update(customers)
+          .set({
+            status: 'archived',
+            openingBalance: '0',
+            deletedAt: new Date(),
+            updatedAt: new Date(),
+          })
           .where(and(eq(customers.id, sourceId), eq(customers.organizationId, organizationId)));
       } else {
         const [src] = await tx
@@ -224,9 +275,22 @@ export class CleanupService {
           );
         }
 
+        // What was owed before the first bill moves along with the bills.
         await tx
           .update(suppliers)
-          .set({ status: 'archived', deletedAt: new Date(), updatedAt: new Date() })
+          .set({
+            openingBalance: round2(dec(tgt.openingBalance).plus(dec(src.openingBalance))),
+            updatedAt: new Date(),
+          })
+          .where(and(eq(suppliers.id, targetId), eq(suppliers.organizationId, organizationId)));
+        await tx
+          .update(suppliers)
+          .set({
+            status: 'archived',
+            openingBalance: '0',
+            deletedAt: new Date(),
+            updatedAt: new Date(),
+          })
           .where(and(eq(suppliers.id, sourceId), eq(suppliers.organizationId, organizationId)));
       }
 

@@ -1,3 +1,8 @@
+/** What somebody owes. Below zero they have paid more than their bills, which is said in words. */
+export function formatDues(amount: string | number, currency: string): string {
+  return Number(amount) < 0 ? `${formatCurrency(-Number(amount), currency)} paid ahead` : formatCurrency(amount, currency);
+}
+
 export function formatCurrency(amount: string | number | null | undefined, currency = 'INR'): string {
   const num = Number(amount ?? 0);
   if (Number.isNaN(num)) return '₹0.00';
@@ -18,6 +23,24 @@ export function formatWholeRupees(val: unknown): string {
   const num = Number(val ?? 0);
   if (Number.isNaN(num)) return '₹0';
   return `₹${Math.round(num).toLocaleString('en-IN')}`;
+}
+
+/** Short amounts for chart scales: ₹45K, ₹1.2 L, ₹3 Cr. */
+export function formatShortAmount(amount: number, currency = 'INR'): string {
+  if (currency !== 'INR') {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency,
+      notation: 'compact',
+      maximumFractionDigits: 1,
+    }).format(amount);
+  }
+  const sign = amount < 0 ? '-₹' : '₹';
+  const size = Math.abs(amount);
+  if (size >= 1e7) return `${sign}${formatNumber(size / 1e7, 1)} Cr`;
+  if (size >= 1e5) return `${sign}${formatNumber(size / 1e5, 1)} L`;
+  if (size >= 1e3) return `${sign}${formatNumber(size / 1e3, 1)}K`;
+  return `${sign}${formatNumber(size, 1)}`;
 }
 
 export function hasSellingPrice(price: string | number | null | undefined): boolean {
@@ -75,6 +98,37 @@ export function getInitials(name: string): string {
   return letters.map((w) => Array.from(w)[0]).join('').toUpperCase() || '?';
 }
 
+const DAY_MS = 86_400_000;
+
+/** The date in India a number of days after today, whatever the clock of the device says. */
+export function isoDaysAfter(days: number): string {
+  return new Date(Date.now() + 5.5 * 60 * 60 * 1000 + days * DAY_MS).toISOString().slice(0, 10);
+}
+
 export function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+  return isoDaysAfter(0);
+}
+
+/** Days from today to a date. Less than 0 means the date has passed. */
+export function daysUntil(date: string): number {
+  return Math.round((Date.parse(date.slice(0, 10)) - Date.parse(todayIso())) / DAY_MS);
+}
+
+/** A saved number for an input box: "12.500" becomes "12.5", and nothing saved becomes "0". */
+export function plainNumber(value: string | number | null | undefined): string {
+  return String(Number(value ?? 0));
+}
+
+/** 1 April of the running financial year. In January to March that is last year's April. */
+export function financialYearStart(today = todayIso()): string {
+  const year = Number(today.slice(0, 4));
+  return `${today.slice(5, 7) >= '04' ? year : year - 1}-04-01`;
+}
+
+/** Turns a stored code into words: "bank_transfer" -> "Bank transfer", "upi" -> "UPI". */
+export function codeLabel(code: string | null | undefined): string {
+  if (!code) return '-';
+  if (/^(upi|tds|neft|rtgs)$/i.test(code)) return code.toUpperCase();
+  const words = code.replace(/_/g, ' ').toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }

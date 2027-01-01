@@ -5,6 +5,7 @@ import { PICKER_PERMISSIONS } from '../organizations/constants.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import { canViewProductCosts } from '../products/productAccess.js';
 import { WarehouseService } from './warehouse.service.js';
 
 const createWarehouseSchema = z.object({
@@ -26,6 +27,7 @@ const linkInventorySchema = z.object({
   accessMode: z.enum(['read_write', 'sell_only', 'read_only']).optional().default('read_write'),
 });
 
+/** Routes of warehouses, and of sharing one between businesses of the same owner. */
 export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new WarehouseService(dbProvider);
@@ -43,7 +45,10 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
     try {
       const includeInactive = req.query.includeInactive === 'true';
       const data = await service.listWarehouses(req.tenant!.organizationId, includeInactive);
-      res.json({ success: true, data });
+      res.json({
+        success: true,
+        data: canViewProductCosts(req) ? data : data.map(({ totalValuation: _, ...row }) => row),
+      });
     } catch (err) {
       next(err);
     }
@@ -151,6 +156,11 @@ export function createWarehouseRouter(dbProvider: DatabaseProvider): Router {
           String(req.params.id),
           q,
         );
+        if (!canViewProductCosts(req)) {
+          const items = data.stock.items.map(({ avgCost: _a, valuation: _v, ...row }) => row);
+          res.json({ success: true, data: { ...data, stock: { ...data.stock, items } } });
+          return;
+        }
         res.json({ success: true, data });
       } catch (err) {
         next(err);

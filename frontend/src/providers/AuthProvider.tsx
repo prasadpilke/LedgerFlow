@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { apiClient, ApiClientError, setApiOrganizationId } from '../services/apiClient';
+import { apiClient, ApiClientError, LOGIN_ENDED, setApiOrganizationId } from '../services/apiClient';
 import type { AuthMeData, OrganizationMembershipSummary } from '../types/api';
 
 interface AuthContextValue {
@@ -31,7 +31,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshSession = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
     if (inFlightRefresh.current) {
-      return inFlightRefresh.current;
+      if (silent) return inFlightRefresh.current;
+      // That answer may still be about the business that was open before, so ask once more after it.
+      await inFlightRefresh.current;
     }
 
     const task = (async () => {
@@ -71,6 +73,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refreshSession();
   }, [refreshSession]);
+
+  // The login ended while somebody was working: leave nothing of theirs on the screen.
+  const isLoggedIn = Boolean(data);
+  useEffect(() => {
+    if (!isLoggedIn) return undefined;
+    const end = () => {
+      setSessionExpired(true);
+      setData(null);
+      setApiOrganizationId(null);
+      qc.clear();
+    };
+    window.addEventListener(LOGIN_ENDED, end);
+    return () => window.removeEventListener(LOGIN_ENDED, end);
+  }, [isLoggedIn, qc]);
 
   const switchOrganization = useCallback(
     async (organizationId: string) => {

@@ -1,6 +1,19 @@
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
+import {
+  duesTotals,
+  expenseFlow,
+  livePurchase,
+  liveSale,
+  openSale,
+  purchaseFlow,
+  salesFlow,
+  salesLines,
+  stockWorth,
+} from '../../utils/ledger.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
-import { dec, round2, todayIsoDate } from '../../utils/money.js';
+import { dec, round2, isoDaysAfter, todayIsoDate } from '../../utils/money.js';
+import type { PermissionCode } from '../organizations/constants.js';
+import { SALES_DOC_TYPES, salesDocPermission } from '../sales/docTypeAccess.js';
 
 export type DatePreset =
   | 'today'
@@ -29,18 +42,12 @@ export function resolveDateRange(params?: {
   switch (params?.preset) {
     case 'today':
       return { fromDate: today, toDate: today };
-    case 'yesterday': {
-      const y = new Date(now.getTime() - 86400000);
-      return { fromDate: fmt(y), toDate: fmt(y) };
-    }
-    case 'last_7_days': {
-      const f = new Date(now.getTime() - 6 * 86400000);
-      return { fromDate: fmt(f), toDate: today };
-    }
-    case 'last_30_days': {
-      const f = new Date(now.getTime() - 29 * 86400000);
-      return { fromDate: fmt(f), toDate: today };
-    }
+    case 'yesterday':
+      return { fromDate: isoDaysAfter(-1), toDate: isoDaysAfter(-1) };
+    case 'last_7_days':
+      return { fromDate: isoDaysAfter(-6), toDate: today };
+    case 'last_30_days':
+      return { fromDate: isoDaysAfter(-29), toDate: today };
     case 'prev_month': {
       const firstThisMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
       const lastPrevMonth = new Date(firstThisMonth.getTime() - 86400000);
@@ -84,6 +91,10 @@ const FULL_SCOPE: DashboardScope = {
   canViewSuppliers: true,
 };
 
+/**
+ * The numbers and charts of the Today page, and the search over everything. Each person only gets what they may
+ * see.
+ */
 export class DashboardService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -106,56 +117,45 @@ export class DashboardService {
         fyStartMonth,
       });
 
+      const period = { from: rangeFrom, to: rangeTo };
       const metricsRes = await tx.execute(sql`
         SELECT
-          COALESCE((SELECT SUM(grand_total) FROM sales_invoices WHERE organization_id = ${organizationId} AND invoice_date = ${today} AND status IN ('finalized', 'partially_paid', 'paid')), 0)::numeric(14,2) AS today_sales,
-          COALESCE((SELECT SUM(grand_total) FROM sales_invoices WHERE organization_id = ${organizationId} AND invoice_date >= ${rangeFrom} AND invoice_date <= ${rangeTo} AND status IN ('finalized', 'partially_paid', 'paid')), 0)::numeric(14,2) AS range_sales,
-          COALESCE((SELECT SUM(taxable_amount) FROM sales_invoices WHERE organization_id = ${organizationId} AND invoice_date >= ${rangeFrom} AND invoice_date <= ${rangeTo} AND status IN ('finalized', 'partially_paid', 'paid')), 0)::numeric(14,2) AS net_revenue,
-          COALESCE((SELECT SUM(cost_total) FROM sales_invoices WHERE organization_id = ${organizationId} AND invoice_date >= ${rangeFrom} AND invoice_date <= ${rangeTo} AND status IN ('finalized', 'partially_paid', 'paid')), 0)::numeric(14,2) AS cogs,
-          COALESCE((SELECT SUM(paid_amount) FROM sales_invoices WHERE organization_id = ${organizationId} AND invoice_date >= ${rangeFrom} AND invoice_date <= ${rangeTo} AND status IN ('finalized', 'partially_paid', 'paid')), 0)::numeric(14,2) AS collected,
-          COALESCE((SELECT SUM(grand_total) FROM purchases WHERE organization_id = ${organizationId} AND purchase_date = ${today} AND status IN ('received', 'partially_paid', 'paid')), 0)::numeric(14,2) AS today_purchases,
-          COALESCE((SELECT SUM(grand_total) FROM purchases WHERE organization_id = ${organizationId} AND purchase_date >= ${rangeFrom} AND purchase_date <= ${rangeTo} AND status IN ('received', 'partially_paid', 'paid')), 0)::numeric(14,2) AS range_purchases,
-          COALESCE((SELECT SUM(amount) FROM expenses WHERE organization_id = ${organizationId} AND expense_date >= ${rangeFrom} AND expense_date <= ${rangeTo} AND status != 'cancelled'), 0)::numeric(14,2) AS range_expenses,
+          (SELECT COALESCE(SUM(f.gross), 0) FROM ${salesFlow(organizationId, { from: today, to: today })} f)::numeric(14,2) AS today_sales,
+          s.gross AS range_sales, s.net AS net_revenue, s.cost AS cogs,
+          (SELECT COALESCE(SUM(CASE WHEN direction = 'incoming' THEN amount ELSE -amount END), 0) FROM payments
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND party_type = 'customer'
+              AND payment_date >= ${rangeFrom} AND payment_date <= ${rangeTo})::numeric(14,2) AS collected,
+          (SELECT COALESCE(SUM(f.gross), 0) FROM ${purchaseFlow(organizationId, { from: today, to: today })} f)::numeric(14,2) AS today_purchases,
+          (SELECT COALESCE(SUM(f.gross), 0) FROM ${purchaseFlow(organizationId, period)} f)::numeric(14,2) AS range_purchases,
+          (SELECT COALESCE(SUM(f.net), 0) FROM ${expenseFlow(organizationId, period)} f)::numeric(14,2) AS range_expenses,
           (SELECT COUNT(*)::int FROM products WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND status = 'active') AS total_products,
           (SELECT COUNT(*)::int FROM customers WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND status = 'active') AS total_customers,
           (SELECT COUNT(*)::int FROM suppliers WHERE organization_id = ${organizationId} AND deleted_at IS NULL AND status = 'active') AS total_suppliers,
           (SELECT COUNT(*)::int FROM approval_requests WHERE organization_id = ${organizationId} AND status = 'pending') AS pending_approvals,
-          (SELECT COUNT(*)::int FROM sales_invoices WHERE organization_id = ${organizationId} AND status IN ('finalized', 'partially_paid') AND due_date IS NOT NULL AND due_date < ${today} AND balance_due > 0) AS overdue_receivables,
-          (SELECT COUNT(*)::int FROM product_batches WHERE organization_id = ${organizationId} AND quantity_available > 0 AND expiry_date IS NOT NULL AND expiry_date <= (${today}::date + INTERVAL '30 days')::date) AS near_expiry_count,
-          (
-            COALESCE((SELECT SUM(opening_balance) FROM customers WHERE organization_id = ${organizationId} AND deleted_at IS NULL), 0)
-            + COALESCE((SELECT SUM(balance_due) FROM sales_invoices WHERE organization_id = ${organizationId} AND status IN ('finalized', 'partially_paid')), 0)
-          )::numeric(14,2) AS outstanding_receivables,
-          (
-            COALESCE((SELECT SUM(opening_balance) FROM suppliers WHERE organization_id = ${organizationId} AND deleted_at IS NULL), 0)
-            + COALESCE((SELECT SUM(balance_due) FROM purchases WHERE organization_id = ${organizationId} AND status IN ('received', 'partially_paid')), 0)
-          )::numeric(14,2) AS outstanding_payables
+          (SELECT COUNT(*)::int FROM sales_invoices si WHERE si.organization_id = ${organizationId} AND ${openSale('si')} AND si.due_date < ${today}) AS overdue_receivables,
+          (SELECT COUNT(*)::int FROM product_batches WHERE organization_id = ${organizationId} AND product_id IN (SELECT id FROM products WHERE track_batches) AND quantity_available > 0 AND expiry_date IS NOT NULL AND expiry_date <= (${today}::date + INTERVAL '30 days')::date) AS near_expiry_count,
+          (SELECT d.owed FROM ${duesTotals(organizationId, 'customers')} d) AS outstanding_receivables,
+          (SELECT d.owed FROM ${duesTotals(organizationId, 'suppliers')} d) AS outstanding_payables
+        FROM (
+          SELECT COALESCE(SUM(f.gross), 0)::numeric(14,2) AS gross, COALESCE(SUM(f.net), 0)::numeric(14,2) AS net,
+                 COALESCE(SUM(f.cost), 0)::numeric(14,2) AS cost
+          FROM ${salesFlow(organizationId, period)} f
+        ) s
       `);
 
+      // A reorder level of 0 means: do not warn.
       const stockRes = await tx.execute(sql`
-        WITH sb_agg AS (
-          SELECT
-            product_id,
-            COALESCE(SUM(quantity), 0) AS qty,
-            COALESCE(SUM(GREATEST(quantity, 0) * CASE WHEN avg_cost > 0 THEN avg_cost ELSE 0 END), 0) AS weighted_val
-          FROM stock_balances
-          WHERE organization_id = ${organizationId}
-          GROUP BY product_id
-        )
-        SELECT
-          COALESCE(SUM(
-            CASE
-              WHEN COALESCE(sb_agg.weighted_val, 0) > 0 THEN sb_agg.weighted_val
-              ELSE GREATEST(COALESCE(sb_agg.qty, 0), 0) * p.purchase_price
-            END
-          ), 0)::numeric(14,2) AS stock_value,
-          COUNT(*) FILTER (WHERE COALESCE(sb_agg.qty, 0) <= p.min_stock_level)::int AS low_stock_count,
-          COUNT(*) FILTER (WHERE COALESCE(sb_agg.qty, 0) <= 0)::int AS out_of_stock_count
-        FROM products p
-        LEFT JOIN sb_agg ON sb_agg.product_id = p.id
-        WHERE p.organization_id = ${organizationId}
-          AND p.deleted_at IS NULL
-          AND p.status = 'active'
+        SELECT COALESCE(SUM(s.worth), 0)::numeric(14,2) AS stock_value,
+               COUNT(*) FILTER (WHERE s.active AND s.level > 0 AND s.qty <= s.level)::int AS low_stock_count,
+               COUNT(*) FILTER (WHERE s.active AND s.qty <= 0)::int AS out_of_stock_count
+        FROM (
+          SELECT p.min_stock_level AS level, p.status = 'active' AND p.deleted_at IS NULL AND NOT p.is_service AS active,
+                 COALESCE(SUM(sb.quantity), 0) AS qty, COALESCE(SUM(${stockWorth('sb', 'p')}), 0) AS worth
+          FROM products p
+          LEFT JOIN stock_balances sb ON sb.product_id = p.id AND sb.organization_id = p.organization_id
+          WHERE p.organization_id = ${organizationId}
+          GROUP BY p.id
+        ) s
       `);
 
       const metrics = metricsRes.rows[0] as Record<string, string | number>;
@@ -207,8 +207,9 @@ export class DashboardService {
 
       const recentSales = await tx.execute(sql`
         SELECT id, invoice_number, customer_name_snapshot, invoice_date, grand_total, paid_amount, balance_due, status
-        FROM sales_invoices
+        FROM sales_invoices si
         WHERE organization_id = ${organizationId}
+          AND ${liveSale('si')}
           AND invoice_date >= ${rangeFrom}
           AND invoice_date <= ${rangeTo}
         ORDER BY invoice_date DESC, created_at DESC
@@ -217,8 +218,9 @@ export class DashboardService {
 
       const recentPurchases = await tx.execute(sql`
         SELECT id, purchase_number, supplier_name_snapshot, purchase_date, grand_total, paid_amount, balance_due, status
-        FROM purchases
+        FROM purchases p
         WHERE organization_id = ${organizationId}
+          AND ${livePurchase('p')}
           AND purchase_date >= ${rangeFrom}
           AND purchase_date <= ${rangeTo}
         ORDER BY purchase_date DESC, created_at DESC
@@ -233,33 +235,32 @@ export class DashboardService {
           GROUP BY product_id
         )
         SELECT p.id, p.name, p.sku, u.short_name AS unit_short_name,
-               COALESCE(sb_agg.qty, 0)::numeric(14,2) AS current_stock,
-               p.min_stock_level::numeric(14,2) AS min_stock_level
+               lu.short_name AS loose_unit_short_name, p.pieces_per_unit,
+               COALESCE(sb_agg.qty, 0) AS current_stock,
+               p.min_stock_level
         FROM products p
         INNER JOIN units u ON u.id = p.unit_id
+        LEFT JOIN units lu ON lu.id = p.loose_unit_id
         LEFT JOIN sb_agg ON sb_agg.product_id = p.id
         WHERE p.organization_id = ${organizationId}
           AND p.deleted_at IS NULL
           AND p.status = 'active'
+          AND NOT p.is_service
+          AND p.min_stock_level > 0
           AND COALESCE(sb_agg.qty, 0) <= p.min_stock_level
         ORDER BY COALESCE(sb_agg.qty, 0) ASC, p.name ASC
         LIMIT 8
       `);
 
       const topSellingProducts = await tx.execute(sql`
-        SELECT sii.product_id,
-               MAX(sii.product_name_snapshot) AS product_name,
-               MAX(sii.sku_snapshot) AS sku,
-               SUM(sii.quantity)::numeric(14,2) AS total_quantity,
-               SUM(sii.line_total)::numeric(14,2) AS total_revenue
-        FROM sales_invoice_items sii
-        INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-        WHERE sii.organization_id = ${organizationId}
-          AND si.status IN ('finalized', 'partially_paid', 'paid')
-          AND si.invoice_date >= ${rangeFrom}
-          AND si.invoice_date <= ${rangeTo}
-        GROUP BY sii.product_id
-        ORDER BY SUM(sii.line_total) DESC
+        SELECT f.product_id, p.name AS product_name, p.sku,
+               SUM(f.quantity)::numeric(14,2) AS total_quantity,
+               SUM(f.gross)::numeric(14,2) AS total_revenue
+        FROM ${salesLines(organizationId, { from: rangeFrom, to: rangeTo })} f
+        INNER JOIN products p ON p.id = f.product_id
+        GROUP BY f.product_id, p.name, p.sku
+        HAVING SUM(f.quantity) > 0
+        ORDER BY SUM(f.gross) DESC
         LIMIT 6
       `);
 
@@ -276,11 +277,15 @@ export class DashboardService {
 
       const nearExpiryBatches = await tx.execute(sql`
         SELECT pb.id, pb.batch_number, pb.expiry_date, pb.quantity_available,
-               p.name AS product_name, p.sku, w.name AS warehouse_name
+               p.name AS product_name, p.sku, w.name AS warehouse_name,
+               u.short_name AS unit_short_name, lu.short_name AS loose_unit_short_name, p.pieces_per_unit
         FROM product_batches pb
         INNER JOIN products p ON p.id = pb.product_id
+        INNER JOIN units u ON u.id = p.unit_id
+        LEFT JOIN units lu ON lu.id = p.loose_unit_id
         INNER JOIN warehouses w ON w.id = pb.warehouse_id
         WHERE pb.organization_id = ${organizationId}
+          AND p.track_batches
           AND pb.quantity_available > 0
           AND pb.expiry_date IS NOT NULL
           AND pb.expiry_date <= (${today}::date + INTERVAL '30 days')::date
@@ -290,12 +295,10 @@ export class DashboardService {
 
       const overdueInvoices = await tx.execute(sql`
         SELECT id, invoice_number, customer_name_snapshot, due_date, balance_due
-        FROM sales_invoices
+        FROM sales_invoices si
         WHERE organization_id = ${organizationId}
-          AND status IN ('finalized', 'partially_paid')
-          AND due_date IS NOT NULL
+          AND ${openSale('si')}
           AND due_date < ${today}
-          AND balance_due > 0
         ORDER BY due_date ASC
         LIMIT 6
       `);
@@ -329,63 +332,33 @@ export class DashboardService {
     scope: DashboardScope = FULL_SCOPE,
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const today = new Date();
-      const defaultFrom = new Date(today.getTime() - 13 * 86400000).toISOString().slice(0, 10);
       const { fromDate, toDate } = params?.preset || (params?.fromDate && params?.toDate)
         ? resolveDateRange(params)
-        : { fromDate: params?.fromDate || defaultFrom, toDate: params?.toDate || today.toISOString().slice(0, 10) };
+        : { fromDate: params?.fromDate || isoDaysAfter(-13), toDate: params?.toDate || todayIsoDate() };
 
+      const period = { from: fromDate, to: toDate };
       const salesTrend = await tx.execute(sql`
-        SELECT invoice_date::text AS date,
-               COALESCE(SUM(grand_total), 0)::numeric(14,2) AS total,
-               COALESCE(SUM(taxable_amount - cost_total), 0)::numeric(14,2) AS profit,
-               COUNT(*)::int AS count
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-        GROUP BY invoice_date
-        ORDER BY invoice_date ASC
+        SELECT f.day::text AS date, SUM(f.gross)::numeric(14,2) AS total,
+               SUM(f.net - f.cost)::numeric(14,2) AS profit, SUM(f.bills)::int AS count
+        FROM ${salesFlow(organizationId, period)} f GROUP BY f.day ORDER BY f.day
       `);
 
       const purchaseTrend = await tx.execute(sql`
-        SELECT purchase_date::text AS date,
-               COALESCE(SUM(grand_total), 0)::numeric(14,2) AS total,
-               COUNT(*)::int AS count
-        FROM purchases
-        WHERE organization_id = ${organizationId}
-          AND status IN ('received', 'partially_paid', 'paid')
-          AND purchase_date >= ${fromDate}
-          AND purchase_date <= ${toDate}
-        GROUP BY purchase_date
-        ORDER BY purchase_date ASC
+        SELECT f.day::text AS date, SUM(f.gross)::numeric(14,2) AS total, SUM(f.bills)::int AS count
+        FROM ${purchaseFlow(organizationId, period)} f GROUP BY f.day ORDER BY f.day
       `);
 
       const expenseTrend = await tx.execute(sql`
-        SELECT expense_date::text AS date,
-               COALESCE(SUM(amount), 0)::numeric(14,2) AS total
-        FROM expenses
-        WHERE organization_id = ${organizationId}
-          AND status != 'cancelled'
-          AND expense_date >= ${fromDate}
-          AND expense_date <= ${toDate}
-        GROUP BY expense_date
-        ORDER BY expense_date ASC
+        SELECT f.day::text AS date, SUM(f.net)::numeric(14,2) AS total
+        FROM ${expenseFlow(organizationId, period)} f GROUP BY f.day ORDER BY f.day
       `);
 
       const categoryBreakdown = await tx.execute(sql`
-        SELECT COALESCE(pc.name, 'Uncategorized') AS category_name,
-               COALESCE(SUM(sii.line_total), 0)::numeric(14,2) AS revenue
-        FROM sales_invoice_items sii
-        INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-        INNER JOIN products p ON p.id = sii.product_id
+        SELECT COALESCE(pc.name, 'No category') AS category_name, SUM(f.gross)::numeric(14,2) AS revenue
+        FROM ${salesLines(organizationId, period)} f
+        INNER JOIN products p ON p.id = f.product_id
         LEFT JOIN product_categories pc ON pc.id = p.category_id
-        WHERE sii.organization_id = ${organizationId}
-          AND si.status IN ('finalized', 'partially_paid', 'paid')
-          AND si.invoice_date >= ${fromDate}
-          AND si.invoice_date <= ${toDate}
-        GROUP BY COALESCE(pc.name, 'Uncategorized')
+        GROUP BY COALESCE(pc.name, 'No category')
         ORDER BY revenue DESC
         LIMIT 8
       `);
@@ -396,6 +369,8 @@ export class DashboardService {
                COUNT(*)::int AS count
         FROM payments
         WHERE organization_id = ${organizationId}
+          AND deleted_at IS NULL
+          AND party_type = 'customer'
           AND direction = 'incoming'
           AND payment_date >= ${fromDate}
           AND payment_date <= ${toDate}
@@ -421,64 +396,90 @@ export class DashboardService {
     });
   }
 
-  async globalSearch(
-    organizationId: string,
-    q: string,
-    scope: DashboardScope = FULL_SCOPE,
-  ) {
+  /** Looks through everything the person may open. `can` says whether they hold one of the codes. */
+  async globalSearch(organizationId: string, q: string, can: (...codes: PermissionCode[]) => boolean) {
     const trimmed = q.trim();
-    if (!trimmed) {
-      return { products: [], customers: [], suppliers: [], invoices: [], purchases: [] };
-    }
-    const pattern = `%${trimmed}%`;
+    const pattern = `%${trimmed.replace(/[\\%_]/g, '\\$&')}%`;
+    const docTypes = SALES_DOC_TYPES.filter((t) => can(salesDocPermission(t, 'view')));
 
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [prods, custs, sups, invs, purs] = await Promise.all([
-        tx.execute(sql`
-          SELECT id, name, sku, barcode, selling_price
-          FROM products
-          WHERE organization_id = ${organizationId} AND deleted_at IS NULL
-            AND (name ILIKE ${pattern} OR sku ILIKE ${pattern} OR barcode ILIKE ${pattern})
-          LIMIT 5
-        `),
-        tx.execute(sql`
-          SELECT id, name, phone, email
-          FROM customers
-          WHERE organization_id = ${organizationId} AND deleted_at IS NULL
-            AND (name ILIKE ${pattern} OR phone ILIKE ${pattern} OR email ILIKE ${pattern})
-          LIMIT 5
-        `),
-        tx.execute(sql`
-          SELECT id, name, phone, email
-          FROM suppliers
-          WHERE organization_id = ${organizationId} AND deleted_at IS NULL
-            AND (name ILIKE ${pattern} OR phone ILIKE ${pattern})
-          LIMIT 5
-        `),
-        tx.execute(sql`
-          SELECT id, invoice_number, customer_name_snapshot, grand_total, status
-          FROM sales_invoices
-          WHERE organization_id = ${organizationId}
-            AND (invoice_number ILIKE ${pattern} OR customer_name_snapshot ILIKE ${pattern})
-          ORDER BY created_at DESC
-          LIMIT 5
-        `),
-        tx.execute(sql`
-          SELECT id, purchase_number, supplier_name_snapshot, grand_total, status
-          FROM purchases
-          WHERE organization_id = ${organizationId}
-            AND (purchase_number ILIKE ${pattern} OR supplier_name_snapshot ILIKE ${pattern})
-          ORDER BY created_at DESC
-          LIMIT 5
-        `),
-      ]);
-
+      const find = async (allowed: boolean, query: SQL) =>
+        allowed && trimmed ? (await tx.execute(query)).rows : [];
       return {
-        products: prods.rows,
-        customers: scope.canViewCustomers ? custs.rows : [],
-        suppliers: scope.canViewSuppliers ? sups.rows : [],
-        invoices: scope.canViewSales ? invs.rows : [],
-        purchases: scope.canViewPurchases ? purs.rows : [],
+        products: await find(
+          can('products:view'),
+          sql`
+            SELECT id, name, sku, barcode, selling_price
+            FROM products
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (name ILIKE ${pattern} OR sku ILIKE ${pattern} OR barcode ILIKE ${pattern})
+            ORDER BY name LIMIT 5`,
+        ),
+        customers: await find(
+          can('customers:view'),
+          sql`
+            SELECT id, name, phone, email
+            FROM customers
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (name ILIKE ${pattern} OR phone ILIKE ${pattern} OR email ILIKE ${pattern} OR gstin ILIKE ${pattern})
+            ORDER BY name LIMIT 5`,
+        ),
+        suppliers: await find(
+          can('vendors:view'),
+          sql`
+            SELECT id, name, phone, email
+            FROM suppliers
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (name ILIKE ${pattern} OR phone ILIKE ${pattern} OR email ILIKE ${pattern} OR gstin ILIKE ${pattern})
+            ORDER BY name LIMIT 5`,
+        ),
+        invoices: await find(
+          docTypes.length > 0,
+          sql`
+            SELECT id, doc_type, invoice_number, customer_name_snapshot, grand_total, currency_code, status
+            FROM sales_invoices
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND doc_type IN (${sql.join(docTypes.map((t) => sql`${t}`), sql`, `)})
+              AND (invoice_number ILIKE ${pattern} OR customer_name_snapshot ILIKE ${pattern})
+            ORDER BY created_at DESC LIMIT 5`,
+        ),
+        quotations: await find(
+          can('quotations:view'),
+          sql`
+            SELECT id, quotation_number, customer_name_snapshot, grand_total, status
+            FROM quotations
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (quotation_number ILIKE ${pattern} OR customer_name_snapshot ILIKE ${pattern})
+            ORDER BY created_at DESC LIMIT 5`,
+        ),
+        salesOrders: await find(
+          can('sales_orders:view'),
+          sql`
+            SELECT id, order_number, customer_name_snapshot, grand_total, status
+            FROM sales_orders
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (order_number ILIKE ${pattern} OR customer_name_snapshot ILIKE ${pattern})
+            ORDER BY created_at DESC LIMIT 5`,
+        ),
+        purchases: await find(
+          can('purchase_bills:view'),
+          sql`
+            SELECT id, purchase_number, supplier_name_snapshot, grand_total, status
+            FROM purchases
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (purchase_number ILIKE ${pattern} OR supplier_invoice_number ILIKE ${pattern}
+                OR supplier_name_snapshot ILIKE ${pattern})
+            ORDER BY created_at DESC LIMIT 5`,
+        ),
+        purchaseOrders: await find(
+          can('purchase_orders:view'),
+          sql`
+            SELECT id, po_number, supplier_name_snapshot, grand_total, status
+            FROM purchase_orders
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND (po_number ILIKE ${pattern} OR supplier_name_snapshot ILIKE ${pattern})
+            ORDER BY created_at DESC LIMIT 5`,
+        ),
       };
     });
   }

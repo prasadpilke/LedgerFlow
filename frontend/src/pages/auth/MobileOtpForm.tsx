@@ -1,4 +1,3 @@
-import { KeyRound, Smartphone } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
@@ -16,7 +15,7 @@ interface OtpRequestResponse {
 function errorText(err: unknown): string {
   if (err instanceof ApiClientError) {
     return err.isNetworkError
-      ? 'Unable to reach LedgerFlow servers. Check your internet connection and try again.'
+      ? 'We cannot reach LedgerFlow. Check your internet connection and try again.'
       : err.message;
   }
   return 'Something went wrong. Please try again.';
@@ -25,7 +24,7 @@ function errorText(err: unknown): string {
 /** Mobile number, then OTP. Shared by sign-in and by linking a mobile to an old email account. */
 export function MobileOtpForm({
   onVerify,
-  submitLabel = 'Verify & Continue',
+  submitLabel = 'Continue',
 }: {
   onVerify: (mobileNumber: string, otp: string) => Promise<void>;
   submitLabel?: string;
@@ -96,8 +95,8 @@ export function MobileOtpForm({
       {step === 'mobile' ? (
         <>
           <div>
-            <label htmlFor="mobileNumber" className="block text-[13px] font-medium text-ink mb-1.5">
-              Mobile Number
+            <label htmlFor="mobileNumber" className="block text-sm font-medium text-ink mb-1.5">
+              Mobile number
             </label>
             <div className="flex">
               <span className="h-11 px-3 inline-flex items-center rounded-l-md border border-r-0 border-line-strong bg-surface-subtle text-sm font-medium text-ink-secondary">
@@ -125,24 +124,24 @@ export function MobileOtpForm({
                   setMobile(e.clipboardData.getData('text').replace(/\D/g, '').slice(-10));
                   setError(null);
                 }}
-                className="flex-1 min-w-0 h-11 px-3.5 rounded-r-md border border-line-strong bg-surface text-base tracking-wide text-ink placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
+                className="flex-1 min-w-0 h-11 px-3.5 rounded-r-md border border-line-strong bg-surface text-base text-ink placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand"
               />
             </div>
           </div>
           {error && (
-            <p id="otp-form-error" role="alert" className="text-xs text-status-errorText">
+            <p id="otp-form-error" role="alert" className="text-sm text-status-errorText">
               {error}
             </p>
           )}
           <Button type="submit" className="w-full h-11" isLoading={busy}>
-            {!busy && <Smartphone className="h-4 w-4" strokeWidth={2} />}
-            Get OTP
+            Send OTP
           </Button>
         </>
       ) : (
         <>
           <p className="text-sm text-ink-secondary">
-            OTP sent for <span className="font-semibold text-ink">+91 {mobile}</span>{' '}
+            {devOtp ? 'No SMS is sent yet. This is the OTP for' : 'We sent an OTP to'}{' '}
+            <span className="font-semibold text-ink">+91 {mobile}</span>{' '}
             <button
               type="button"
               onClick={() => {
@@ -150,7 +149,7 @@ export function MobileOtpForm({
                 setError(null);
                 setDevOtp(null);
               }}
-              className="font-medium text-brand hover:underline"
+              className="font-semibold text-brand hover:underline"
             >
               Change
             </button>
@@ -159,23 +158,23 @@ export function MobileOtpForm({
           {devOtp && (
             <div
               role="status"
-              className="rounded-lg border border-line-strong bg-brand-light px-4 py-3 flex items-center justify-between gap-3"
+              className="rounded-md border border-status-warningBorder bg-status-warningBg text-status-warningText px-4 py-3 flex items-center justify-between gap-3"
             >
               <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-secondary">Demo OTP</p>
-                <p className="text-xl font-bold tracking-[0.25em] text-ink tabular-nums">{devOtp}</p>
+                <p className="text-sm font-semibold">Demo OTP</p>
+                <p className="text-xl font-bold tracking-[0.2em]">{devOtp}</p>
               </div>
               <Button
                 type="button"
                 size="sm"
+                variant="secondary"
                 onClick={() => {
                   setOtp(devOtp);
                   setError(null);
                   otpRef.current?.focus();
                 }}
               >
-                <KeyRound className="h-3.5 w-3.5" strokeWidth={2} />
-                Auto-fill OTP
+                Fill it in
               </Button>
             </div>
           )}
@@ -204,9 +203,9 @@ export function MobileOtpForm({
             type="button"
             disabled={resendIn > 0 || busy}
             onClick={() => void requestOtp()}
-            className="block mx-auto text-xs font-medium text-brand hover:underline disabled:text-ink-muted disabled:no-underline"
+            className="block mx-auto text-sm font-semibold text-brand hover:underline disabled:font-normal disabled:text-ink-muted disabled:no-underline"
           >
-            {resendIn > 0 ? `Resend OTP in ${resendIn}s` : 'Resend OTP'}
+            {resendIn > 0 ? `Send again in ${resendIn} seconds` : 'Send the OTP again'}
           </button>
         </>
       )}

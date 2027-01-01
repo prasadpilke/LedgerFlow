@@ -1,3 +1,5 @@
+/** Command: removes the demo business and nothing else. */
+
 import { env, isPlaceholderValue } from '../config/env.js';
 import { SupabaseAuthProvider } from '../providers/auth/supabaseAuthProvider.js';
 import { PostgresDatabaseProvider } from '../providers/database/postgresDatabaseProvider.js';

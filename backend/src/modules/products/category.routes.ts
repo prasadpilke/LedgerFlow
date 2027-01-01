@@ -17,6 +17,7 @@ const updateCategorySchema = z.object({
   isActive: z.boolean().optional(),
 });
 
+/** Routes of product categories. Small enough to need no service. */
 export function createCategoryRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ProductService(dbProvider);

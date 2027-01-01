@@ -1,3 +1,5 @@
+/** Errors with a status and a message for the person. Throw these, and the error handler does the rest. */
+
 export interface FieldErrors {
   [field: string]: string[];
 }

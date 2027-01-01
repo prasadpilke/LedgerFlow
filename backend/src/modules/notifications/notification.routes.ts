@@ -3,6 +3,7 @@ import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { NotificationService } from './notification.service.js';
 
+/** Routes of the bell: list alerts, look for new ones, mark them as read. */
 export function createNotificationRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new NotificationService(dbProvider);
@@ -13,7 +14,7 @@ export function createNotificationRouter(dbProvider: DatabaseProvider): Router {
         page: req.query.page,
         limit: req.query.limit,
       });
-      const data = await service.listNotifications(req.tenant!.organizationId, req.auth!.userId, {
+      const data = await service.listNotifications(req.tenant!, req.auth!.userId, {
         page: q.page,
         limit: q.limit,
         unreadOnly: req.query.unreadOnly === 'true',
@@ -36,7 +37,7 @@ export function createNotificationRouter(dbProvider: DatabaseProvider): Router {
 
   router.post('/mark-all-read', async (req: Request, res: Response, next) => {
     try {
-      const data = await service.markAllAsRead(req.tenant!.organizationId, req.auth!.userId);
+      const data = await service.markAllAsRead(req.tenant!, req.auth!.userId);
       res.json({ success: true, data });
     } catch (err) {
       next(err);
@@ -46,7 +47,7 @@ export function createNotificationRouter(dbProvider: DatabaseProvider): Router {
   router.post('/:id/read', async (req: Request, res: Response, next) => {
     try {
       const data = await service.markAsRead(
-        req.tenant!.organizationId,
+        req.tenant!,
         req.auth!.userId,
         String(req.params.id),
       );

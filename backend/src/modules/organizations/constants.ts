@@ -1,21 +1,24 @@
 export const PERMISSION_ACTIONS = ['view', 'create', 'edit', 'delete'] as const;
 export type PermissionAction = (typeof PERMISSION_ACTIONS)[number];
 
-/** Permission matrix rows. A permission code is `<feature key>:<action>`. */
+/**
+ * Permission matrix rows. A permission code is `<feature key>:<action>`.
+ * Every action listed here has a button or a check behind it.
+ */
 export const PERMISSION_FEATURES = [
   { key: 'invoices', group: 'Sales', label: 'Invoices', actions: ['view', 'create', 'edit', 'delete'] },
-  { key: 'quotations', group: 'Sales', label: 'Quotations', actions: ['view', 'create', 'edit', 'delete'] },
+  { key: 'quotations', group: 'Sales', label: 'Quotations', actions: ['view', 'create', 'edit'] },
   { key: 'pos', group: 'Sales', label: 'POS / Retail Bill', actions: ['view', 'create', 'edit', 'delete'] },
   { key: 'payment_receipts', group: 'Sales', label: 'Payment Receipts', actions: ['view', 'create', 'delete'] },
-  { key: 'credit_notes', group: 'Sales', label: 'Credit Notes & Returns', actions: ['view', 'create', 'edit', 'delete'] },
+  { key: 'credit_notes', group: 'Sales', label: 'Credit Notes & Returns', actions: ['view', 'create', 'edit'] },
   { key: 'delivery_challans', group: 'Sales', label: 'Delivery Challans', actions: ['view', 'create', 'edit', 'delete'] },
   { key: 'proforma', group: 'Sales', label: 'Proforma Invoices', actions: ['view', 'create', 'edit', 'delete'] },
-  { key: 'sales_orders', group: 'Sales', label: 'Sales Orders', actions: ['view', 'create', 'edit', 'delete'] },
+  { key: 'sales_orders', group: 'Sales', label: 'Sales Orders', actions: ['view', 'create', 'edit'] },
   { key: 'recurring_job_work', group: 'Sales', label: 'Auto-Billing & Job Work', actions: ['view', 'create', 'edit'] },
   { key: 'purchase_bills', group: 'Purchases', label: 'Purchase Bills', actions: ['view', 'create', 'edit', 'delete'] },
-  { key: 'purchase_orders', group: 'Purchases', label: 'Purchase Orders', actions: ['view', 'create', 'edit', 'delete'] },
+  { key: 'purchase_orders', group: 'Purchases', label: 'Purchase Orders', actions: ['view', 'create', 'edit'] },
   { key: 'goods_receipts', group: 'Purchases', label: 'Goods Receipts', actions: ['view', 'create'] },
-  { key: 'debit_notes', group: 'Purchases', label: 'Debit Notes & Returns', actions: ['view', 'create', 'edit', 'delete'] },
+  { key: 'debit_notes', group: 'Purchases', label: 'Debit Notes & Returns', actions: ['view', 'create', 'edit'] },
   { key: 'products', group: 'Inventory & Warehouses', label: 'Products & Categories', actions: ['view', 'create', 'edit', 'delete'] },
   { key: 'opening_stock', group: 'Inventory & Warehouses', label: 'Opening Stock', actions: ['create'] },
   { key: 'stock', group: 'Inventory & Warehouses', label: 'Stock Levels & History', actions: ['view'] },
@@ -91,6 +94,8 @@ const PURCHASE_DOC_CREATE: PermissionCode[] = [
 export const PICKER_PERMISSIONS = {
   products: [
     'products:view',
+    'price_lists:create',
+    'price_lists:edit',
     'stock_adjustments:create',
     'warehouse_transfers:create',
     ...SALES_DOC_CREATE,
@@ -99,22 +104,43 @@ export const PICKER_PERMISSIONS = {
   warehouses: [
     'warehouses:view',
     'stock:view',
+    'reports:view',
     'products:create',
     'stock_adjustments:create',
     'warehouse_transfers:create',
     ...SALES_DOC_CREATE,
     ...PURCHASE_DOC_CREATE,
   ],
-  customers: ['customers:view', 'payment_receipts:create', ...SALES_DOC_CREATE],
-  vendors: ['vendors:view', 'payments_made:create', 'products:create', ...PURCHASE_DOC_CREATE],
+  customers: [
+    'customers:view',
+    'books:view',
+    'price_lists:create',
+    'price_lists:edit',
+    'payment_receipts:create',
+    ...SALES_DOC_CREATE,
+  ],
+  vendors: ['vendors:view', 'books:view', 'payments_made:create', 'products:create', ...PURCHASE_DOC_CREATE],
   bankAccounts: [
     'bank_accounts:view',
+    'books:view',
     'payment_receipts:create',
     'payments_made:create',
     'expenses:create',
     ...SALES_DOC_CREATE,
   ],
 } satisfies Record<string, PermissionCode[]>;
+
+/** The kinds of sales paper that share one table, with the letters they start with at first. */
+export const SALES_SERIES = {
+  tax_invoice: { name: 'Invoice', letters: 'INV' },
+  pos_bill: { name: 'Counter bill', letters: 'POS' },
+  proforma: { name: 'Proforma invoice', letters: 'PF' },
+  dispatch_challan: { name: 'Delivery challan', letters: 'DC' },
+  export_tax: { name: 'Export invoice', letters: 'EXP' },
+  export_proforma: { name: 'Export proforma invoice', letters: 'EPF' },
+  sales_adjustment: { name: 'Sales adjustment', letters: 'ADJ' },
+} as const;
+export type SalesSeries = keyof typeof SALES_SERIES;
 
 export interface RoleTemplate {
   code: string;

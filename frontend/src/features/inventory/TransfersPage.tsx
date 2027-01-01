@@ -1,23 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRightLeft, CheckCircle2, Eye, Plus, Send, Trash2, XCircle } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { QuickAddProductModal, QuickAddWarehouseModal } from '../../components/quick-add';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
-import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, OpenRow, RowActions, type ColumnDef } from '../../components/ui/DataTable';
+import { Line, LineField, Lines } from '../../components/ui/Lines';
+import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { StockQuantity } from '../../components/ui/StockQuantity';
 import { Textarea } from '../../components/ui/Textarea';
 import { syncEntity } from '../../lib/syncCache';
+import { useCreateParam } from '../../hooks/useCreateParam';
+import { useSellableItems } from '../../hooks/useSellableItems';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { PaginatedData, Product, Warehouse } from '../../types/api';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
+import type { PaginatedData, Warehouse } from '../../types/api';
 import { formatDate } from '../../utils/format';
 import { mergeCreated } from '../../utils/queryInvalidation';
-import { assertLineQuantities, quantityInputProps } from '../../utils/unitPrecision';
+import { stockNumber, stockProblem, stockText, toStockInput } from '../../utils/stockUnits';
 
 interface TransferRow {
   id: string;
@@ -43,11 +47,17 @@ interface TransferDetail extends TransferRow {
     productName: string;
     sku: string;
     variantName: string | null;
+    unitShortName: string;
+    looseUnitShortName: string | null;
+    piecesPerUnit: number | null;
     quantity: string;
     receivedQuantity: string;
   }>;
 }
 
+const DONE = { dispatch: 'The stock is on its way', receive: 'Stock received', cancel: 'Transfer cancelled' };
+
+/** Moving stock between warehouses. */
 export function TransfersPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -60,13 +70,17 @@ export function TransfersPage() {
   const [statusFilter, setStatusFilter] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState<TransferRow | null>(null);
+  /** The transfer that is being received, and how much of each line has arrived. */
+  const [receivingId, setReceivingId] = useState<string | null>(null);
+  const [arrived, setArrived] = useState<Record<string, string>>({});
 
   const [fromWarehouseId, setFromWarehouseId] = useState('');
   const [toWarehouseId, setToWarehouseId] = useState('');
   const [dispatchImmediately, setDispatchImmediately] = useState(true);
   const [notes, setNotes] = useState('');
-  const [lines, setLines] = useState<Array<{ productId: string; quantity: string }>>([
-    { productId: '', quantity: '1' },
+  const [lines, setLines] = useState<Array<{ key: string; quantity: string }>>([
+    { key: '', quantity: '1' },
   ]);
   const [whQuickOpen, setWhQuickOpen] = useState(false);
   const [whInitialName, setWhInitialName] = useState('');
@@ -75,7 +89,6 @@ export function TransfersPage() {
   const [prodInitialName, setProdInitialName] = useState('');
   const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraWarehouses, setExtraWarehouses] = useState<Warehouse[]>([]);
-  const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   const listQ = useQuery({
     queryKey: ['transfers', page, statusFilter],
@@ -91,86 +104,118 @@ export function TransfersPage() {
     queryFn: () => apiClient.get<TransferDetail>(`/transfers/${detailId}`),
   });
 
+  const receivingQ = useQuery({
+    queryKey: ['transfer', receivingId],
+    enabled: Boolean(receivingId),
+    queryFn: () => apiClient.get<TransferDetail>(`/transfers/${receivingId}`),
+  });
+  const receiving = receivingQ.data;
+  const arrivedOf = (it: TransferDetail['items'][number]) => arrived[it.id] ?? toStockInput(it.quantity, it);
+  const missing = (receiving?.items ?? []).filter((it) => stockNumber(arrivedOf(it), it) < Number(it.quantity) - 0.0005);
+
   const warehousesQ = useQuery({
     queryKey: ['warehouses-active'],
     queryFn: () => apiClient.get<Warehouse[]>('/warehouses'),
   });
 
-  const productsQ = useQuery({
-    queryKey: ['products-lookup-transfer'],
-    enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
-  });
-
-  const products = mergeCreated(productsQ.data?.items, extraProducts);
+  const { items: products, isLoading: productsLoading } = useSellableItems(fromWarehouseId, createOpen);
+  // Only places whose stock this business may change
+  const places = mergeCreated(warehousesQ.data, extraWarehouses).filter(
+    (w) => !w.isShared || w.accessMode === 'read_write',
+  );
+  const sendable = products.filter((p) => !p.isService);
 
   const createMutation = useMutation({
     mutationFn: async () => {
-      assertLineQuantities(lines, products);
+      const items = lines.flatMap((line) => {
+        const product = products.find((p) => p.key === line.key);
+        return product ? [{ line, product }] : [];
+      });
+      if (items.length === 0) throw new FormError('Add at least one product');
+      for (const { line, product } of items) {
+        const problem =
+          stockProblem(line.quantity, product) ??
+          (stockNumber(line.quantity, product) > Number(product.stock) + 0.0005
+            ? `only ${stockText(Math.max(Number(product.stock), 0), product)} there`
+            : null);
+        if (problem) throw new FormError(`${product.name}: ${problem}`);
+      }
       return apiClient.post('/transfers', {
         fromWarehouseId,
         toWarehouseId,
         dispatchImmediately,
         notes: notes || undefined,
-        items: lines
-          .filter((l) => l.productId && Number(l.quantity) > 0)
-          .map((l) => ({ productId: l.productId, quantity: Number(l.quantity) })),
+        items: items.map(({ line, product }) => ({
+          productId: product.productId,
+          variantId: product.variantId,
+          quantity: stockNumber(line.quantity, product),
+        })),
       });
     },
     onSuccess: () => {
       syncEntity(qc, 'transfers', { businessId: activeOrg?.organizationId });
       setCreateOpen(false);
       setNotes('');
-      setLines([{ productId: '', quantity: '1' }]);
-      showToast('success', 'Stock transfer created');
+      setLines([{ key: '', quantity: '1' }]);
+      showToast('success', 'Transfer saved');
     },
     onError: (err) => {
-      showToast('error', 'Transfer failed', apiErrorMessage(err));
+      showToast('error', 'The transfer was not saved', apiErrorMessage(err));
     },
   });
 
   const actionMutation = useMutation({
-    mutationFn: ({ id, action }: { id: string; action: 'dispatch' | 'receive' | 'cancel' }) =>
-      apiClient.post(`/transfers/${id}/${action}`),
+    mutationFn: async ({ id, action }: { id: string; action: 'dispatch' | 'receive' | 'cancel' }) => {
+      if (action !== 'receive' || !receiving) return apiClient.post(`/transfers/${id}/${action}`);
+      for (const it of receiving.items) {
+        const problem =
+          stockProblem(arrivedOf(it), it, { allowZero: true }) ??
+          (stockNumber(arrivedOf(it), it) > Number(it.quantity) + 0.0005
+            ? `only ${stockText(it.quantity, it)} were sent`
+            : null);
+        if (problem) throw new FormError(`${it.productName}: ${problem}`);
+      }
+      return apiClient.post(`/transfers/${id}/receive`, {
+        items: receiving.items.map((it) => ({
+          itemId: it.id,
+          receivedQuantity: stockNumber(arrivedOf(it), it),
+        })),
+      });
+    },
     onSuccess: (_, vars) => {
       syncEntity(qc, 'transfers', { businessId: activeOrg?.organizationId });
       qc.invalidateQueries({ queryKey: ['transfer', vars.id] });
-      showToast('success', `Transfer ${vars.action}ed`);
+      setCancelling(null);
+      setReceivingId(null);
+      showToast('success', DONE[vars.action]);
     },
     onError: (err) => {
-      showToast('error', 'Action failed', apiErrorMessage(err));
+      setCancelling(null);
+      showToast('error', 'The transfer was not changed', apiErrorMessage(err));
     },
   });
 
   const columns: ColumnDef<TransferRow>[] = [
     {
-      key: 'transferNumber',
-      header: 'Transfer #',
-      render: (t) => <span className="font-mono font-medium text-ink">{t.transferNumber}</span>,
-    },
-    {
       key: 'route',
-      header: 'Route',
+      header: 'From and to',
       render: (t) => (
-        <div className="flex items-center gap-1.5 text-sm">
-          <span className="font-medium text-ink">{t.fromWarehouseName}</span>
-          <ArrowRightLeft className="w-3.5 h-3.5 text-ink-muted" />
-          <span className="font-medium text-ink">{t.toWarehouseName}</span>
-        </div>
+        <>
+          <OpenRow onClick={() => setDetailId(t.id)}>
+            {t.fromWarehouseName} to {t.toWarehouseName}
+          </OpenRow>
+          <span className="block text-ink-secondary">{t.transferNumber}</span>
+        </>
       ),
     },
-    { key: 'createdAt', header: 'Created', render: (t) => formatDate(t.createdAt) },
+    { key: 'createdAt', header: 'Date', render: (t) => formatDate(t.createdAt) },
     { key: 'status', header: 'Status', render: (t) => <StatusBadge status={t.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (t) => (
-        <div className="flex justify-end gap-1.5">
-          <Button size="sm" variant="ghost" onClick={() => setDetailId(t.id)}>
-            <Eye className="w-3.5 h-3.5 mr-1" />
-            View
-          </Button>
+        <RowActions>
           {canProcess && t.status === 'draft' && (
             <Button
               size="sm"
@@ -178,82 +223,121 @@ export function TransfersPage() {
               onClick={() => actionMutation.mutate({ id: t.id, action: 'dispatch' })}
               disabled={actionMutation.isPending}
             >
-              <Send className="w-3.5 h-3.5 mr-1" />
-              Dispatch
+              Send
             </Button>
           )}
           {canProcess && t.status === 'in_transit' && (
             <Button
               size="sm"
-              variant="primary"
-              onClick={() => actionMutation.mutate({ id: t.id, action: 'receive' })}
-              disabled={actionMutation.isPending}
+              onClick={() => {
+                setArrived({});
+                setReceivingId(t.id);
+              }}
             >
-              <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
-              Receive
+              Mark as received
             </Button>
           )}
           {canCancel && ['draft', 'in_transit'].includes(t.status) && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => actionMutation.mutate({ id: t.id, action: 'cancel' })}
-              disabled={actionMutation.isPending}
-            >
-              <XCircle className="w-3.5 h-3.5 text-status-danger" />
+            <Button size="sm" variant="ghost" onClick={() => setCancelling(t)}>
+              Cancel
             </Button>
           )}
-        </div>
+        </RowActions>
       ),
     },
   ];
 
-  const warehouses = warehousesQ.data ?? [];
+  const itemColumns: ColumnDef<TransferDetail['items'][number]>[] = [
+    {
+      key: 'productName',
+      header: 'Product',
+      render: (it) => (
+        <>
+          <span className="font-semibold">{it.productName}</span>
+          <span className="block text-ink-secondary">{[it.variantName, it.sku].filter(Boolean).join(', ')}</span>
+        </>
+      ),
+    },
+    { key: 'quantity', header: 'Sent', align: 'right', render: (it) => stockText(it.quantity, it) },
+    {
+      key: 'receivedQuantity',
+      header: 'Received',
+      align: 'right',
+      render: (it) => (
+        <span
+          className={
+            detailQ.data?.status === 'received' && Number(it.receivedQuantity) < Number(it.quantity) - 0.0005
+              ? 'font-semibold text-status-errorText'
+              : ''
+          }
+        >
+          {stockText(it.receivedQuantity, it)}
+        </span>
+      ),
+    },
+  ];
+
+  useCreateParam(() => setCreateOpen(true));
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Inter-Warehouse Stock Transfers"
-        subtitle="Move inventory between warehouses with full in-transit tracking and ledger audit"
+        title="Transfers"
+        subtitle="Move stock between your shops and godowns, and see what is still on the way."
         actions={
           canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
-              <Plus className="w-4 h-4 mr-1.5" />
-              New Transfer
+              <Plus className="h-4 w-4" />
+              New transfer
             </Button>
           ) : undefined
         }
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data?.items ?? []}
-          rowKey={(t) => t.id}
-          isLoading={listQ.isLoading}
-          pagination={listQ.data?.pagination}
-          onPageChange={setPage}
-          filters={
-            <div className="w-44">
-              <Select
-                value={statusFilter}
-                onChange={(e) => {
-                  setStatusFilter(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="">All Statuses</option>
-                <option value="draft">Draft</option>
-                <option value="in_transit">In Transit</option>
-                <option value="received">Received</option>
-                <option value="cancelled">Cancelled</option>
-              </Select>
-            </div>
-          }
-        />
-      </Card>
+      <DataTable
+        columns={columns}
+        data={listQ.data?.items ?? []}
+        rowKey={(t) => t.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        emptyTitle="No transfers here"
+        emptyMessage="Use New transfer to move stock from one of your places to another."
+        pagination={listQ.data?.pagination}
+        onPageChange={setPage}
+        filters={
+          <div className="w-44">
+            <Select
+              size="sm"
+              searchable={false}
+              aria-label="Status"
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">Any status</option>
+              <option value="draft">Draft</option>
+              <option value="in_transit">In transit</option>
+              <option value="received">Received</option>
+              <option value="cancelled">Cancelled</option>
+            </Select>
+          </div>
+        }
+      />
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Stock Transfer" maxWidth="max-w-3xl">
+      <Slip
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="New transfer"
+        hint="Stock leaves one place and arrives at the other."
+        width="wide"
+        facts={[
+          { label: 'From', value: places.find((w) => w.id === fromWarehouseId)?.name },
+          { label: 'To', value: places.find((w) => w.id === toWarehouseId)?.name },
+          { label: 'Products', value: lines.filter((l) => l.key).length },
+        ]}
+      >
         <form
           className="space-y-4"
           onSubmit={(e) => {
@@ -263,11 +347,15 @@ export function TransfersPage() {
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Select
-              label="Source Warehouse"
+              label="From"
               required
               value={fromWarehouseId}
-              onChange={(e) => setFromWarehouseId(e.target.value)}
-              addNewLabel="Add New Warehouse"
+              onChange={(e) => {
+                setFromWarehouseId(e.target.value);
+                setLines([{ key: '', quantity: '1' }]);
+                if (e.target.value === toWarehouseId) setToWarehouseId('');
+              }}
+              addNewLabel="New warehouse"
               onAddNew={
                 hasPermission('warehouses:create')
                   ? (q) => {
@@ -278,19 +366,19 @@ export function TransfersPage() {
                   : undefined
               }
             >
-              <option value="">Select source...</option>
-              {mergeCreated(warehouses, extraWarehouses).map((w) => (
+              <option value="">Choose a warehouse</option>
+              {places.map((w) => (
                 <option key={w.id} value={w.id}>
-                  {w.name} ({w.code})
+                  {w.name}
                 </option>
               ))}
             </Select>
             <Select
-              label="Destination Warehouse"
+              label="To"
               required
               value={toWarehouseId}
               onChange={(e) => setToWarehouseId(e.target.value)}
-              addNewLabel="Add New Warehouse"
+              addNewLabel="New warehouse"
               onAddNew={
                 hasPermission('warehouses:create')
                   ? (q) => {
@@ -301,40 +389,34 @@ export function TransfersPage() {
                   : undefined
               }
             >
-              <option value="">Select destination...</option>
-              {mergeCreated(warehouses, extraWarehouses)
+              <option value="">Choose a warehouse</option>
+              {places
                 .filter((w) => w.id !== fromWarehouseId)
                 .map((w) => (
                   <option key={w.id} value={w.id}>
-                    {w.name} ({w.code})
+                    {w.name}
                   </option>
                 ))}
             </Select>
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-ink">Transfer Items</label>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() => setLines((p) => [...p, { productId: '', quantity: '1' }])}
-              >
-                + Add Item
-              </Button>
-            </div>
+          <Lines onAdd={() => setLines((p) => [...p, { key: '', quantity: '1' }])}>
             {lines.map((line, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-end">
-                <div className="col-span-8">
+              <Line
+                key={idx}
+                number={idx + 1}
+                onRemove={lines.length > 1 ? () => setLines((p) => p.filter((_, i) => i !== idx)) : undefined}
+              >
+                <LineField size="wide">
                   <Select
-                    value={line.productId}
+                    label="Product"
+                    value={line.key}
                     onChange={(e) =>
                       setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, productId: e.target.value } : x)),
+                        p.map((x, i) => (i === idx ? { ...x, key: e.target.value } : x)),
                       )
                     }
-                    addNewLabel="Add New Product"
+                    addNewLabel="New product"
                     onAddNew={
                       hasPermission('products:create')
                         ? (q) => {
@@ -345,119 +427,177 @@ export function TransfersPage() {
                         : undefined
                     }
                   >
-                    <option value="">Select product...</option>
-                    {products.map((prod) => (
-                      <option key={prod.id} value={prod.id}>
-                        {prod.name} ({prod.sku}) | Stock: {prod.currentStock}
+                    <option value="">
+                      {!fromWarehouseId
+                        ? 'First choose where it leaves from'
+                        : productsLoading
+                          ? 'Loading…'
+                          : sendable.length === 0
+                            ? 'Nothing is kept there'
+                            : 'Choose a product'}
+                    </option>
+                    {sendable.map((prod) => (
+                      <option key={prod.key} value={prod.key}>
+                        {prod.name} ({prod.sku}), {stockText(Math.max(Number(prod.stock), 0), prod)} there
                       </option>
                     ))}
                   </Select>
-                </div>
-                <div className="col-span-3">
-                  <Input
-                    {...quantityInputProps(products.find((p) => p.id === line.productId)?.unitShortName)}
+                </LineField>
+                <LineField size="stock">
+                  <StockQuantity
+                    label="Quantity"
+                    item={products.find((p) => p.key === line.key)}
                     value={line.quantity}
-                    onChange={(e) =>
-                      setLines((p) =>
-                        p.map((x, i) => (i === idx ? { ...x, quantity: e.target.value } : x)),
-                      )
+                    onChange={(quantity) =>
+                      setLines((p) => p.map((x, i) => (i === idx ? { ...x, quantity } : x)))
                     }
                   />
-                </div>
-                <div className="col-span-1 flex justify-end">
-                  {lines.length > 1 && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
-                    >
-                      <Trash2 className="w-4 h-4 text-status-danger" />
-                    </Button>
-                  )}
-                </div>
-              </div>
+                </LineField>
+              </Line>
             ))}
-          </div>
+          </Lines>
 
-          <Textarea label="Notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+          <Textarea label="Note (optional)" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
 
-          <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
+          <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
             <input
               type="checkbox"
+              className="mt-0.5"
               checked={dispatchImmediately}
               onChange={(e) => setDispatchImmediately(e.target.checked)}
             />
-            Dispatch immediately (deducts source warehouse &amp; marks stock In Transit)
+            <span>
+              <span className="font-medium">Send it now</span>
+              <span className="block text-ink-secondary">
+                The stock leaves the first warehouse at once, and joins the second when someone marks it as received.
+              </span>
+            </span>
           </label>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={createMutation.isPending}>
-              Create Transfer
+              Save transfer
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
 
-      <Modal
+      <Slip
         open={Boolean(detailId)}
         onClose={() => setDetailId(null)}
-        title={detailQ.data ? `Transfer ${detailQ.data.transferNumber}` : 'Transfer Details'}
-        maxWidth="max-w-3xl"
+        title={detailQ.data ? `Transfer ${detailQ.data.transferNumber}` : 'Transfer'}
+        reading
+        width="wide"
+        facts={
+          detailQ.data && [
+            { label: 'From', value: detailQ.data.fromWarehouse?.name },
+            { label: 'To', value: detailQ.data.toWarehouse?.name },
+            { label: 'Made by', value: detailQ.data.createdByName },
+            { label: 'Status', value: <StatusBadge status={detailQ.data.status} /> },
+          ]
+        }
       >
-        {detailQ.isLoading || !detailQ.data ? (
-          <p className="text-sm text-ink-secondary py-6 text-center">Loading transfer...</p>
-        ) : (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-canvas border border-line rounded-md p-3 text-xs">
-              <div>
-                <p className="text-ink-muted">Source</p>
-                <p className="font-medium text-ink">{detailQ.data.fromWarehouse?.name}</p>
-              </div>
-              <div>
-                <p className="text-ink-muted">Destination</p>
-                <p className="font-medium text-ink">{detailQ.data.toWarehouse?.name}</p>
-              </div>
-              <div>
-                <p className="text-ink-muted">Status</p>
-                <StatusBadge status={detailQ.data.status} />
-              </div>
-              <div>
-                <p className="text-ink-muted">Created By</p>
-                <p className="font-medium text-ink">{detailQ.data.createdByName}</p>
-              </div>
-            </div>
-            <div className="border border-line rounded-md overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-canvas text-xs text-ink-secondary uppercase">
-                  <tr>
-                    <th className="px-3 py-2 text-left">SKU</th>
-                    <th className="px-3 py-2 text-left">Product</th>
-                    <th className="px-3 py-2 text-right">Qty</th>
-                    <th className="px-3 py-2 text-right">Received</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {detailQ.data.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="px-3 py-2 font-mono text-xs">{it.sku}</td>
-                      <td className="px-3 py-2">
-                        {it.productName}
-                        {it.variantName && <span className="text-xs text-ink-muted ml-1">({it.variantName})</span>}
-                      </td>
-                      <td className="px-3 py-2 text-right">{it.quantity}</td>
-                      <td className="px-3 py-2 text-right">{it.receivedQuantity}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+        {detailQ.data ? (
+          <div className="space-y-5">
+            {detailQ.data.notes && <p className="text-sm text-ink-secondary">{detailQ.data.notes}</p>}
+            <DataTable
+              columns={itemColumns}
+              data={detailQ.data.items}
+              rowKey={(it) => it.id}
+            />
           </div>
+        ) : (
+          <p className="text-sm text-ink-secondary">
+            {detailQ.isError ? apiErrorMessage(detailQ.error) : 'Opening the transfer'}
+          </p>
         )}
-      </Modal>
+      </Slip>
+
+      <Slip
+        open={Boolean(receivingId)}
+        onClose={() => setReceivingId(null)}
+        title="What has arrived?"
+        hint="Change a quantity if fewer came than were sent. What is missing is written off as lost on the way."
+        width="wide"
+        facts={
+          receiving && [
+            { label: 'Transfer', value: receiving.transferNumber },
+            { label: 'From', value: receiving.fromWarehouse?.name },
+            { label: 'To', value: receiving.toWarehouse?.name },
+          ]
+        }
+      >
+        {receiving ? (
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              actionMutation.mutate({ id: receiving.id, action: 'receive' });
+            }}
+          >
+            <ul className="divide-y divide-line border-y border-line">
+              {receiving.items.map((it) => (
+                <li key={it.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-sm">
+                    <p className="font-semibold text-ink">{it.productName}</p>
+                    <p className="text-ink-secondary">
+                      {it.variantName ? `${it.variantName}, ` : ''}
+                      {stockText(it.quantity, it)} sent
+                    </p>
+                  </div>
+                  <div className="w-full sm:w-56">
+                    <StockQuantity
+                      label={`${it.productName} arrived`}
+                      hideLabel
+                      allowZero
+                      item={it}
+                      value={arrivedOf(it)}
+                      onChange={(qty) => setArrived((a) => ({ ...a, [it.id]: qty }))}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
+            {missing.length > 0 && (
+              <p role="status" className="text-sm font-medium text-status-warningText">
+                Written off as lost:{' '}
+                {missing
+                  .map((it) => `${stockText(Number(it.quantity) - stockNumber(arrivedOf(it), it), it)} of ${it.productName}`)
+                  .join(', ')}
+              </p>
+            )}
+            <SlipFooter>
+              <Button type="button" variant="secondary" onClick={() => setReceivingId(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" isLoading={actionMutation.isPending}>
+                Add to stock
+              </Button>
+            </SlipFooter>
+          </form>
+        ) : (
+          <p className="text-sm text-ink-secondary">
+            {receivingQ.isError ? apiErrorMessage(receivingQ.error) : 'Opening the transfer'}
+          </p>
+        )}
+      </Slip>
+
+      <ConfirmDialog
+        open={Boolean(cancelling)}
+        onClose={() => setCancelling(null)}
+        onConfirm={() => cancelling && actionMutation.mutate({ id: cancelling.id, action: 'cancel' })}
+        title="Cancel this transfer?"
+        message={
+          cancelling?.status === 'in_transit'
+            ? `The stock goes back to ${cancelling.fromWarehouseName}.`
+            : 'Nothing has moved yet, so your stock stays as it is.'
+        }
+        confirmLabel="Cancel transfer"
+        isLoading={actionMutation.isPending}
+      />
 
       <QuickAddWarehouseModal
         open={whQuickOpen}
@@ -477,10 +617,9 @@ export function TransfersPage() {
         }}
         initialName={prodInitialName}
         onCreated={(prod) => {
-          setExtraProducts((p) => [...p, prod]);
           if (pendingProdLineIdx !== null) {
             setLines((prev) =>
-              prev.map((x, i) => (i === pendingProdLineIdx ? { ...x, productId: prod.id } : x)),
+              prev.map((x, i) => (i === pendingProdLineIdx ? { ...x, key: prod.id } : x)),
             );
           }
           setPendingProdLineIdx(null);

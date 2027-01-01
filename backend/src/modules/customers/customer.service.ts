@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import {
   creditNotes,
   customers,
@@ -8,8 +8,11 @@ import {
 } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
-import { NotFoundError } from '../../utils/errors.js';
+import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
+import { taxPlaceProblem, taxState } from '../../utils/gst.js';
+import { customerBalance, customerEntries, duesTotals, openSale } from '../../utils/ledger.js';
 import { dec, round2, todayIsoDate } from '../../utils/money.js';
+import { assertOpeningMayChange } from '../../utils/periodLock.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { assertOwnImage } from '../businessImages/businessImage.service.js';
 
@@ -32,6 +35,7 @@ export interface CustomerInput {
   notes?: string | null;
 }
 
+/** Customers: their details, ledger, dues by age, and archiving. */
 export class CustomerService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -98,13 +102,7 @@ export class CustomerService {
           notes: customers.notes,
           status: customers.status,
           createdAt: customers.createdAt,
-          invoiceOutstanding: sql<string>`COALESCE((
-            SELECT SUM(si.balance_due)
-            FROM sales_invoices si
-            WHERE si.organization_id = ${organizationId}
-              AND si.customer_id = ${customers.id}
-              AND si.status IN ('finalized', 'partially_paid')
-          ), 0)`,
+          outstandingAmount: customerBalance(organizationId),
         })
         .from(customers)
         .where(whereClause)
@@ -112,43 +110,46 @@ export class CustomerService {
         .limit(query.limit)
         .offset((query.page - 1) * query.limit);
 
-      const enriched = rows.map((r) => ({
-        ...r,
-        outstandingAmount: round2(dec(r.openingBalance).plus(dec(r.invoiceOutstanding))),
-      }));
-
-      return buildPaginatedResult(enriched, count, query.page, query.limit);
+      return buildPaginatedResult(rows, count, query.page, query.limit);
     });
   }
 
-  async getCustomerDetails(organizationId: string, customerId: string) {
+  /** `seesPayments`: staff without that right get the amount that is due, but not every payment. */
+  async getCustomerDetails(organizationId: string, customerId: string, seesPayments = true) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [customer] = await tx
-        .select()
+      const [found] = await tx
+        .select({ customer: customers, balance: customerBalance(organizationId) })
         .from(customers)
         .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)))
         .limit(1);
+      if (!found) throw new NotFoundError('Customer not found');
 
-      if (!customer) throw new NotFoundError('Customer not found');
-
-      const invoices = await tx
+      const bills = await tx
         .select()
         .from(salesInvoices)
         .where(
           and(
             eq(salesInvoices.organizationId, organizationId),
             eq(salesInvoices.customerId, customerId),
+            isNull(salesInvoices.deletedAt),
+            inArray(salesInvoices.docType, ['tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment']),
           ),
         )
-        .orderBy(desc(salesInvoices.invoiceDate), desc(salesInvoices.createdAt))
-        .limit(100);
+        .orderBy(desc(salesInvoices.invoiceDate), desc(salesInvoices.createdAt));
 
-      const customerPayments = await tx
-        .select()
-        .from(payments)
-        .where(and(eq(payments.organizationId, organizationId), eq(payments.customerId, customerId)))
-        .orderBy(desc(payments.paymentDate), desc(payments.createdAt))
-        .limit(100);
+      const customerPayments = seesPayments
+        ? await tx
+            .select()
+            .from(payments)
+            .where(
+              and(
+                eq(payments.organizationId, organizationId),
+                eq(payments.customerId, customerId),
+                isNull(payments.deletedAt),
+              ),
+            )
+            .orderBy(desc(payments.paymentDate), desc(payments.createdAt))
+        : [];
 
       const returns = await tx
         .select()
@@ -159,98 +160,63 @@ export class CustomerService {
             eq(salesReturns.customerId, customerId),
           ),
         )
-        .orderBy(desc(salesReturns.returnDate), desc(salesReturns.createdAt))
-        .limit(100);
+        .orderBy(desc(salesReturns.returnDate), desc(salesReturns.createdAt));
 
-      const customerCreditNotes = await tx
+      const notes = await tx
         .select()
         .from(creditNotes)
         .where(
-          and(eq(creditNotes.organizationId, organizationId), eq(creditNotes.customerId, customerId)),
+          and(
+            eq(creditNotes.organizationId, organizationId),
+            eq(creditNotes.customerId, customerId),
+            isNull(creditNotes.deletedAt),
+          ),
         )
-        .orderBy(desc(creditNotes.issueDate))
-        .limit(100);
+        .orderBy(desc(creditNotes.issueDate));
+      const openNotes = notes
+        .filter((n) => ['issued', 'partially_applied'].includes(n.status))
+        .reduce((acc, n) => acc.plus(dec(n.remainingAmount)), dec(0));
 
-      const invoiceBalanceSum = invoices
-        .filter((inv) => inv.status === 'finalized' || inv.status === 'partially_paid')
-        .reduce((acc, inv) => acc.plus(dec(inv.balanceDue)), dec(0));
-
-      const openCreditSum = customerCreditNotes
-        .filter((cn) => ['issued', 'partially_applied'].includes(cn.status))
-        .reduce((acc, cn) => acc.plus(dec(cn.remainingAmount)), dec(0));
-
-      const outstandingAmount = round2(dec(customer.openingBalance).plus(invoiceBalanceSum));
-
-      // Unified ledger sorted chronologically
-      const rawEntries: Array<{
-        date: string;
-        type: 'opening' | 'invoice' | 'payment' | 'credit_note';
-        reference: string;
-        debit: number;
-        credit: number;
-        notes: string | null;
-      }> = [];
-
-      if (Number(customer.openingBalance) !== 0) {
-        rawEntries.push({
-          date: customer.createdAt.toISOString().slice(0, 10),
-          type: 'opening',
-          reference: 'OPENING',
-          debit: Number(customer.openingBalance),
-          credit: 0,
-          notes: 'Opening receivable balance',
-        });
-      }
-
-      for (const inv of invoices) {
-        if (inv.status === 'draft' || inv.status === 'cancelled') continue;
-        rawEntries.push({
-          date: inv.invoiceDate,
-          type: 'invoice',
-          reference: inv.invoiceNumber,
-          debit: Number(inv.grandTotal),
-          credit: 0,
-          notes: inv.customerPoNumber ? `PO: ${inv.customerPoNumber}` : null,
-        });
-      }
-
-      for (const pay of customerPayments) {
-        rawEntries.push({
-          date: pay.paymentDate,
-          type: 'payment',
-          reference: pay.paymentNumber,
-          debit: 0,
-          credit: Number(pay.amount),
-          notes: pay.notes ?? pay.paymentMethod,
-        });
-      }
-
-      for (const cn of customerCreditNotes) {
-        rawEntries.push({
-          date: cn.issueDate,
-          type: 'credit_note',
-          reference: cn.creditNoteNumber,
-          debit: 0,
-          credit: Number(cn.totalAmount),
-          notes: 'Sales return credit note',
-        });
-      }
-
-      rawEntries.sort((a, b) => a.date.localeCompare(b.date));
-      let running = dec(0);
-      const ledger = rawEntries.map((e) => {
-        running = running.plus(dec(e.debit)).minus(dec(e.credit));
-        return { ...e, balance: round2(running) };
-      });
+      const opening = dec(found.customer.openingBalance);
+      const entries = seesPayments
+        ? (
+            await tx.execute(sql`
+              SELECT e.day::text AS date, e.kind AS type, e.document_id AS "documentId", e.number AS reference,
+                     e.note AS notes, e.debit::numeric(14,2)::text AS debit, e.credit::numeric(14,2)::text AS credit,
+                     (${opening.toFixed(2)}::numeric + SUM(e.debit - e.credit) OVER (
+                       ORDER BY e.day, e.created_at, e.number ROWS UNBOUNDED PRECEDING
+                     ))::numeric(14,2)::text AS balance
+              FROM ${customerEntries(organizationId)} e
+              WHERE e.party_id = ${customerId}
+              ORDER BY e.day, e.created_at, e.number
+            `)
+          ).rows
+        : [];
+      const ledger =
+        seesPayments && !opening.isZero()
+          ? [
+              {
+                date: null,
+                type: 'opening',
+                documentId: null,
+                reference: '',
+                notes: '',
+                debit: round2(opening),
+                credit: '0.00',
+                balance: round2(opening),
+              },
+              ...entries,
+            ]
+          : entries;
 
       return {
-        customer,
-        invoices,
+        customer: found.customer,
+        invoices: bills,
         payments: customerPayments,
         returns,
-        creditNotes: customerCreditNotes,
-        openCreditBalance: round2(openCreditSum),
-        outstandingAmount,
+        creditNotes: notes,
+        openCreditBalance: round2(openNotes),
+        outstandingAmount: found.balance,
         ledger,
       };
     });
@@ -267,8 +233,9 @@ export class CustomerService {
           dueDate: salesInvoices.dueDate,
           customerId: salesInvoices.customerId,
           customerName: salesInvoices.customerNameSnapshot,
-          grandTotal: salesInvoices.grandTotal,
-          balanceDue: salesInvoices.balanceDue,
+          // In rupees, also for bills in another currency.
+          grandTotal: sql<string>`ROUND(${salesInvoices.grandTotal} * ${salesInvoices.exchangeRate}, 2)`,
+          balanceDue: sql<string>`ROUND(${salesInvoices.balanceDue} * ${salesInvoices.exchangeRate}, 2)`,
           daysOverdue: sql<number>`CASE WHEN ${salesInvoices.dueDate} IS NOT NULL THEN GREATEST((${today}::date - ${salesInvoices.dueDate}::date), 0) ELSE GREATEST((${today}::date - ${salesInvoices.invoiceDate}::date), 0) END::int`,
           isPastDue: sql<boolean>`${salesInvoices.dueDate} IS NOT NULL AND ${salesInvoices.dueDate} < ${today}`,
         })
@@ -276,11 +243,11 @@ export class CustomerService {
         .where(
           and(
             eq(salesInvoices.organizationId, organizationId),
-            sql`${salesInvoices.status} IN ('finalized', 'partially_paid')`,
-            sql`${salesInvoices.balanceDue} > 0`,
+            openSale('sales_invoices'),
           ),
         )
-        .orderBy(desc(salesInvoices.dueDate), desc(salesInvoices.invoiceDate));
+        // The longest waiting first.
+        .orderBy(sql`COALESCE(${salesInvoices.dueDate}, ${salesInvoices.invoiceDate})`);
 
       const buckets = {
         current: dec(0),
@@ -307,8 +274,15 @@ export class CustomerService {
         }
       }
 
+      const net = await tx.execute(sql`
+        SELECT (d.owed - d.ahead)::text AS net FROM ${duesTotals(organizationId, 'customers')} d`);
+      const due = dec((net.rows[0] as { net: string }).net);
+
       return {
         summary: {
+          // Opening balances and vouchers, less the money paid ahead and credit that is still open.
+          notOnBills: round2(due.minus(buckets.total)),
+          due: round2(due),
           current: round2(buckets.current),
           days1To30: round2(buckets.days1To30),
           days31To60: round2(buckets.days31To60),
@@ -323,6 +297,8 @@ export class CustomerService {
   }
 
   async createCustomer(organizationId: string, userId: string, input: CustomerInput) {
+    const problem = taxPlaceProblem(input);
+    if (problem) throw new BadRequestError(problem);
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const [created] = await tx
         .insert(customers)
@@ -335,7 +311,7 @@ export class CustomerService {
           billingAddress: input.billingAddress || null,
           shippingAddress: input.shippingAddress || null,
           gstin: input.gstin ? input.gstin.toUpperCase() : null,
-          state: input.state || null,
+          state: taxState(input),
           pinCode: input.pinCode || null,
           openingBalance: round2(input.openingBalance ?? 0),
           creditLimit: round2(input.creditLimit ?? 0),
@@ -365,6 +341,28 @@ export class CustomerService {
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const patch: Record<string, unknown> = { updatedAt: new Date() };
+      const [before] = await tx
+        .select({ opening: customers.openingBalance, gstin: customers.gstin, state: customers.state })
+        .from(customers)
+        .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)));
+      if (!before) throw new NotFoundError('Customer not found');
+      if (
+        input.openingBalance !== undefined &&
+        dec(before.opening).toFixed(2) !== round2(input.openingBalance)
+      ) {
+        await assertOpeningMayChange(tx, organizationId);
+      }
+      const place = {
+        gstin: input.gstin === undefined ? before.gstin : input.gstin || null,
+        state: input.state === undefined ? before.state : input.state || null,
+      };
+      // Older records may hold a state typed by hand. It is asked for again when it is changed.
+      if (place.gstin !== before.gstin || place.state !== before.state) {
+        const problem = taxPlaceProblem(place);
+        if (problem) throw new BadRequestError(problem);
+        patch.gstin = place.gstin;
+        patch.state = taxState(place);
+      }
       if (input.name !== undefined) patch.name = input.name;
       if (input.customerType !== undefined) patch.customerType = input.customerType;
       if (input.phone !== undefined) patch.phone = input.phone || null;
@@ -374,8 +372,6 @@ export class CustomerService {
       if (input.logoUrl !== undefined) {
         patch.logoUrl = await assertOwnImage(tx, organizationId, 'company_logo', input.logoUrl);
       }
-      if (input.gstin !== undefined) patch.gstin = input.gstin ? input.gstin.toUpperCase() : null;
-      if (input.state !== undefined) patch.state = input.state || null;
       if (input.pinCode !== undefined) patch.pinCode = input.pinCode || null;
       if (input.openingBalance !== undefined) patch.openingBalance = round2(input.openingBalance);
       if (input.creditLimit !== undefined) patch.creditLimit = round2(input.creditLimit);
@@ -410,6 +406,18 @@ export class CustomerService {
 
   async archiveCustomer(organizationId: string, userId: string, customerId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [found] = await tx
+        .select({ name: customers.name, balance: customerBalance(organizationId) })
+        .from(customers)
+        .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)))
+        .limit(1);
+      if (found && Number(found.balance) !== 0) {
+        throw new ConflictError(
+          Number(found.balance) > 0
+            ? `${found.name} still owes ${found.balance}. Settle it first`
+            : `${found.name} paid ${dec(found.balance).abs().toFixed(2)} ahead. Use it or give it back first`,
+        );
+      }
       const [updated] = await tx
         .update(customers)
         .set({ status: 'archived', deletedAt: new Date(), updatedAt: new Date() })
@@ -432,6 +440,31 @@ export class CustomerService {
         entityId: customerId,
       });
 
+      return updated;
+    });
+  }
+
+  async restoreCustomer(organizationId: string, userId: string, customerId: string) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const [updated] = await tx
+        .update(customers)
+        .set({ status: 'active', deletedAt: null, updatedAt: new Date() })
+        .where(
+          and(
+            eq(customers.id, customerId),
+            eq(customers.organizationId, organizationId),
+            eq(customers.status, 'archived'),
+          ),
+        )
+        .returning();
+      if (!updated) throw new NotFoundError('Customer not found');
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'customer.restored',
+        entityType: 'customer',
+        entityId: customerId,
+      });
       return updated;
     });
   }

@@ -1,3 +1,5 @@
+/** Runs the SQL files in database/migrations in order, each one once. What has run is kept in schema_migrations. */
+
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

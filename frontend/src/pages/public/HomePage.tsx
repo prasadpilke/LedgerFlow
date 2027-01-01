@@ -1,135 +1,155 @@
-import { ArrowRight } from 'lucide-react';
-import { Link } from 'react-router-dom';
-import { DocumentShowcase } from '../../components/public/DocumentShowcase';
-import { Audiences } from '../../components/public/landing/Audiences';
-import { Faq } from '../../components/public/landing/Faq';
-import { FeatureTabs } from '../../components/public/landing/FeatureTabs';
-import { HeroCopy } from '../../components/public/landing/HeroCopy';
-import { HeroShowcase } from '../../components/public/landing/HeroShowcase';
-import { HowItWorks } from '../../components/public/landing/HowItWorks';
-import { MetricsStrip } from '../../components/public/landing/MetricsStrip';
-import { ModuleExplorer } from '../../components/public/landing/ModuleExplorer';
-import { Reveal } from '../../components/public/landing/motion';
-import { SecurityRows } from '../../components/public/landing/SecurityRows';
-import { Section, SectionLabel } from '../../components/public/landing/ui';
-import { WorkflowStepper } from '../../components/public/landing/WorkflowStepper';
-import '../../styles/landing.css';
+import { Plus } from 'lucide-react';
+import { BillBook } from '../../components/public/BillBook';
+import { RoleView } from '../../components/public/RoleView';
+import { ButtonLink, PAGE_WIDTH, StartRow } from '../../components/public/ui';
 import { usePageSeo } from '../../utils/seo';
 
+const DAY: Array<{ time: string; who: string; what: string; page: string }> = [
+  {
+    time: '9:15',
+    who: 'Stock manager',
+    what: 'The delivery is here. Counts it in, notes two broken tiles, and the good ones are in stock.',
+    page: 'Goods received',
+  },
+  {
+    time: '11:00',
+    who: 'Cashier',
+    what: 'A walk-in customer. Scans the items, takes UPI, hands over the printed bill.',
+    page: 'Counter sale',
+  },
+  {
+    time: '1:30',
+    who: 'Manager',
+    what: 'A bill went out with a bigger discount than usual. Opens the request on the phone and answers it.',
+    page: 'Approvals',
+  },
+  {
+    time: '4:00',
+    who: 'Stock manager',
+    what: 'The shop is short of cement. Sends ten bags from the godown and sees them arrive.',
+    page: 'Transfers',
+  },
+  {
+    time: '6:30',
+    who: 'Accountant',
+    what: 'A builder pays by cheque. Enters it against the invoice, and the amount owed comes down.',
+    page: 'Payments',
+  },
+  {
+    time: '8:45',
+    who: 'Owner',
+    what: 'Home by now. Checks what was sold, what came in, and what to buy tomorrow.',
+    page: 'Overview',
+  },
+];
+
+const QUESTIONS = [
+  {
+    q: 'Do I need a password?',
+    a: 'No. You and your staff log in with a mobile number and a one-time password. If you have an older email account it still works, and you can add your mobile number to it.',
+  },
+  {
+    q: 'I am not registered for GST. Can I use it?',
+    a: 'Yes. Leave the GSTIN empty and your bills are made without GST. Stock, payments and customer accounts work the same way.',
+  },
+  {
+    q: 'How does it choose between CGST, SGST and IGST?',
+    a: 'It compares your state with the place of supply on the bill. The same state gives CGST and SGST, another state gives IGST. The rate comes from the product, and GST is added on top of your price.',
+  },
+  {
+    q: 'How does the customer get the bill?',
+    a: 'Print it, or press the WhatsApp button. WhatsApp opens with a message and a private link, and you press send. Your customer can read and save the bill without an account. The link works for 30 days.',
+  },
+  {
+    q: 'Does it make e-invoices and e-way bills?',
+    a: 'It checks the bill and makes the file for the government portal. You upload the file there, then save the number you get back on the bill.',
+  },
+  {
+    q: 'I have two businesses. Do I need two logins?',
+    a: 'One login is enough. Add the second business and switch between them at the top of the screen. Customers, bills, staff and reports stay separate. You can share a warehouse between them if you want to.',
+  },
+  {
+    q: 'Can I bring my existing lists?',
+    a: 'Yes. Products, customers, suppliers and opening stock can come from a CSV file. You see any mistakes before anything is saved.',
+  },
+];
+
+/** The front page of the website. */
 export function HomePage() {
   usePageSeo({
-    title: 'LedgerFlow',
+    title: 'LedgerFlow | Billing, stock and accounts for Indian businesses',
     description:
-      'Manage inventory, purchases, billing, GST invoices, multi-warehouse stock, and employee permissions in one connected LedgerFlow workspace.',
+      'Write the bill once and stock, GST and customer dues are filled in. Billing, purchases, stock, payments and staff logins for shops, wholesalers and small factories.',
     canonicalPath: '/',
   });
 
   return (
-    <div>
-      {/* Full-Viewport Hero Section */}
-      <section className="bg-surface border-b border-line lg:min-h-[calc(100vh-var(--navbar-height))] flex items-center">
-        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-12 sm:py-16 grid grid-cols-1 lg:grid-cols-2 gap-10 lg:gap-12 items-center">
-          <HeroCopy />
-          <HeroShowcase />
-        </div>
-      </section>
-
-      <MetricsStrip />
-      <DocumentShowcase />
-
-      <Section tone="white">
-        <Audiences />
-      </Section>
-      <Section tone="light">
-        <FeatureTabs />
-      </Section>
-      <Section tone="subtle">
-        <HowItWorks />
-      </Section>
-      <Section tone="white">
-        <WorkflowStepper />
-      </Section>
-      <Section tone="light">
-        <ModuleExplorer />
-      </Section>
-
-      {/* Security strip, in the same deep navy as the footer */}
-      <section className="py-16 lg:py-20 bg-[#0F2437]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <Reveal className="mb-10">
-            <p className="border-l-2 border-[#8FB5CF] pl-3 text-xs font-mono uppercase tracking-[0.14em] text-[#A8B5C0]">
-              Security &amp; Architecture
-            </p>
-            <h2 className="mt-2.5 text-2xl sm:text-3xl font-semibold tracking-tight !text-[#FFFFFF]">
-              Your Books Stay Yours
-            </h2>
-            <p className="mt-2.5 text-sm sm:text-base text-[#A8B5C0]">Open a row to see how each part is enforced.</p>
-          </Reveal>
-          <SecurityRows />
-        </div>
-      </section>
-
-      <Section tone="light" width="max-w-5xl">
-        <Reveal>
-        <div className="bg-surface border border-line rounded-md p-7 sm:p-10 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
-          <div className="space-y-2 max-w-2xl">
-            <SectionLabel>Transparent Business Onboarding</SectionLabel>
-            <h2 className="text-2xl font-semibold text-ink">
-              Start Today or Request Custom Team Pricing
-            </h2>
-            <p className="text-sm text-ink-secondary leading-relaxed">
-              Register directly for immediate self-service workspace setup, or connect with our team for
-              custom multi-branch rollout and partner deployments.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
-            <Link
-              to="/pricing"
-              className="px-4 py-2.5 rounded-md border border-line-strong bg-surface text-sm font-medium text-ink hover:bg-surface-subtle"
-            >
-              Pricing Overview
-            </Link>
-            <Link
-              to="/register"
-              className="px-5 py-2.5 rounded-md bg-brand text-brand-on text-sm font-medium hover:bg-brand-hover"
-            >
-              Start Free Trial
-            </Link>
-          </div>
-        </div>
-        </Reveal>
-      </Section>
-
-      <Section tone="white">
-        <Faq />
-      </Section>
-
-      {/* Final Call to Action */}
-      <section className="py-16 lg:py-24 bg-surface">
-        <Reveal className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 text-center space-y-5">
-          <h2 className="text-2xl sm:text-4xl font-semibold text-ink tracking-tight">
-            Bring Your Business Operations Together.
-          </h2>
-          <p className="text-sm sm:text-base text-ink-secondary max-w-xl mx-auto">
-            Launch your workspace in minutes or connect with us regarding regional partnerships.
+    <>
+      <section className={`${PAGE_WIDTH} pt-10 lg:pt-16 pb-14 lg:pb-20 grid lg:grid-cols-[minmax(0,10fr)_minmax(0,13fr)] gap-10 lg:gap-14 items-center`}>
+        <div>
+          <h1 className="lf-display">Write the bill once. Stock, GST and dues fill in themselves.</h1>
+          <p className="mt-5 text-lg text-ink-secondary max-w-[46ch]">
+            LedgerFlow keeps the billing, stock and accounts of a shop, a wholesaler or a small factory in one book.
+            Everyone on your staff logs in with their own mobile number and sees only their own work.
           </p>
-          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-            <Link
-              to="/login"
-              className="inline-flex items-center gap-2 h-12 px-7 rounded-md bg-brand text-brand-on text-sm sm:text-base font-medium hover:bg-brand-hover transition-colors"
-            >
-              Start Free with Mobile OTP
-              <ArrowRight className="lf-arrow h-4 w-4" strokeWidth={1.75} />
-            </Link>
-            <Link
-              to="/partners"
-              className="inline-flex items-center gap-2 h-12 px-6 rounded-md border border-line-strong bg-surface text-sm sm:text-base font-medium text-ink hover:bg-surface-subtle transition-colors"
-            >
-              Partner With Us
-            </Link>
+          <div className="mt-7 flex flex-wrap gap-3">
+            <ButtonLink to="/register">Start free</ButtonLink>
+            <ButtonLink to="/why-ledgerflow" secondary>
+              See how it works
+            </ButtonLink>
           </div>
-        </Reveal>
+        </div>
+        <BillBook />
       </section>
-    </div>
+
+      <section className="bg-surface border-y border-line">
+        <div className={`${PAGE_WIDTH} py-14 lg:py-20`}>
+          <h2 className="text-3xl font-bold">One day in the shop</h2>
+          <p className="mt-2 text-base text-ink-secondary max-w-[60ch]">
+            Five people, one set of numbers. Whatever one of them saves, the others see at once.
+          </p>
+          <ol className="mt-8 border-t border-line">
+            {DAY.map((d) => (
+              <li
+                key={d.time}
+                className="grid grid-cols-[76px_minmax(0,1fr)] lg:grid-cols-[104px_170px_minmax(0,1fr)_170px] border-b border-line"
+              >
+                <span className="row-span-3 lg:row-span-1 pr-3 py-4 font-display text-xl font-bold text-brand">{d.time}</span>
+                <span className="px-4 pt-4 lg:py-4 text-base font-semibold">{d.who}</span>
+                <span className="px-4 lg:py-4 text-base text-ink-secondary">{d.what}</span>
+                <span className="px-4 pb-4 lg:py-4 text-sm lg:text-base font-semibold text-brand lg:text-right">{d.page}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </section>
+
+      <section className={`${PAGE_WIDTH} py-14 lg:py-20`}>
+        <h2 className="text-3xl font-bold">Everyone gets a smaller app</h2>
+        <p className="mt-2 mb-6 text-base text-ink-secondary max-w-[62ch]">
+          Pick a job to see the menu that person gets. You can change it for each person, page by page.
+        </p>
+        <RoleView />
+      </section>
+
+      <section className="bg-surface border-y border-line">
+        <div className={`${PAGE_WIDTH} py-14 lg:py-20 grid lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] gap-x-14 gap-y-6`}>
+          <h2 className="text-3xl font-bold">Before you start</h2>
+          <div className="border-t border-line">
+            {QUESTIONS.map((item) => (
+              <details key={item.q} className="group border-b border-line">
+                <summary className="py-4 flex items-center justify-between gap-6 cursor-pointer text-lg font-semibold list-none [&::-webkit-details-marker]:hidden hover:text-brand">
+                  {item.q}
+                  <Plus className="h-5 w-5 shrink-0 text-ink-secondary group-open:rotate-45 transition-transform" strokeWidth={1.75} />
+                </summary>
+                <p className="pb-5 pr-10 text-base text-ink-secondary max-w-[68ch]">{item.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <StartRow />
+    </>
   );
 }

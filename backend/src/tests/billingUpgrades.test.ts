@@ -11,7 +11,7 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
   'base64',
 );
-const GSTIN = '29ABCDE1234F1Z5';
+const GSTIN = '29ABCDE1234F1ZW';
 
 describe('Billing rules, draft edits, shared stock, signatures and e-way export', () => {
   let ctx: TestContext;
@@ -379,7 +379,7 @@ describe('Billing rules, draft edits, shared stock, signatures and e-way export'
     expect((await sell(branchWh, 5)).status).toBe(409);
     const tooMany = await sell(mainWh, 10);
     expect(tooMany.status).toBe(409);
-    expect(tooMany.body.error.message).toMatch(/Available: 9\.00/);
+    expect(tooMany.body.error.message).toMatch(/9 PCS in the shared and main warehouses, 10 PCS needed/);
 
     const sale = await sell(mainWh, 7);
     expect(sale.status, JSON.stringify(sale.body)).toBe(201);
@@ -388,6 +388,7 @@ describe('Billing rules, draft edits, shared stock, signatures and e-way export'
 
     const cancelled = await branchApi('post', `/sales/invoices/${sale.body.data.invoice.id}/cancel`).send({
       reason: 'Wrong item',
+      refund: { paymentMethod: 'cash' },
     });
     expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
     expect(await stockOf(nut, mainWh)).toBe(5);

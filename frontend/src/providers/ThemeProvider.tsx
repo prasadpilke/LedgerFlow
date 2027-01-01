@@ -1,4 +1,6 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { prefersReducedMotion } from '../lib/motion';
 import { apiClient } from '../services/apiClient';
 import { useAuth } from './AuthProvider';
 
@@ -18,6 +20,7 @@ function normalizeTheme(val: unknown): ThemeMode {
   return val === 'dark' ? 'dark' : 'light';
 }
 
+/** Keeps the chosen theme, light or dark, on this device. */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, activeOrg } = useAuth();
   const activeOrganizationId = activeOrg?.organizationId ?? null;
@@ -30,13 +33,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
   });
 
-  useEffect(() => {
-    const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
     try {
       localStorage.setItem(STORAGE_KEY, theme);
     } catch {
@@ -66,11 +64,11 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const setTheme = (next: ThemeMode) => {
     const normalized = normalizeTheme(next);
-    setThemeState(normalized);
-    try {
-      localStorage.setItem(STORAGE_KEY, normalized);
-    } catch {
-      // ignore
+    if (prefersReducedMotion() || !document.startViewTransition) {
+      setThemeState(normalized);
+    } else {
+      // The browser takes a picture before and after, and fades from one to the other.
+      document.startViewTransition(() => flushSync(() => setThemeState(normalized)));
     }
     if (isAuthenticated && activeOrganizationId) {
       apiClient.put('/organizations/preferences', { theme: normalized }).catch(() => {

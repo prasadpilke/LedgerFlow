@@ -11,6 +11,7 @@ const mergeSchema = z.object({
   targetId: z.string().uuid(),
 });
 
+/** Routes to find records that were entered twice and to merge them. */
 export function createCleanupRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new CleanupService(dbProvider);

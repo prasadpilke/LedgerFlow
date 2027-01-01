@@ -1,21 +1,24 @@
-import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, ilike, isNull, or, sql } from 'drizzle-orm';
 import {
   approvalRequests,
   organizations,
+  products,
   purchaseOrderItems,
   purchaseOrders,
   suppliers,
+  units,
   warehouses,
 } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { ConflictError, NotFoundError } from '../../utils/errors.js';
 import { assertNotBefore } from '../../utils/dateRules.js';
-import { getFinancialYear, todayIsoDate } from '../../utils/money.js';
+import { dec, getFinancialYear, headerDiscountShare, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { assertMayApprove, closeRequests } from '../approvals/mayApprove.js';
 import { InventoryService } from '../inventory/inventory.service.js';
-import { assertProductQuantities } from '../products/productAccess.js';
+import { assertProductQuantities, looseUnits } from '../products/productAccess.js';
 import { PurchaseService, type PurchaseLineInput } from '../purchases/purchase.service.js';
 
 export interface CreatePurchaseOrderInput {
@@ -29,6 +32,14 @@ export interface CreatePurchaseOrderInput {
   items: PurchaseLineInput[];
 }
 
+const lineDiscount = (item: typeof purchaseOrderItems.$inferSelect): string => {
+  const given = dec(item.orderedQuantity)
+    .mul(dec(item.unitCost))
+    .minus(dec(item.lineTotal).minus(dec(item.taxAmount)));
+  return given.gt(0) ? given.toFixed(2) : '0.00';
+};
+
+/** Orders to suppliers. They change neither stock nor books. */
 export class PurchaseOrderService {
   private readonly purchaseService: PurchaseService;
   private readonly inventoryService: InventoryService;
@@ -43,7 +54,7 @@ export class PurchaseOrderService {
     query: { page: number; limit: number; search?: string; status?: string },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(purchaseOrders.organizationId, organizationId)];
+      const conditions = [eq(purchaseOrders.organizationId, organizationId), isNull(purchaseOrders.deletedAt)];
       if (query.status && query.status !== 'all') {
         conditions.push(eq(purchaseOrders.status, query.status));
       }
@@ -119,11 +130,35 @@ export class PurchaseOrderService {
       if (!po) throw new NotFoundError('Purchase order not found');
 
       const items = await tx
-        .select()
+        .select({
+          ...getTableColumns(purchaseOrderItems),
+          unitShortName: units.shortName,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
+        })
         .from(purchaseOrderItems)
+        .innerJoin(products, eq(products.id, purchaseOrderItems.productId))
+        .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .where(and(eq(purchaseOrderItems.organizationId, organizationId), eq(purchaseOrderItems.purchaseOrderId, poId)));
 
-      return { purchaseOrder: po, items };
+      // What a piece costs after the discounts of the order, to start the delivery with.
+      const share = headerDiscountShare(
+        po.discountAmount,
+        items.map((i) => ({
+          lineTotal: i.lineTotal,
+          discountAmount: lineDiscount(i),
+        })),
+      );
+      return {
+        purchaseOrder: po,
+        items: items.map((i) => ({
+          ...i,
+          netUnitCost: round4(
+            dec(i.lineTotal).mul(dec(1).minus(share)).minus(dec(i.taxAmount)).div(dec(i.orderedQuantity)),
+          ),
+        })),
+      };
     });
   }
 
@@ -139,6 +174,9 @@ export class PurchaseOrderService {
         .where(and(eq(suppliers.id, input.supplierId), eq(suppliers.organizationId, organizationId)))
         .limit(1);
       if (!supplier) throw new NotFoundError('Supplier not found');
+      if (supplier.status === 'archived') {
+        throw new ConflictError(`${supplier.name} is archived. Bring the supplier back first`);
+      }
 
       const [org] = await tx
         .select({ fyStart: organizations.financialYearStartMonth })
@@ -163,7 +201,6 @@ export class PurchaseOrderService {
       const calc = await this.purchaseService.computePurchaseLines(
         tx,
         organizationId,
-        warehouseId,
         input.items,
         { headerDiscount: input.discountAmount ?? 0 },
       );
@@ -254,6 +291,12 @@ export class PurchaseOrderService {
       if (po.status === 'received' || po.status === 'cancelled') {
         throw new ConflictError(`Purchase order is already ${po.status}`);
       }
+      if (status !== 'cancelled' && po.status === 'partially_received') {
+        throw new ConflictError('Goods have already come in on this order');
+      }
+      if (status !== 'cancelled' && po.status === 'pending_approval') {
+        await assertMayApprove(tx, organizationId, userId, po.createdBy);
+      }
 
       const [updated] = await tx
         .update(purchaseOrders)
@@ -261,22 +304,15 @@ export class PurchaseOrderService {
         .where(and(eq(purchaseOrders.organizationId, organizationId), eq(purchaseOrders.id, poId)))
         .returning();
 
-      if (status === 'approved' || status === 'ordered') {
-        await tx
-          .update(approvalRequests)
-          .set({
-            status: 'approved',
-            approverId: userId,
-            decidedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(approvalRequests.organizationId, organizationId),
-              eq(approvalRequests.entityType, 'purchase_order'),
-              eq(approvalRequests.entityId, poId),
-              eq(approvalRequests.status, 'pending'),
-            ),
-          );
+      if (po.status === 'pending_approval') {
+        await closeRequests(
+          tx,
+          organizationId,
+          poId,
+          userId,
+          status === 'cancelled' ? 'cancelled' : 'approved',
+          status === 'cancelled' ? 'The order was cancelled' : null,
+        );
       }
 
       await writeAuditLog(tx, {

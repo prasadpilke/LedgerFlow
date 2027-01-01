@@ -52,7 +52,7 @@
 
 ### 5. Role-Based Access Control (RBAC) & Super Admin Panel
 * **Granular Employee Permissions:** Assign staff to specific businesses with controlled access to billing, inventory, purchases, or reports. Employees automatically inherit access only to inventories linked to their assigned business.
-* **Super Admin Dashboard (`/admin`):** Bird's-eye directory of onboarded organizations, subscription status, and profit-share analytics without exposing tenant operational data.
+* **Super Admin Panel (`/admin`, with its own login at `/admin/login`):** All businesses with their owners, sales and profit, and new customers with their contact details, without exposing any bill, stock or customer of a business.
 
 ### 6. Analytics, Smart Decisions & Editorial UI
 * **Interactive Dashboards:** Revenue, expense, stock health, and cash-flow charts powered by Recharts.
@@ -136,6 +136,11 @@ Start the backend server:
 npm run dev
 ```
 
+To try things without touching the database in `.env`, start the test copy instead. It keeps its own data in `backend/.testshop`, also after a restart:
+```bash
+npm run dev:test
+```
+
 ### 3. Configure & Run the Frontend
 ```bash
 cd ../frontend
@@ -178,7 +183,7 @@ cd ../frontend && npm run build
 | Service | Recommended Platform | Key Configuration |
 | :--- | :--- | :--- |
 | **Frontend** | Cloudflare Pages *(or Netlify)* | Root: `frontend` · Build: `npm run build` · Output: `dist` |
-| **Backend** | Render | Root: `backend` · Set `FRONTEND_URL`, `DATABASE_URL`, `JWT_SECRET` (32+ random characters), `SUPER_ADMIN_PASSWORD`, `OTP_PROVIDER`, and CORS origins |
+| **Backend** | Render | Root: `backend` · Set `FRONTEND_URL`, `DATABASE_URL`, `JWT_SECRET` (32+ random characters), `SUPER_ADMIN_PASSWORD` (and `SUPER_ADMIN_EMAIL` for another ID), `OTP_PROVIDER`, and CORS origins |
 | **Database** | Supabase (Mumbai / Singapore) | PostgreSQL with RLS enabled on all `public` tables |
 
 ---

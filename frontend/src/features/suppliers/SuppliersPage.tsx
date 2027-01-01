@@ -1,21 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Archive, Edit2, Eye, Plus } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { QuickAddSupplierModal } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
 import { PageHeader, StatusBadge } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { useCreateParam } from '../../hooks/useCreateParam';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, Supplier } from '../../types/api';
-import { formatCurrency } from '../../utils/format';
+import { formatDues } from '../../utils/format';
 
+/** The list of suppliers. */
 export function SuppliersPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -57,6 +58,19 @@ export function SuppliersPage() {
       showToast('success', 'Supplier archived');
       setArchiving(null);
     },
+    onError: (err) => {
+      setArchiving(null);
+      showToast('error', 'The supplier was not archived', apiErrorMessage(err));
+    },
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: (id: string) => apiClient.post(`/suppliers/${id}/restore`),
+    onSuccess: () => {
+      syncEntity(qc, 'suppliers', { businessId: activeOrg?.organizationId });
+      showToast('success', 'Supplier brought back');
+    },
+    onError: (err) => showToast('error', 'The supplier was not brought back', apiErrorMessage(err)),
   });
 
   const columns: ColumnDef<Supplier>[] = [
@@ -64,61 +78,59 @@ export function SuppliersPage() {
       key: 'name',
       header: 'Supplier',
       render: (s) => (
-        <div>
-          <Link to={`/contacts/suppliers/${s.id}`} className="font-medium text-brand hover:underline">
+        <>
+          <Link to={`/contacts/suppliers/${s.id}`} className="font-semibold text-brand hover:underline">
             {s.name}
           </Link>
-          {s.contactPerson && <p className="text-xs text-ink-secondary">{s.contactPerson}</p>}
-        </div>
+          {s.contactPerson && <span className="block text-ink-secondary">{s.contactPerson}</span>}
+        </>
       ),
     },
     {
       key: 'phone',
       header: 'Contact',
       render: (s) => (
-        <div className="text-xs">
-          <p>{s.phone || '-'}</p>
-          <p className="text-ink-secondary">{s.email || ''}</p>
-        </div>
+        <>
+          {s.phone || '-'}
+          {s.email && <span className="block [overflow-wrap:anywhere] text-ink-secondary">{s.email}</span>}
+        </>
       ),
     },
     { key: 'state', header: 'State', render: (s) => s.state || '-' },
     { key: 'gstin', header: 'GSTIN', render: (s) => s.gstin || '-' },
     {
       key: 'outstandingAmount',
-      header: 'Payable',
+      header: 'You owe',
       align: 'right',
       render: (s) => (
-        <span className={Number(s.outstandingAmount ?? 0) > 0 ? 'font-medium text-status-warningText' : ''}>
-          {formatCurrency(s.outstandingAmount ?? s.openingBalance, currency)}
+        <span className={Number(s.outstandingAmount ?? 0) > 0 ? 'font-semibold text-status-warningText' : ''}>
+          {formatDues(s.outstandingAmount ?? s.openingBalance, currency)}
         </span>
       ),
     },
     { key: 'status', header: 'Status', render: (s) => <StatusBadge status={s.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (s) => (
-        <div className="flex items-center justify-end gap-1">
-          <Link to={`/contacts/suppliers/${s.id}`} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
-            <Eye className="h-4 w-4" />
-          </Link>
+        <RowActions>
           {hasPermission('vendors:edit') && (
-            <button type="button" onClick={() => openEdit(s)} className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg">
-              <Edit2 className="h-4 w-4" />
-            </button>
+            <Button size="sm" variant="ghost" onClick={() => openEdit(s)}>
+              Edit
+            </Button>
           )}
           {s.status === 'active' && hasPermission('vendors:delete') && (
-            <button
-              type="button"
-              onClick={() => setArchiving(s)}
-              className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
-            >
-              <Archive className="h-4 w-4" />
-            </button>
+            <Button size="sm" variant="ghost" onClick={() => setArchiving(s)}>
+              Archive
+            </Button>
           )}
-        </div>
+          {s.status === 'archived' && hasPermission('vendors:edit') && (
+            <Button size="sm" variant="secondary" onClick={() => restoreMutation.mutate(s.id)}>
+              Bring back
+            </Button>
+          )}
+        </RowActions>
       ),
     },
   ];
@@ -127,12 +139,12 @@ export function SuppliersPage() {
     <div>
       <PageHeader
         title="Suppliers"
-        subtitle="Manage vendors, purchase bills, and payables"
+        subtitle="Everyone you buy from, and what you owe them."
         actions={
           hasPermission('vendors:create') && (
             <Button onClick={openCreate}>
               <Plus className="h-4 w-4" />
-              Add Supplier
+              New supplier
             </Button>
           )
         }
@@ -143,12 +155,15 @@ export function SuppliersPage() {
         data={suppliersQ.data?.items ?? []}
         rowKey={(s) => s.id}
         isLoading={suppliersQ.isLoading}
+        error={suppliersQ.isError ? apiErrorMessage(suppliersQ.error) : null}
         search={search}
         onSearchChange={(v) => {
           setSearch(v);
           setPage(1);
         }}
-        searchPlaceholder="Search by supplier name, contact, or GSTIN..."
+        searchPlaceholder="Search name, contact or GSTIN"
+        emptyTitle="No suppliers here"
+        emptyMessage="Add one with New supplier, or try another search."
         pagination={suppliersQ.data?.pagination}
         onPageChange={setPage}
         filters={
@@ -165,7 +180,7 @@ export function SuppliersPage() {
             >
               <option value="active">Active</option>
               <option value="archived">Archived</option>
-              <option value="all">All</option>
+              <option value="all">Everyone</option>
             </Select>
           </div>
         }
@@ -181,8 +196,8 @@ export function SuppliersPage() {
         open={Boolean(archiving)}
         onClose={() => setArchiving(null)}
         onConfirm={() => archiving && archiveMutation.mutate(archiving.id)}
-        title="Archive Supplier"
-        message={`Archive "${archiving?.name}"?`}
+        title="Archive this supplier?"
+        message={`${archiving?.name} will no longer be offered on new bills. Old bills stay as they are.`}
         confirmLabel="Archive"
         isLoading={archiveMutation.isPending}
       />

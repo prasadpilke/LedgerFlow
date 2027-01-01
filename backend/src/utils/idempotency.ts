@@ -1,3 +1,5 @@
+/** Keeps the first answer to a save, so that pressing the button twice does not save twice. */
+
 import { and, eq } from 'drizzle-orm';
 import { idempotencyKeys } from '../database/schema.js';
 import type { AppDb } from '../providers/interfaces.js';

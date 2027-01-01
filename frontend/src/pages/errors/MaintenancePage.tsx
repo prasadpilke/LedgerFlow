@@ -2,14 +2,15 @@ import { Wrench } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { ErrorPageTemplate } from './ErrorPageTemplate';
 
+/** Shown while the app is being worked on. */
 export function MaintenancePage() {
   return (
     <ErrorPageTemplate
-      code="Scheduled Maintenance"
-      title="Platform Maintenance in Progress"
-      description="We are performing scheduled infrastructure updates to keep your business data fast and reliable. Please check back shortly."
+      code="Closed for a short while"
+      title="We are working on LedgerFlow"
+      description="It will be back soon. Nothing you have saved is lost."
       icon={Wrench}
-      actions={<Button onClick={() => window.location.reload()}>Check Status</Button>}
+      actions={<Button onClick={() => window.location.reload()}>Try again</Button>}
     />
   );
 }

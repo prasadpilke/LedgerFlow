@@ -1,13 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
+import { LoadError } from '../../components/ui/LoadError';
+import { SlipFooter, SlipSheet } from '../../components/ui/Slip';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import { PermissionMatrix } from './PermissionMatrix';
+import { AccessEditor, menuFacts } from './AccessEditor';
+import { JobCards } from './JobCards';
 import type { RolesResponse } from './staffTypes';
 
+/** What each role may do. */
 export function RolesPermissionsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -15,8 +18,7 @@ export function RolesPermissionsPage() {
 
   const rolesQ = useQuery({
     queryKey: ['roles-perms', activeOrg?.organizationId],
-    queryFn: () =>
-      apiClient.get<RolesResponse>('/organizations/roles'),
+    queryFn: () => apiClient.get<RolesResponse>('/organizations/roles'),
   });
 
   const [selectedRoleId, setSelectedRoleId] = useState<string>('');
@@ -34,79 +36,67 @@ export function RolesPermissionsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['roles-perms'] });
       setDraftPerms(null);
-      showToast('success', 'Role permissions updated');
+      showToast('success', `${activeRole?.name} saved`);
     },
     onError: (err) => {
-      showToast('error', 'Failed', apiErrorMessage(err));
+      showToast('error', 'The role was not saved', apiErrorMessage(err));
     },
   });
 
   const readOnly = activeRole?.code === 'business_owner' || !hasPermission('staff:edit');
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title="Roles &amp; Permissions"
-        subtitle="Starting points for new staff. Staff with custom permissions are not affected."
-      />
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <Card className="p-3 space-y-1 h-fit">
-          {roles.map((role) => (
-            <button
-              key={role.id}
-              type="button"
-              onClick={() => {
-                setSelectedRoleId(role.id);
-                setDraftPerms(null);
-              }}
-              className={`w-full text-left px-3 py-2.5 rounded-md transition-colors ${
-                activeRole?.id === role.id
-                  ? 'bg-brand text-brand-on'
-                  : 'text-ink hover:bg-surface-bg'
-              }`}
-            >
-              <p className="text-sm font-medium">{role.name}</p>
-              <p
-                className={`text-xs ${
-                  activeRole?.id === role.id ? 'text-brand-on/80' : 'text-ink-secondary'
-                }`}
-              >
-                {role.permissions.length} permissions
-              </p>
-            </button>
-          ))}
-        </Card>
-
-        {activeRole && (
-          <Card className="lg:col-span-2 p-5 space-y-4">
-            <div className="flex items-center justify-between border-b border-line pb-3">
-              <div>
-                <h2 className="text-base font-semibold text-ink">{activeRole.name}</h2>
-                <p className="text-xs text-ink-secondary">{activeRole.description}</p>
-              </div>
-              {!readOnly && (
-                <Button
-                  size="sm"
-                  onClick={() => saveMutation.mutate()}
-                  isLoading={saveMutation.isPending}
-                >
-                  Save Permissions
-                </Button>
-              )}
-            </div>
-
-            <PermissionMatrix
-              key={activeRole.id}
+    <SlipSheet
+      title="Roles"
+      hint="Ready-made access for common jobs. Staff whose access you changed by hand are not affected."
+      width="full"
+      facts={activeRole && [{ label: 'Role', value: activeRole.name }, ...menuFacts(currentPerms)]}
+    >
+      {rolesQ.isError ? (
+        <LoadError onRetry={() => void rolesQ.refetch()} />
+      ) : !activeRole ? (
+        <p className="py-8 text-center text-sm text-ink-secondary">Loading…</p>
+      ) : (
+        <div className="space-y-8">
+          <JobCards
+            roles={roles}
+            value={activeRole.id}
+            onChange={(id) => {
+              setSelectedRoleId(id);
+              setDraftPerms(null);
+            }}
+          />
+          <section aria-labelledby="role-access">
+            <h2 id="role-access" className="text-lg font-bold">
+              What may this role do?
+            </h2>
+            <p className="mt-0.5 mb-4 text-sm text-ink-secondary">
+              {activeRole.code === 'business_owner'
+                ? 'The owner always has everything.'
+                : readOnly
+                  ? 'You can look at this, but not change it.'
+                  : 'Press a word to allow it or to take it away.'}
+            </p>
+            <AccessEditor
               features={rolesQ.data?.features ?? []}
               value={currentPerms}
               onChange={setDraftPerms}
               disabled={readOnly}
               canGrant={(code) => hasPermission(code)}
             />
-          </Card>
-        )}
-      </div>
-    </div>
+          </section>
+          {draftPerms && (
+            <SlipFooter>
+              <Button type="button" variant="secondary" onClick={() => setDraftPerms(null)}>
+                Undo changes
+              </Button>
+              <Button onClick={() => saveMutation.mutate()} isLoading={saveMutation.isPending}>
+                Save role
+              </Button>
+            </SlipFooter>
+          )}
+        </div>
+      )}
+    </SlipSheet>
   );
 }

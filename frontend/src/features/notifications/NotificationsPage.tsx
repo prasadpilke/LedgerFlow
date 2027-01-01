@@ -1,25 +1,39 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bell, CheckCheck, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { Badge } from '../../components/ui/Badge';
-import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { Button, LinkButton } from '../../components/ui/Button';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
+import { alertLink } from '../../lib/alertLinks';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
-import { formatDate } from '../../utils/format';
+import { codeLabel, formatDate } from '../../utils/format';
 
 interface NotificationRow {
   id: string;
   eventType: string;
   title: string;
   message: string;
-  severity: string;
+  entityType: string | null;
+  entityId: string | null;
   isRead: boolean;
   createdAt: string;
 }
+
+/** The alert codes the server writes, in plain words. */
+const ALERTS: Record<string, string> = {
+  low_stock: 'Low stock',
+  out_of_stock: 'Out of stock',
+  near_expiry: 'Close to expiry',
+  expired_batch: 'Expired',
+  overdue_receivable: 'Late customer payment',
+  overdue_payable: 'Late supplier bill',
+  approval_request: 'Asks for approval',
+  approval_decision: 'Answer to a request',
+  recurring_due: 'Repeat invoice due',
+};
 
 export function NotificationsPage() {
   const { showToast } = useToast();
@@ -49,10 +63,10 @@ export function NotificationsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['notifications-page'] });
       qc.invalidateQueries({ queryKey: ['notifications-bell'] });
-      showToast('success', 'Operational alerts scanned & refreshed');
+      showToast('success', 'Alerts are up to date');
     },
     onError: (err) => {
-      showToast('error', 'Refresh failed', apiErrorMessage(err));
+      showToast('error', 'Alerts could not be checked', apiErrorMessage(err));
     },
   });
 
@@ -69,7 +83,7 @@ export function NotificationsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['notifications-page'] });
       qc.invalidateQueries({ queryKey: ['notifications-bell'] });
-      showToast('success', 'All notifications marked read');
+      showToast('success', 'All marked as read');
     },
   });
 
@@ -78,38 +92,40 @@ export function NotificationsPage() {
       key: 'title',
       header: 'Alert',
       render: (n) => (
-        <div className="flex items-start gap-2.5">
-          <Bell className={`w-4 h-4 mt-0.5 ${n.isRead ? 'text-ink-muted' : 'text-brand'}`} />
-          <div>
-            <p className={`text-sm ${n.isRead ? 'text-ink-secondary' : 'font-semibold text-ink'}`}>
-              {n.title}
-            </p>
-            <p className="text-xs text-ink-muted mt-0.5">{n.message}</p>
-          </div>
-        </div>
+        <>
+          <span className={n.isRead ? 'text-ink-secondary' : 'font-semibold'}>{n.title}</span>
+          <span className="block whitespace-normal text-ink-secondary">{n.message}</span>
+        </>
       ),
     },
     {
       key: 'eventType',
-      header: 'Category',
+      header: 'About',
       render: (n) => (
-        <Badge variant={n.severity === 'critical' || n.severity === 'danger' ? 'danger' : 'warning'}>
-          {n.eventType.replace(/_/g, ' ')}
+        <Badge variant={['out_of_stock', 'expired_batch'].includes(n.eventType) ? 'danger' : 'warning'}>
+          {ALERTS[n.eventType] ?? codeLabel(n.eventType)}
         </Badge>
       ),
     },
     { key: 'createdAt', header: 'Date', render: (n) => formatDate(n.createdAt) },
     {
       key: 'actions',
-      header: 'Status',
+      header: '',
       align: 'right',
       render: (n) =>
-        n.isRead ? (
-          <span className="text-xs text-ink-muted">Read</span>
-        ) : (
-          <Button size="sm" variant="secondary" onClick={() => markReadMutation.mutate(n.id)}>
-            Mark Read
-          </Button>
+        (!n.isRead || alertLink(n)) && (
+          <RowActions>
+            {alertLink(n) && (
+              <LinkButton size="sm" variant="secondary" to={alertLink(n)!}>
+                Open
+              </LinkButton>
+            )}
+            {!n.isRead && (
+              <Button size="sm" variant="ghost" onClick={() => markReadMutation.mutate(n.id)}>
+                Mark as read
+              </Button>
+            )}
+          </RowActions>
         ),
     },
   ];
@@ -117,65 +133,64 @@ export function NotificationsPage() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Notifications & Operational Alerts"
-        subtitle={`Unread alerts: ${listQ.data?.unreadCount ?? 0}`}
+        title="Notifications"
+        subtitle={`${listQ.data?.unreadCount ?? 0} not read yet`}
         actions={
-          <div className="flex gap-2">
+          <>
             <Button variant="secondary" onClick={() => refreshMutation.mutate()} isLoading={refreshMutation.isPending}>
-              <RefreshCw className="w-4 h-4 mr-1.5" />
-              Scan Alerts
+              Check for new alerts
             </Button>
             <Button onClick={() => markAllMutation.mutate()} isLoading={markAllMutation.isPending}>
-              <CheckCheck className="w-4 h-4 mr-1.5" />
-              Mark All Read
+              Mark all as read
             </Button>
-          </div>
+          </>
         }
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data?.items ?? []}
-          rowKey={(n) => n.id}
-          isLoading={listQ.isLoading}
-          pagination={listQ.data?.pagination}
-          onPageChange={setPage}
-          emptyTitle="No notifications"
-          emptyMessage="Click Scan Alerts to generate low-stock, near-expiry, and overdue invoice alerts."
-          filters={
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="w-44">
-                <Select
-                  value={typeFilter}
-                  onChange={(e) => {
-                    setTypeFilter(e.target.value);
-                    setPage(1);
-                  }}
-                >
-                  <option value="">All Categories</option>
-                  <option value="low_stock">Low Stock</option>
-                  <option value="expiry_warning">Expiry Warning</option>
-                  <option value="overdue_invoice">Overdue Invoice</option>
-                  <option value="overdue_purchase">Overdue Bill</option>
-                  <option value="approval_pending">Approval Pending</option>
-                </Select>
-              </div>
-              <label className="flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={unreadOnly}
-                  onChange={(e) => {
-                    setUnreadOnly(e.target.checked);
-                    setPage(1);
-                  }}
-                />
-                Unread Only
-              </label>
+      <DataTable
+        columns={columns}
+        data={listQ.data?.items ?? []}
+        rowKey={(n) => n.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        pagination={listQ.data?.pagination}
+        onPageChange={setPage}
+        emptyTitle="Nothing to tell you"
+        emptyMessage="Low stock, late bills and goods close to expiry show up here by themselves."
+        filters={
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="w-52">
+              <Select
+                searchable={false}
+                aria-label="About"
+                value={typeFilter}
+                onChange={(e) => {
+                  setTypeFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="">All alerts</option>
+                {Object.entries(ALERTS).map(([code, label]) => (
+                  <option key={code} value={code}>
+                    {label}
+                  </option>
+                ))}
+              </Select>
             </div>
-          }
-        />
-      </Card>
+            <label className="h-11 flex items-center gap-2 text-sm text-ink cursor-pointer">
+              <input
+                type="checkbox"
+                checked={unreadOnly}
+                onChange={(e) => {
+                  setUnreadOnly(e.target.checked);
+                  setPage(1);
+                }}
+              />
+              Not read yet
+            </label>
+          </div>
+        }
+      />
     </div>
   );
 }

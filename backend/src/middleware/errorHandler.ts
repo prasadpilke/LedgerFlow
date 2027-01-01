@@ -17,6 +17,10 @@ const PG_CONNECTION_ERROR_CODES = new Set([
   'EHOSTUNREACH',
 ]);
 
+/**
+ * The last stop for every error: turns it into one answer format with a message people can read, and hides inner
+ * details.
+ */
 export function errorHandler(
   err: unknown,
   req: Request,
@@ -138,6 +142,22 @@ export function errorHandler(
       error: {
         code: 'REFERENCE_ERROR',
         message: 'Referenced record does not exist or cannot be removed',
+        ...(requestId ? { requestId } : {}),
+      },
+    });
+    return;
+  }
+
+  // A number above what the column holds, or a date such as 31 February.
+  if (pgCode === '22003' || pgCode === '22007' || pgCode === '22008') {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'INVALID_VALUE',
+        message:
+          pgCode === '22003'
+            ? 'One of the numbers is too large. Check the quantity and the rate'
+            : 'One of the dates does not exist. Check the dates',
         ...(requestId ? { requestId } : {}),
       },
     });

@@ -1,3 +1,5 @@
+/** The GST rules: checking a GSTIN, the state it belongs to, and splitting the tax into CGST and SGST or IGST. */
+
 import { Decimal } from 'decimal.js';
 import { dec, round2 } from './money.js';
 
@@ -41,6 +43,61 @@ const GST_STATE_NAMES: Record<string, string> = {
 };
 
 export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+
+const GSTIN_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+/** The last character of a GSTIN is worked out from the 14 before it, which finds typing mistakes. */
+function gstinCheckCharacter(gstin: string): string {
+  const sum = [...gstin.slice(0, 14)].reduce((total, char, i) => {
+    const value = GSTIN_CHARS.indexOf(char) * (i % 2 === 0 ? 1 : 2);
+    return total + Math.floor(value / 36) + (value % 36);
+  }, 0);
+  return GSTIN_CHARS[(36 - (sum % 36)) % 36];
+}
+
+/** What is wrong with a GSTIN, or null when it can be a real one. */
+export function gstinProblem(gstin: string): string | null {
+  if (!GSTIN_REGEX.test(gstin)) return 'A GSTIN has 15 letters and digits, such as 29ABCDE1234F1ZW';
+  if (!GST_STATE_NAMES[gstin.slice(0, 2)]) {
+    return `No state has the code ${gstin.slice(0, 2)}. Check the first two digits of the GSTIN`;
+  }
+  if (gstinCheckCharacter(gstin) !== gstin[14]) {
+    return 'This GSTIN has a typing mistake. Compare it with the registration certificate';
+  }
+  return null;
+}
+
+/** The state as it is written in the GST list, or null when it is not in there. */
+export function knownState(state: string | null | undefined): string | null {
+  const code = gstStateCode({ state });
+  return code ? GST_STATE_NAMES[String(code).padStart(2, '0')] : null;
+}
+
+/** The state of a buyer abroad. GST treats it like another state. */
+export const OUTSIDE_INDIA = 'Outside India';
+
+interface TaxPlace {
+  gstin?: string | null;
+  state?: string | null;
+}
+
+/** What is wrong with the GSTIN and the state of a customer or supplier, or null. */
+export function taxPlaceProblem({ gstin, state }: TaxPlace): string | null {
+  if (state && state !== OUTSIDE_INDIA && !knownState(state)) {
+    return `"${state}" is not a state of India. Write it in full, like Maharashtra`;
+  }
+  if (!gstin) return null;
+  const problem = gstinProblem(gstin);
+  if (problem) return problem;
+  return state && gstStateCode({ state }) !== Number(gstin.slice(0, 2))
+    ? `This GSTIN belongs to ${stateFromGstin(gstin)}, not to ${state}`
+    : null;
+}
+
+/** The state as the GST list writes it. A GSTIN alone says which one it is. */
+export function taxState({ gstin, state }: TaxPlace): string | null {
+  return knownState(state) ?? stateFromGstin(gstin) ?? (state || null);
+}
 
 /** A business without a GSTIN cannot charge GST, so all its bills are Non-GST. */
 export function canChargeGst(org: { gstRegistered: boolean; gstin: string | null }): boolean {

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { env } from '../../config/env.js';
 import {
   creditNotes,
@@ -21,7 +21,9 @@ import {
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import type { PermissionCode } from '../organizations/constants.js';
 import { salesDocPermission } from '../sales/docTypeAccess.js';
-import { canChargeGst } from '../../utils/gst.js';
+import { buyerLogo } from '../sales/buyerLogo.js';
+import { soldBatches, type SoldBatch } from '../sales/soldBatches.js';
+import { dec, round2 } from '../../utils/money.js';
 import {
   documentSignatory,
   type DocumentSignatory,
@@ -62,6 +64,7 @@ export interface PublicSharedDocument {
   isInterState: boolean;
   business: {
     name: string;
+    logoUrl: string | null;
     gstRegistered: boolean;
     gstin: string | null;
     address: string | null;
@@ -70,6 +73,9 @@ export interface PublicSharedDocument {
     bankDetails: string | null;
     termsAndConditions: string | null;
     footerText: string | null;
+    printTemplate: string;
+    paperSize: string;
+    visibleFields: unknown;
   };
   customer: {
     name: string;
@@ -86,6 +92,7 @@ export interface PublicSharedDocument {
     name: string;
     sku: string;
     hsnSac: string | null;
+    batches?: SoldBatch[];
     unit: string;
     quantity: string;
     unitPrice: string;
@@ -105,8 +112,11 @@ export interface PublicSharedDocument {
     shippingCharges: string;
     packagingCharges: string;
     additionalCharges: string;
+    roundOff?: string;
     grandTotal: string;
     paidAmount: string;
+    /** The part of the paid amount that is no money: returned goods and TDS. */
+    creditedAmount?: string;
     balanceDue: string;
     paymentMethod: string | null;
     referenceNumber: string | null;
@@ -115,25 +125,37 @@ export interface PublicSharedDocument {
   expiresAt: string;
 }
 
+/** CGST and SGST are half each, with the odd paisa on SGST. */
+function splitTax(taxAmount: string, isInterState: boolean) {
+  const half = round2(dec(taxAmount).div(2));
+  return {
+    cgstAmount: isInterState ? '0.00' : half,
+    sgstAmount: isInterState ? '0.00' : round2(dec(taxAmount).minus(half)),
+    igstAmount: isInterState ? taxAmount : '0.00',
+    taxAmount,
+  };
+}
+
 function resolveInvoiceLabel(docType: string, gstApplicable: boolean): string {
   switch (docType) {
     case 'pos_bill':
-      return 'POS Receipt';
+      return 'Counter bill';
     case 'proforma':
-      return 'Proforma Bill';
+      return 'Proforma invoice';
     case 'dispatch_challan':
-      return 'Dispatch Challan';
+      return 'Delivery challan';
     case 'export_tax':
-      return 'Export Tax Invoice';
+      return 'Export invoice';
     case 'export_proforma':
-      return 'Export Proforma';
+      return 'Export proforma invoice';
     case 'sales_adjustment':
-      return 'Sales Adjustment';
+      return 'Sales adjustment';
     default:
-      return gstApplicable ? 'Tax Invoice' : 'Sales Invoice';
+      return gstApplicable ? 'Tax invoice' : 'Invoice';
   }
 }
 
+/** Share links that open one document without a login. A link holds a random token and ends after 30 days. */
 export class DocumentShareService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -330,6 +352,7 @@ export class DocumentShareService {
       const [org] = await tx
         .select({
           name: organizations.name,
+          logoUrl: organizations.logoUrl,
           gstRegistered: organizations.gstRegistered,
           gstin: organizations.gstin,
           addressLine1: organizations.addressLine1,
@@ -349,7 +372,6 @@ export class DocumentShareService {
 
       const [settings] = await tx
         .select({
-          showBusinessGstin: invoiceSettings.showBusinessGstin,
           showBusinessAddress: invoiceSettings.showBusinessAddress,
           showBankDetails: invoiceSettings.showBankDetails,
           bankDetails: invoiceSettings.bankDetails,
@@ -359,6 +381,10 @@ export class DocumentShareService {
           signatureLabel: invoiceSettings.signatureLabel,
           signatureImageUrl: invoiceSettings.signatureImageUrl,
           stampImageUrl: invoiceSettings.stampImageUrl,
+          printTemplate: invoiceSettings.printTemplate,
+          paperSize: invoiceSettings.paperSize,
+          counterPaperSize: invoiceSettings.counterPaperSize,
+          visibleFields: invoiceSettings.visibleFields,
         })
         .from(invoiceSettings)
         .where(eq(invoiceSettings.organizationId, tokenRow.organizationId))
@@ -368,16 +394,24 @@ export class DocumentShareService {
         .filter(Boolean)
         .join(', ');
 
+      /** A paper with GST on it always carries a GSTIN, also after GST was switched off. */
+      const gstinOn = (withGst: boolean, snapshot?: string | null) =>
+        withGst ? snapshot || org.gstin : null;
+
       const businessInfo = {
         name: org.name,
+        logoUrl: org.logoUrl,
         gstRegistered: org.gstRegistered,
-        gstin: canChargeGst(org) && settings?.showBusinessGstin !== false ? org.gstin : null,
+        gstin: gstinOn(org.gstRegistered),
         address: settings?.showBusinessAddress !== false ? addressParts || null : null,
         phone: org.phone,
         email: org.email,
         bankDetails: settings?.showBankDetails ? settings.bankDetails : null,
         termsAndConditions: settings?.defaultPaymentTerms ?? null,
         footerText: settings?.footerText ?? null,
+        printTemplate: settings?.printTemplate ?? 'classic',
+        paperSize: settings?.paperSize ?? 'A4',
+        visibleFields: settings?.visibleFields ?? {},
       };
 
       const docType = tokenRow.documentType as ShareDocumentType;
@@ -405,7 +439,18 @@ export class DocumentShareService {
               eq(salesInvoiceItems.invoiceId, inv.id),
               eq(salesInvoiceItems.organizationId, tokenRow.organizationId),
             ),
-          );
+          )
+          .orderBy(asc(salesInvoiceItems.lineNo));
+        const terms = inv.termsAndConditions || inv.paymentTerms || businessInfo.termsAndConditions;
+        const credited = await tx.execute(sql`
+          SELECT (
+            COALESCE((SELECT SUM(amount) FROM note_applications
+              WHERE organization_id = ${tokenRow.organizationId} AND sales_invoice_id = ${inv.id}), 0) +
+            COALESCE((SELECT SUM(tds_amount) FROM tds_entries
+              WHERE organization_id = ${tokenRow.organizationId} AND sales_invoice_id = ${inv.id} AND deleted_at IS NULL), 0)
+          )::text AS amount
+        `);
+        const batches = await soldBatches(tx, tokenRow.organizationId, inv);
 
         return {
           documentType: 'INVOICE',
@@ -420,9 +465,16 @@ export class DocumentShareService {
           business: {
             ...businessInfo,
             // A Non-GST bill carries no GSTIN. Export bills are zero-rated but still need it.
-            gstin:
-              inv.gstApplicable || inv.docType.startsWith('export') ? businessInfo.gstin : null,
-            termsAndConditions: inv.termsAndConditions || businessInfo.termsAndConditions,
+            gstin: inv.gstApplicable
+              ? gstinOn(true, inv.sellerGstinSnapshot)
+              : inv.docType.startsWith('export')
+                ? businessInfo.gstin
+                : null,
+            paperSize:
+              (inv.docType === 'pos_bill' && settings?.counterPaperSize) || businessInfo.paperSize,
+            // "Due on receipt" would contradict a later due date, which is printed at the top.
+            termsAndConditions:
+              inv.dueDate && inv.dueDate > inv.invoiceDate && /^due on receipt$/i.test(terms ?? '') ? null : terms,
           },
           customer: {
             name: inv.customerNameSnapshot,
@@ -431,13 +483,14 @@ export class DocumentShareService {
             address: inv.billingAddressSnapshot,
             placeOfSupply: inv.placeOfSupply || org.state,
             email: inv.customerEmailSnapshot,
-            logoUrl: inv.customerLogoUrl,
+            logoUrl: await buyerLogo(tx, inv),
           },
           signatory: documentSignatory(inv, settings),
           ewayBillNumber: inv.ewayBillNumber,
           items: lines.map((it) => ({
             name: it.productNameSnapshot,
             sku: it.skuSnapshot,
+            batches: batches.get(`${it.productId}:${it.variantId ?? ''}`) ?? [],
             hsnSac: it.hsnSacSnapshot,
             unit: it.unitNameSnapshot,
             quantity: it.quantity,
@@ -458,8 +511,10 @@ export class DocumentShareService {
             shippingCharges: inv.shippingCharges,
             packagingCharges: inv.packagingCharges,
             additionalCharges: inv.additionalCharges,
+            roundOff: inv.roundOff,
             grandTotal: inv.grandTotal,
             paidAmount: inv.paidAmount,
+            creditedAmount: (credited.rows[0] as { amount: string }).amount,
             balanceDue: inv.balanceDue,
             paymentMethod: null,
             referenceNumber: null,
@@ -499,7 +554,8 @@ export class DocumentShareService {
               eq(quotationItems.quotationId, qRow.q.id),
               eq(quotationItems.organizationId, tokenRow.organizationId),
             ),
-          );
+          )
+          .orderBy(asc(quotationItems.lineNo));
 
         return {
           documentType: 'QUOTATION',
@@ -513,7 +569,7 @@ export class DocumentShareService {
           isInterState: qRow.q.isInterState,
           business: {
             ...businessInfo,
-            gstin: qRow.q.gstApplicable ? businessInfo.gstin : null,
+            gstin: gstinOn(qRow.q.gstApplicable),
             termsAndConditions: qRow.q.termsAndConditions || businessInfo.termsAndConditions,
           },
           customer: {
@@ -542,10 +598,7 @@ export class DocumentShareService {
             subtotal: qRow.q.subtotal,
             discountAmount: qRow.q.discountAmount,
             taxableAmount: qRow.q.subtotal,
-            cgstAmount: '0.00',
-            sgstAmount: '0.00',
-            igstAmount: '0.00',
-            taxAmount: qRow.q.taxAmount,
+            ...splitTax(qRow.q.taxAmount, qRow.q.isInterState),
             shippingCharges: '0.00',
             packagingCharges: '0.00',
             additionalCharges: '0.00',
@@ -588,19 +641,26 @@ export class DocumentShareService {
               eq(salesOrderItems.salesOrderId, soRow.so.id),
               eq(salesOrderItems.organizationId, tokenRow.organizationId),
             ),
-          );
+          )
+          .orderBy(asc(salesOrderItems.lineNo));
+
+        const orderHasGst = Number(soRow.so.taxAmount) > 0;
+        const orderIsInterState =
+          orderHasGst &&
+          Boolean(org.state && soRow.so.placeOfSupply) &&
+          org.state!.trim().toLowerCase() !== soRow.so.placeOfSupply!.trim().toLowerCase();
 
         return {
           documentType: 'SALES_ORDER',
-          documentLabel: 'Sales Order',
+          documentLabel: 'Sales order',
           documentNumber: soRow.so.orderNumber,
           documentDate: soRow.so.orderDate,
           dueDate: soRow.so.expectedDeliveryDate,
           status: soRow.so.status,
           currencyCode: org.currency || 'INR',
-          gstApplicable: Number(soRow.so.taxAmount) > 0,
-          isInterState: false,
-          business: businessInfo,
+          gstApplicable: orderHasGst,
+          isInterState: orderIsInterState,
+          business: { ...businessInfo, gstin: gstinOn(orderHasGst) },
           customer: {
             name: soRow.so.customerNameSnapshot,
             phone: soRow.custPhone,
@@ -608,26 +668,30 @@ export class DocumentShareService {
             address: soRow.custAddr,
             placeOfSupply: soRow.so.placeOfSupply || org.state,
           },
-          items: lines.map((it) => ({
-            name: it.productNameSnapshot,
-            sku: it.skuSnapshot,
-            hsnSac: null,
-            unit: it.unitNameSnapshot,
-            quantity: it.quantity,
-            unitPrice: it.unitPrice,
-            discountAmount: '0.00',
-            taxRate: it.taxRate,
-            taxAmount: '0.00',
-            lineTotal: it.lineTotal,
-          })),
+          items: lines.map((it) => {
+            const gross = dec(it.quantity).times(dec(it.unitPrice));
+            const discount = gross.times(dec(it.discountPercent)).div(100);
+            return {
+              name: it.productNameSnapshot,
+              sku: it.skuSnapshot,
+              hsnSac: null,
+              unit: it.unitNameSnapshot,
+              quantity: it.quantity,
+              unitPrice: it.unitPrice,
+              discountAmount: round2(discount),
+              taxRate: orderHasGst ? it.taxRate : '0',
+              // The line total is the value after discount with the GST on top.
+              taxAmount: orderHasGst
+                ? round2(dec(it.lineTotal).minus(dec(round2(gross.minus(discount)))))
+                : '0.00',
+              lineTotal: it.lineTotal,
+            };
+          }),
           summary: {
             subtotal: soRow.so.subtotal,
             discountAmount: soRow.so.discountAmount,
             taxableAmount: soRow.so.subtotal,
-            cgstAmount: '0.00',
-            sgstAmount: '0.00',
-            igstAmount: '0.00',
-            taxAmount: soRow.so.taxAmount,
+            ...splitTax(soRow.so.taxAmount, orderIsInterState),
             shippingCharges: '0.00',
             packagingCharges: '0.00',
             additionalCharges: '0.00',
@@ -655,6 +719,7 @@ export class DocumentShareService {
             isInterState: salesInvoices.isInterState,
             gstApplicable: salesInvoices.gstApplicable,
             currencyCode: salesInvoices.currencyCode,
+            sellerGstin: salesInvoices.sellerGstinSnapshot,
             retReason: salesReturns.reason,
             retSubtotal: salesReturns.subtotal,
             retCgst: salesReturns.cgstAmount,
@@ -695,7 +760,7 @@ export class DocumentShareService {
 
         return {
           documentType: 'CREDIT_NOTE',
-          documentLabel: 'Credit Note',
+          documentLabel: 'Credit note',
           documentNumber: cnRow.cn.creditNoteNumber,
           documentDate: cnRow.cn.issueDate,
           dueDate: null,
@@ -703,7 +768,7 @@ export class DocumentShareService {
           currencyCode: cnRow.currencyCode || org.currency || 'INR',
           gstApplicable: cnRow.gstApplicable,
           isInterState: cnRow.isInterState,
-          business: businessInfo,
+          business: { ...businessInfo, gstin: gstinOn(cnRow.gstApplicable, cnRow.sellerGstin) },
           customer: {
             name: cnRow.custName,
             phone: cnRow.custPhone,
@@ -738,7 +803,7 @@ export class DocumentShareService {
             paidAmount: cnRow.cn.appliedAmount,
             balanceDue: cnRow.cn.remainingAmount,
             paymentMethod: null,
-            referenceNumber: `Against Invoice ${cnRow.invNumber}`,
+            referenceNumber: `Against bill ${cnRow.invNumber}`,
             notes: cnRow.retReason,
           },
           expiresAt: expiresAtIso,
@@ -758,6 +823,7 @@ export class DocumentShareService {
             isInterState: salesInvoices.isInterState,
             gstApplicable: salesInvoices.gstApplicable,
             currencyCode: salesInvoices.currencyCode,
+            sellerGstin: salesInvoices.sellerGstinSnapshot,
           })
           .from(salesReturns)
           .innerJoin(salesInvoices, eq(salesInvoices.id, salesReturns.salesInvoiceId))
@@ -790,7 +856,7 @@ export class DocumentShareService {
 
         return {
           documentType: 'SALES_RETURN',
-          documentLabel: 'Sales Return',
+          documentLabel: 'Sales return',
           documentNumber: srRow.sr.returnNumber,
           documentDate: srRow.sr.returnDate,
           dueDate: null,
@@ -798,7 +864,7 @@ export class DocumentShareService {
           currencyCode: srRow.currencyCode || org.currency || 'INR',
           gstApplicable: srRow.gstApplicable,
           isInterState: srRow.isInterState,
-          business: businessInfo,
+          business: { ...businessInfo, gstin: gstinOn(srRow.gstApplicable, srRow.sellerGstin) },
           customer: {
             name: srRow.custName,
             phone: srRow.custPhone,
@@ -833,7 +899,7 @@ export class DocumentShareService {
             paidAmount: '0.00',
             balanceDue: '0.00',
             paymentMethod: null,
-            referenceNumber: `Against Invoice ${srRow.invNumber}`,
+            referenceNumber: `Against bill ${srRow.invNumber}`,
             notes: srRow.sr.reason,
           },
           expiresAt: expiresAtIso,
@@ -880,7 +946,7 @@ export class DocumentShareService {
       return {
         documentType: 'PAYMENT_RECEIPT',
         documentLabel:
-          payRow.pay.direction === 'outgoing' ? 'Customer Refund Voucher' : 'Payment Receipt',
+          payRow.pay.direction === 'outgoing' ? 'Refund voucher' : 'Payment receipt',
         documentNumber: payRow.pay.paymentNumber,
         documentDate: payRow.pay.paymentDate,
         dueDate: null,
@@ -890,14 +956,14 @@ export class DocumentShareService {
         isInterState: false,
         business: businessInfo,
         customer: {
-          name: payRow.custName || 'Walk-in Customer',
+          name: payRow.custName || 'Walk-in customer',
           phone: payRow.custPhone,
           gstin: payRow.custGstin,
           address: payRow.custAddr,
           placeOfSupply: org.state,
         },
         items: allocs.map((a) => ({
-          name: `Payment allocated to ${a.invoiceNumber}`,
+          name: `Bill ${a.invoiceNumber}`,
           sku: a.invoiceDate,
           hsnSac: null,
           unit: 'INV',

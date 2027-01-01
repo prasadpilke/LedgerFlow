@@ -10,12 +10,16 @@ import {
 } from '../../database/schema.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
+import { assertNotBefore, assertNotFuture } from '../../utils/dateRules.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
-import { dec, getFinancialYear, round2, round4, todayIsoDate } from '../../utils/money.js';
+import { dec, getFinancialYear, headerDiscountShare, round2, round4, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
+import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
 import { assertQuantity } from '../../utils/unitPrecision.js';
 import { InventoryService } from '../inventory/inventory.service.js';
+import { applyNote, lockBill } from '../payments/settlement.js';
+import { landedCosts } from '../purchases/landedCosts.js';
 
 export interface CreatePurchaseReturnInput {
   purchaseId: string;
@@ -28,6 +32,7 @@ export interface CreatePurchaseReturnInput {
   }>;
 }
 
+/** Goods sent back: takes them out of stock and makes the debit note, which can pay another bill. */
 export class PurchaseReturnService {
   private readonly inventoryService: InventoryService;
 
@@ -124,6 +129,7 @@ export class PurchaseReturnService {
           variantId: purchaseReturnItems.variantId,
           productName: purchaseItems.productNameSnapshot,
           sku: purchaseItems.skuSnapshot,
+          unitName: purchaseItems.unitNameSnapshot,
           quantity: purchaseReturnItems.quantity,
           unitCost: purchaseReturnItems.unitCost,
           taxAmount: purchaseReturnItems.taxAmount,
@@ -163,7 +169,8 @@ export class PurchaseReturnService {
         .select()
         .from(purchases)
         .where(and(eq(purchases.id, input.purchaseId), eq(purchases.organizationId, organizationId)))
-        .limit(1);
+        .limit(1)
+        .for('update');
       if (!pur) throw new NotFoundError('Purchase record not found');
       if (pur.status === 'draft' || pur.status === 'cancelled') {
         throw new ConflictError(`Cannot return items on a "${pur.status}" purchase`);
@@ -190,7 +197,14 @@ export class PurchaseReturnService {
 
       const warehouseId = input.warehouseId || pur.warehouseId;
       const returnDate = input.returnDate || todayIsoDate();
+      assertNotFuture('returnDate', 'The return date', returnDate);
+      assertNotBefore('returnDate', 'The return date', returnDate, pur.purchaseDate, 'bill date');
+      await this.inventoryService.assertWarehouseAccess(tx, organizationId, warehouseId, 'write');
+      const landed = landedCosts(pur, purItems);
+      await assertNotPeriodLocked(tx, organizationId, returnDate);
       const fy = getFinancialYear(returnDate, org?.fyStart ?? 4);
+      // A discount on the whole bill was given on these goods too, so it is not claimed back.
+      const billShare = headerDiscountShare(pur.discountAmount, purItems);
 
       let subtotal = dec(0);
       let taxTotal = dec(0);
@@ -222,9 +236,13 @@ export class PurchaseReturnService {
         }
 
         const ratio = qty.div(dec(purItem.quantity));
-        const lineSubtotal = dec(purItem.lineTotal).minus(dec(purItem.taxAmount)).mul(ratio);
+        const billDiscount = dec(purItem.lineTotal).mul(billShare).mul(ratio);
+        const lineSubtotal = dec(purItem.lineTotal)
+          .minus(dec(purItem.taxAmount))
+          .mul(ratio)
+          .minus(billDiscount);
         const lineTax = dec(purItem.taxAmount).mul(ratio);
-        const lineTotal = dec(purItem.lineTotal).mul(ratio);
+        const lineTotal = dec(purItem.lineTotal).mul(ratio).minus(billDiscount);
 
         subtotal = subtotal.plus(lineSubtotal);
         taxTotal = taxTotal.plus(lineTax);
@@ -281,11 +299,12 @@ export class PurchaseReturnService {
           organizationId,
           productId: line.purItem.productId,
           variantId: line.purItem.variantId,
-          batchId: line.purItem.batchId,
+          // Sent back out of the batch it came in with, when that lies in this warehouse.
+          batchId: warehouseId === pur.warehouseId ? line.purItem.batchId : null,
           warehouseId,
           movementType: 'purchase_return',
-          quantityDelta: line.qty.negated(),
-          unitCost: line.purItem.unitCost,
+          quantityDelta: line.qty.div(line.purItem.piecesPerUnit).negated(),
+          unitCost: landed[purItems.indexOf(line.purItem)],
           referenceType: 'purchase_return',
           referenceId: ret.id,
           referenceNumber: ret.returnNumber,
@@ -327,17 +346,39 @@ export class PurchaseReturnService {
         metadata: { returnNumber, debitNoteNumber, totalAmount: round2(grandTotal) },
       });
 
-      return { purchaseReturn: ret, debitNote: dn };
+      // What we still have to pay for the returned goods goes off the bill at once. Only what was
+      // paid already stays open on the note.
+      const bill = await lockBill(tx, organizationId, 'supplier', pur.id);
+      const due = dec(bill.balance_due);
+      const off = due.lt(dec(dn.totalAmount)) ? due : dec(dn.totalAmount);
+      if (off.gt(0)) {
+        await applyNote(tx, organizationId, userId, 'supplier', dn.id, pur.id, off);
+      }
+      const [debitNote] = await tx.select().from(debitNotes).where(eq(debitNotes.id, dn.id));
+      return { purchaseReturn: ret, debitNote, takenOffBill: round2(off) };
     });
   }
 
   async listDebitNotes(
     organizationId: string,
-    query: { page: number; limit: number; status?: string; supplierId?: string },
+    query: { page: number; limit: number; search?: string; status?: string; supplierId?: string },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const conditions = [eq(debitNotes.organizationId, organizationId)];
-      if (query.status && query.status !== 'all') {
+      if (query.search) {
+        const p = `%${query.search}%`;
+        conditions.push(
+          or(
+            ilike(debitNotes.debitNoteNumber, p),
+            ilike(purchases.purchaseNumber, p),
+            ilike(purchases.supplierInvoiceNumber, p),
+            ilike(suppliers.name, p),
+          )!,
+        );
+      }
+      if (query.status === 'open') {
+        conditions.push(sql`${debitNotes.remainingAmount} > 0 AND ${debitNotes.status} <> 'void'`);
+      } else if (query.status && query.status !== 'all') {
         conditions.push(eq(debitNotes.status, query.status));
       }
       if (query.supplierId) {
@@ -348,6 +389,8 @@ export class PurchaseReturnService {
       const [{ count }] = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(debitNotes)
+        .innerJoin(suppliers, eq(suppliers.id, debitNotes.supplierId))
+        .leftJoin(purchases, eq(purchases.id, debitNotes.purchaseId))
         .where(whereClause);
 
       const rows = await tx
@@ -360,6 +403,7 @@ export class PurchaseReturnService {
           remainingAmount: debitNotes.remainingAmount,
           status: debitNotes.status,
           purchaseId: debitNotes.purchaseId,
+          purchaseNumber: purchases.purchaseNumber,
           supplierId: debitNotes.supplierId,
           supplierName: suppliers.name,
           purchaseReturnId: debitNotes.purchaseReturnId,
@@ -368,6 +412,7 @@ export class PurchaseReturnService {
         })
         .from(debitNotes)
         .innerJoin(suppliers, eq(suppliers.id, debitNotes.supplierId))
+        .leftJoin(purchases, eq(purchases.id, debitNotes.purchaseId))
         .leftJoin(purchaseReturns, eq(purchaseReturns.id, debitNotes.purchaseReturnId))
         .where(whereClause)
         .orderBy(desc(debitNotes.issueDate), desc(debitNotes.createdAt))
@@ -385,85 +430,36 @@ export class PurchaseReturnService {
     input: { purchaseId: string; amount: number },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      await tx.execute(sql`
-        SELECT id FROM debit_notes
-        WHERE id = ${debitNoteId} AND organization_id = ${organizationId}
-        FOR UPDATE
-      `);
-
-      const [dn] = await tx
-        .select()
-        .from(debitNotes)
-        .where(and(eq(debitNotes.id, debitNoteId), eq(debitNotes.organizationId, organizationId)))
-        .limit(1);
-      if (!dn) throw new NotFoundError('Debit note not found');
-      if (!['issued', 'partially_applied'].includes(dn.status) || dec(dn.remainingAmount).lte(0)) {
-        throw new ConflictError('Debit note has no remaining open balance');
-      }
-
-      const [pur] = await tx
+      await applyNote(
+        tx,
+        organizationId,
+        userId,
+        'supplier',
+        debitNoteId,
+        input.purchaseId,
+        round2(input.amount),
+      );
+      const [debitNote] = await tx.select().from(debitNotes).where(eq(debitNotes.id, debitNoteId));
+      const [purchase] = await tx
         .select()
         .from(purchases)
-        .where(and(eq(purchases.id, input.purchaseId), eq(purchases.organizationId, organizationId)))
-        .limit(1);
-      if (!pur) throw new NotFoundError('Purchase bill not found');
-      if (pur.supplierId !== dn.supplierId) {
-        throw new BadRequestError('Debit note belongs to a different supplier');
-      }
-      if (!['received', 'partially_paid'].includes(pur.status)) {
-        throw new ConflictError('Debit note can only be applied to an unpaid received purchase bill');
-      }
-
-      const applyAmt = dec(input.amount);
-      if (applyAmt.lte(0)) throw new BadRequestError('Amount must be positive');
-      if (applyAmt.gt(dec(dn.remainingAmount))) {
-        throw new BadRequestError('Amount exceeds debit note remaining balance');
-      }
-      if (applyAmt.gt(dec(pur.balanceDue))) {
-        throw new BadRequestError('Amount exceeds purchase bill balance due');
-      }
-
-      const newApplied = dec(dn.appliedAmount).plus(applyAmt);
-      const newRemaining = dec(dn.remainingAmount).minus(applyAmt);
-      const newPaid = dec(pur.paidAmount).plus(applyAmt);
-      const newDue = dec(pur.balanceDue).minus(applyAmt);
-
-      const [updatedDn] = await tx
-        .update(debitNotes)
-        .set({
-          appliedAmount: round2(newApplied),
-          remainingAmount: round2(newRemaining),
-          status: newRemaining.lte(0) ? 'applied' : 'partially_applied',
-        })
-        .where(and(eq(debitNotes.organizationId, organizationId), eq(debitNotes.id, dn.id)))
-        .returning();
-
-      const [updatedPur] = await tx
-        .update(purchases)
-        .set({
-          paidAmount: round2(newPaid),
-          balanceDue: round2(newDue),
-          status: newDue.lte(0) ? 'paid' : 'partially_paid',
-          updatedAt: new Date(),
-        })
-        .where(and(eq(purchases.organizationId, organizationId), eq(purchases.id, pur.id)))
-        .returning();
+        .where(eq(purchases.id, input.purchaseId));
 
       await writeAuditLog(tx, {
         organizationId,
         userId,
         action: 'debit_note.applied',
         entityType: 'debit_note',
-        entityId: dn.id,
+        entityId: debitNote.id,
         metadata: {
-          debitNoteNumber: dn.debitNoteNumber,
-          purchaseId: pur.id,
-          purchaseNumber: pur.purchaseNumber,
-          amount: round2(applyAmt),
+          debitNoteNumber: debitNote.debitNoteNumber,
+          purchaseId: purchase.id,
+          purchaseNumber: purchase.purchaseNumber,
+          amount: round2(input.amount),
         },
       });
 
-      return { debitNote: updatedDn, purchase: updatedPur };
+      return { debitNote, purchase };
     });
   }
 }

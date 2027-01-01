@@ -1,3 +1,5 @@
+/** The one logger of the server. Use it in place of console.log. */
+
 import pino from 'pino';
 import { env } from './env.js';
 

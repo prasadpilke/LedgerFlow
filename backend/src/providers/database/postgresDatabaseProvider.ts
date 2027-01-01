@@ -19,6 +19,7 @@ function classifyPgError(code: string | undefined): string {
   return 'DATABASE_ERROR';
 }
 
+/** The real database. withTenant runs a piece of work for one business, and the database then shows only its rows. */
 export class PostgresDatabaseProvider implements DatabaseProvider {
   private readonly pool: pg.Pool;
   private readonly meta: PgConnectionMetadata;

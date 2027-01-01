@@ -1,3 +1,5 @@
+/** Helpers for lists in which something was just added from a small form. */
+
 import type { QueryClient } from '@tanstack/react-query';
 import { syncEntity, type SyncEntity } from '../lib/syncCache';
 

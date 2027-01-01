@@ -30,6 +30,7 @@ Thumbs.db
 
 # Local uploads / scratch
 uploads/
+.testshop/
 *.sqlite
 *.db
 

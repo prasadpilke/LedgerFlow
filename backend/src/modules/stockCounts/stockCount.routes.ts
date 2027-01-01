@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { StockCountService } from './stockCount.service.js';
 
@@ -18,17 +19,27 @@ const updateItemsSchema = z.object({
     .array(
       z.object({
         itemId: z.string().uuid(),
-        countedQuantity: z.coerce.number().min(0),
+        countedQuantity: z.number().min(0).max(MAX_NUMBER).nullable(),
         remarks: z.string().trim().max(500).nullable().optional(),
       }),
     )
     .min(1),
 });
 
+const foundGoodsSchema = z.object({
+  productId: z.string().uuid(),
+  variantId: z.string().uuid().nullable().optional(),
+  expiryDate: isoDate,
+  manufacturingDate: isoDate.optional(),
+  batchNumber: z.string().trim().max(100).optional(),
+  countedQuantity: z.coerce.number().positive().max(MAX_NUMBER),
+});
+
 const rejectSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 
+/** Routes for counting the shelves. */
 export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new StockCountService(dbProvider);
@@ -88,6 +99,42 @@ export function createStockCountRouter(dbProvider: DatabaseProvider): Router {
           req.auth!.userId,
           String(req.params.id),
           req.body.entries,
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/:id/items',
+    requirePermission('stock_adjustments:edit'),
+    validateBody(foundGoodsSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const data = await service.addFoundGoods(
+          req.tenant!.organizationId,
+          req.auth!.userId,
+          String(req.params.id),
+          req.body,
+        );
+        res.status(201).json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/:id/cancel',
+    requirePermission('stock_adjustments:edit'),
+    async (req: Request, res: Response, next) => {
+      try {
+        const data = await service.cancelCount(
+          req.tenant!.organizationId,
+          req.auth!.userId,
+          String(req.params.id),
         );
         res.json({ success: true, data });
       } catch (err) {

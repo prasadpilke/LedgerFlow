@@ -6,6 +6,7 @@ import type { DatabaseProvider } from '../providers/interfaces.js';
 
 export const SUPER_ADMIN_EMAIL = 'admin21@ledgeflow.in';
 
+/** Creates the Super Admin from SUPER_ADMIN_PASSWORD, or updates the password when that setting changed. */
 export async function ensureSuperAdminSeeded(dbProvider: DatabaseProvider): Promise<void> {
   const email = (process.env.SUPER_ADMIN_EMAIL || SUPER_ADMIN_EMAIL).trim().toLowerCase();
   const rawPassword = process.env.SUPER_ADMIN_PASSWORD;

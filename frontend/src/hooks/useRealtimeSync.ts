@@ -10,6 +10,7 @@ import { getApiBaseUrl } from '../services/apiClient';
 
 const SSE_DEBOUNCE_MS = 150;
 
+/** Listens to the server and to the other tabs, and refreshes what somebody else changed. */
 export function useRealtimeSync(activeBusinessId?: string | null, enabled = true): void {
   const qc = useQueryClient();
 

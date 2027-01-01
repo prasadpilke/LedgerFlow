@@ -1,44 +1,44 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Copy, Eye, FileCheck, FileSpreadsheet, Plus, Send, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { Plus } from 'lucide-react';
+import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { DiscountInput, discountProblem, type DiscountType } from '../../components/DiscountInput';
-import { QuickAddCustomerModal, QuickAddProductModal } from '../../components/quick-add';
+import { QuickAddCustomerModal } from '../../components/quick-add';
+import { ItemPicker } from '../../components/ItemPicker';
 import { SignatureSection, useDocumentSignature } from '../../components/SignatureSection';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader, Sums } from '../../components/ui/Card';
+import { DataTable, OpenRow, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { GstSelect } from '../../components/ui/GstSelect';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { ConfirmDialog } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
 import { Textarea } from '../../components/ui/Textarea';
+import { UnitChoice } from '../../components/UnitChoice';
+import { useRateCheck } from '../../components/useRateCheck';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
+import { useCustomerRates } from '../../hooks/useCustomerRates';
 import { useCreateParam } from '../../hooks/useCreateParam';
+import { unitAndRate, useCatalogItems, type SellableItem } from '../../hooks/useSellableItems';
 import { syncEntity } from '../../lib/syncCache';
+import { useSearchText } from '../../hooks/useSearchText';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
-import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Product } from '../../types/api';
-import { canChargeGst } from '../../utils/billing';
-import {
-  formatCurrency,
-  formatDate,
-  formatNumber,
-  formatSellingPrice,
-  hasSellingPrice,
-  todayIso,
-} from '../../utils/format';
+import { apiClient, apiErrorMessage, FormError } from '../../services/apiClient';
+import type { Customer, PaginatedData } from '../../types/api';
+import { calcLine, canChargeGst } from '../../utils/billing';
+import { formatCurrency, formatDate, formatNumber, todayIso } from '../../utils/format';
 import { toGstChoice, type GstChoice } from '../../utils/gstOptions';
 import { mergeCreated } from '../../utils/queryInvalidation';
-import { assertLineQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
+import { assertQuantities, quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
 
 interface QuotationRow {
   id: string;
   quotationNumber: string;
   quotationDate: string;
-  validUntil: string | null;
+  expiryDate: string | null;
   customerId: string | null;
   customerNameSnapshot: string;
   customerPhone?: string | null;
@@ -58,16 +58,17 @@ interface QuotationDetail {
     productId: string;
     productNameSnapshot: string;
     skuSnapshot: string;
+    unitNameSnapshot: string;
     quantity: string;
     unitPrice: string;
-    discountPercent: string;
-    taxRate: string;
     lineTotal: string;
   }>;
 }
 
 interface QuotationLine {
-  productId: string;
+  item: SellableItem | null;
+  /** Offered in single pieces out of a full unit. */
+  loose: boolean;
   quantity: string;
   unitPrice: string;
   discountType: DiscountType;
@@ -76,13 +77,20 @@ interface QuotationLine {
 }
 
 const EMPTY_LINE: QuotationLine = {
-  productId: '',
+  item: null,
+  loose: false,
   quantity: '1',
   unitPrice: '',
   discountType: 'percent',
   discount: '0',
   gst: { gstType: 'NOT_APPLICABLE', taxRate: '0' },
 };
+
+const canStillBeUsed = (status: string) => ['draft', 'sent', 'accepted', 'expired'].includes(status);
+
+const isExpired = (q: { status: string; expiryDate: string | null }) =>
+  q.status === 'expired' ||
+  (['draft', 'sent', 'accepted'].includes(q.status) && Boolean(q.expiryDate) && q.expiryDate! < todayIso());
 
 export function QuotationsPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -96,24 +104,33 @@ export function QuotationsPage() {
   const currency = activeOrg?.currency || 'INR';
 
   const [page, setPage] = useState(1);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useSearchText();
   const [statusFilter, setStatusFilter] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
+  /** An expired quotation waiting for a yes before it becomes a bill or an order. */
+  const [expired, setExpired] = useState<{ id: string; into: 'invoice' | 'order' } | null>(null);
 
   const [customerId, setCustomerId] = useState('');
   const [validUntil, setValidUntil] = useState('');
   const [notes, setNotes] = useState('');
   const [lines, setLines] = useState<QuotationLine[]>([EMPTY_LINE]);
   const signature = useDocumentSignature();
+  const rateOf = useCustomerRates(
+    customerId,
+    useCallback(
+      (newRate) =>
+        setLines((prev) =>
+          prev.map((l) => (l.item ? { ...l, unitPrice: newRate(l.item, l.loose, l.unitPrice) } : l)),
+        ),
+      [],
+    ),
+  );
+  const { checkRates, freeItemsDialog } = useRateCheck();
   const gstEnabled = canChargeGst(activeOrg);
   const [custQuickOpen, setCustQuickOpen] = useState(false);
   const [custInitialName, setCustInitialName] = useState('');
-  const [prodQuickOpen, setProdQuickOpen] = useState(false);
-  const [prodInitialName, setProdInitialName] = useState('');
-  const [pendingProdLineIdx, setPendingProdLineIdx] = useState<number | null>(null);
   const [extraCustomers, setExtraCustomers] = useState<Customer[]>([]);
-  const [extraProducts, setExtraProducts] = useState<Product[]>([]);
 
   const listQ = useQuery({
     queryKey: ['quotations', activeOrg?.organizationId, page, search, statusFilter],
@@ -134,46 +151,39 @@ export function QuotationsPage() {
   const customersQ = useQuery({
     queryKey: ['customers-lookup-q', activeOrg?.organizationId],
     enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
+    queryFn: () => apiClient.getAll<Customer>('/customers?status=active'),
   });
 
-  const productsQ = useQuery({
-    queryKey: ['products-lookup-q', activeOrg?.organizationId],
-    enabled: createOpen,
-    queryFn: () => apiClient.get<PaginatedData<Product>>('/products?limit=100&status=active'),
-  });
+  const catalog = useCatalogItems(createOpen);
 
-  const products = mergeCreated(productsQ.data?.items, extraProducts);
+  const customers = mergeCreated(customersQ.data?.items, extraCustomers);
 
   const updateLine = (idx: number, patch: Partial<QuotationLine>) =>
     setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
 
-  const setLineProduct = (idx: number, productId: string, prod: Product | undefined) =>
-    updateLine(idx, {
-      productId,
-      unitPrice: prod && hasSellingPrice(prod.sellingPrice) ? String(Number(prod.sellingPrice)) : '',
-      gst: prod ? toGstChoice(prod) : EMPTY_LINE.gst,
-    });
+  const unitOf = (line: QuotationLine) => (line.item ? unitAndRate(line.item, line.loose).unit : undefined);
 
   const createMutation = useMutation({
     mutationFn: async () => {
-      assertLineQuantities(lines, products);
+      const offered = lines.flatMap((l) => (l.item ? [{ ...l, item: l.item }] : []));
+      if (offered.length === 0) throw new FormError('Add at least one product');
+      assertQuantities(offered.map((l) => ({ name: l.item.name, quantity: l.quantity, unit: unitOf(l) })));
       return apiClient.post('/quotations', {
         customerId: customerId || null,
         validUntil: validUntil || undefined,
         notes: notes || undefined,
-        items: lines
-          .filter((l) => l.productId && Number(l.quantity) > 0)
-          .map((l) => ({
-            productId: l.productId,
-            quantity: Number(l.quantity),
-            unitPrice: l.unitPrice ? Number(l.unitPrice) : undefined,
-            discountType: l.discountType,
-            discountPercent: l.discountType === 'percent' ? Number(l.discount || 0) : 0,
-            discountAmount: l.discountType === 'amount' ? Number(l.discount || 0) : 0,
-            gstType: l.gst.gstType,
-            taxRate: Number(l.gst.taxRate),
-          })),
+        items: offered.map((l) => ({
+          productId: l.item.productId,
+          variantId: l.item.variantId,
+          loose: l.loose,
+          quantity: Number(l.quantity),
+          unitPrice: Number(l.unitPrice),
+          discountType: l.discountType,
+          discountPercent: l.discountType === 'percent' ? Number(l.discount || 0) : 0,
+          discountAmount: l.discountType === 'amount' ? Number(l.discount || 0) : 0,
+          gstType: l.gst.gstType,
+          taxRate: Number(l.gst.taxRate),
+        })),
         ...signature.payload,
       });
     },
@@ -185,10 +195,10 @@ export function QuotationsPage() {
       setNotes('');
       setLines([EMPTY_LINE]);
       signature.setValue(null);
-      showToast('success', 'Quotation created');
+      showToast('success', 'Quotation saved');
     },
     onError: (err) => {
-      showToast('error', 'Failed to create quotation', apiErrorMessage(err));
+      showToast('error', 'The quotation was not saved', apiErrorMessage(err));
     },
   });
 
@@ -198,10 +208,10 @@ export function QuotationsPage() {
     onSuccess: (_, vars) => {
       syncEntity(qc, 'quotations', { businessId: activeOrg?.organizationId });
       qc.invalidateQueries({ queryKey: ['quotation', vars.id] });
-      showToast('success', 'Quotation status updated');
+      showToast('success', `Quotation marked as ${vars.status}`);
     },
     onError: (err) => {
-      showToast('error', 'Status update failed', apiErrorMessage(err));
+      showToast('error', 'The status was not changed', apiErrorMessage(err));
     },
   });
 
@@ -209,70 +219,88 @@ export function QuotationsPage() {
     mutationFn: (id: string) => apiClient.post(`/quotations/${id}/duplicate`),
     onSuccess: () => {
       syncEntity(qc, 'quotations', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Quotation duplicated');
+      setDetailId(null);
+      showToast('success', 'A copy is saved as a new draft');
+    },
+    onError: (err) => {
+      showToast('error', 'The copy was not made', apiErrorMessage(err));
     },
   });
 
   const convertToInvoiceMutation = useMutation({
-    mutationFn: (id: string) =>
+    mutationFn: ({ id, evenIfExpired }: { id: string; evenIfExpired: boolean }) =>
       apiClient.post<{ invoice: { id: string; invoiceNumber: string } }>(`/quotations/${id}/convert-to-invoice`, {
         finalizeImmediately: false,
+        evenIfExpired,
       }),
     onSuccess: ({ invoice }) => {
       syncEntity(qc, 'quotations', { businessId: activeOrg?.organizationId });
       syncEntity(qc, 'invoices', { businessId: activeOrg?.organizationId });
-      showToast('success', `Draft invoice ${invoice.invoiceNumber} created`);
+      showToast('success', `Draft invoice ${invoice.invoiceNumber} is ready`);
       navigate(`/sales/invoices/${invoice.id}`);
     },
     onError: (err) => {
-      showToast('error', 'Conversion failed', apiErrorMessage(err));
+      showToast('error', 'The invoice was not made', apiErrorMessage(err));
     },
   });
 
   const convertToOrderMutation = useMutation({
-    mutationFn: (id: string) => apiClient.post(`/quotations/${id}/convert-to-order`),
+    mutationFn: ({ id, evenIfExpired }: { id: string; evenIfExpired: boolean }) =>
+      apiClient.post(`/quotations/${id}/convert-to-order`, { evenIfExpired }),
     onSuccess: () => {
       syncEntity(qc, 'quotations', { businessId: activeOrg?.organizationId });
       syncEntity(qc, 'salesOrders', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Converted to Sales Order');
+      showToast('success', 'The sales order is ready');
       navigate('/sales/orders');
     },
     onError: (err) => {
-      showToast('error', 'Conversion failed', apiErrorMessage(err));
+      showToast('error', 'The sales order was not made', apiErrorMessage(err));
     },
   });
 
   useCreateParam(() => setCreateOpen(true));
 
+  const convert = (q: { id: string; status: string; expiryDate: string | null }, into: 'invoice' | 'order') => {
+    if (isExpired(q)) setExpired({ id: q.id, into });
+    else if (into === 'invoice') convertToInvoiceMutation.mutate({ id: q.id, evenIfExpired: false });
+    else convertToOrderMutation.mutate({ id: q.id, evenIfExpired: false });
+  };
+
+  const calcQuoteLine = (l: QuotationLine) => calcLine({ ...l, taxRate: l.gst.taxRate, gstEnabled });
+  const total = lines.reduce((sum, l) => sum + (l.item ? calcQuoteLine(l).total.toNumber() : 0), 0);
+  const hasAllRates = lines.every((l) => !l.item || l.unitPrice !== '');
+
   const columns: ColumnDef<QuotationRow>[] = [
     {
-      key: 'quotationNumber',
-      header: 'Quote #',
-      render: (q) => <span className="font-mono font-medium text-ink">{q.quotationNumber}</span>,
+      key: 'customerNameSnapshot',
+      header: 'Customer',
+      render: (q) => (
+        <>
+          <OpenRow onClick={() => setDetailId(q.id)}>{q.customerNameSnapshot}</OpenRow>
+          <span className="block text-ink-secondary">{q.quotationNumber}</span>
+        </>
+      ),
     },
     { key: 'quotationDate', header: 'Date', render: (q) => formatDate(q.quotationDate) },
-    { key: 'customerNameSnapshot', header: 'Customer', render: (q) => q.customerNameSnapshot },
-    {
-      key: 'validUntil',
-      header: 'Valid Until',
-      render: (q) => (q.validUntil ? formatDate(q.validUntil) : '-'),
-    },
-    {
-      key: 'grandTotal',
-      header: 'Total',
-      align: 'right',
-      render: (q) => <span className="font-semibold">{formatCurrency(q.grandTotal, currency)}</span>,
-    },
-    { key: 'status', header: 'Status', render: (q) => <StatusBadge status={q.status} /> },
+    { key: 'expiryDate', header: 'Valid until', render: (q) => formatDate(q.expiryDate) },
+    { key: 'grandTotal', header: 'Total', align: 'right', render: (q) => formatCurrency(q.grandTotal, currency) },
+    { key: 'status', header: 'Status', render: (q) => <StatusBadge status={isExpired(q) ? 'expired' : q.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (q) => (
-        <div className="flex justify-end gap-1">
-          <Button size="sm" variant="ghost" onClick={() => setDetailId(q.id)}>
-            <Eye className="w-3.5 h-3.5" />
-          </Button>
+        <RowActions>
+          {canConvertToInvoice && canStillBeUsed(q.status) && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => convert(q, 'invoice')}
+              disabled={convertToInvoiceMutation.isPending}
+            >
+              Make the invoice
+            </Button>
+          )}
           <WhatsAppShareButton
             compact
             variant="ghost"
@@ -284,94 +312,243 @@ export function QuotationsPage() {
             totalAmount={q.grandTotal}
             currency={currency}
           />
-          {canEdit && q.status === 'draft' && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => statusMutation.mutate({ id: q.id, status: 'sent' })}
-            >
-              <Send className="w-3.5 h-3.5 mr-1" />
-              Send
-            </Button>
-          )}
-          {canConvertToInvoice && ['draft', 'sent', 'accepted'].includes(q.status) && (
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => convertToInvoiceMutation.mutate(q.id)}
-              disabled={convertToInvoiceMutation.isPending}
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 mr-1" />
-              To Invoice
-            </Button>
-          )}
-          {canCreate && (
-            <Button size="sm" variant="ghost" title="Duplicate" onClick={() => duplicateMutation.mutate(q.id)}>
-              <Copy className="w-3.5 h-3.5" />
-            </Button>
-          )}
-        </div>
+        </RowActions>
       ),
     },
   ];
 
+  const lineColumns: ColumnDef<{ line: QuotationLine; idx: number; itemLabel: string }>[] = [
+    {
+      key: 'product',
+      header: 'Product',
+      render: ({ line, idx }) => {
+        const problem = line.item
+          ? (quantityProblem(line.quantity, unitOf(line)) ??
+            discountProblem(line.discountType, line.discount, calcQuoteLine(line).gross.toNumber()))
+          : null;
+        return (
+          <div className="min-w-[13rem]">
+            <ItemPicker
+              ariaLabel={`Product ${idx + 1}`}
+              items={catalog}
+              value={line.item}
+              onChange={(item) =>
+                updateLine(idx, {
+                  item,
+                  loose: false,
+                  unitPrice: item ? rateOf(item, false).unitPrice : '',
+                  gst: item ? toGstChoice(item) : EMPTY_LINE.gst,
+                })
+              }
+            />
+            {problem && <p className="mt-1 text-xs text-status-errorText">{problem}</p>}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'quantity',
+      header: 'Quantity',
+      render: ({ line, idx, itemLabel }) => (
+        <div className="w-24">
+          <Input
+            {...quantityInputProps(unitOf(line))}
+            aria-label={`Quantity for ${itemLabel}`}
+            value={line.quantity}
+            onChange={(e) => updateLine(idx, { quantity: e.target.value })}
+          />
+          <UnitChoice
+            item={line.item ?? undefined}
+            unit={unitOf(line) ?? ''}
+            loose={line.loose}
+            itemLabel={itemLabel}
+            onChange={(loose) =>
+              line.item && updateLine(idx, { loose, unitPrice: rateOf(line.item, loose).unitPrice })
+            }
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'unitPrice',
+      header: 'Rate',
+      render: ({ line, idx, itemLabel }) => (
+        <div className="w-28">
+          <Input
+            type="number"
+            min="0"
+            step="0.01"
+            aria-label={`Rate for ${itemLabel}`}
+                        value={line.unitPrice}
+            onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+          />
+        </div>
+      ),
+    },
+    {
+      key: 'discount',
+      header: 'Discount',
+      render: ({ line, idx, itemLabel }) => (
+        <div className="w-32">
+          <DiscountInput
+            type={line.discountType}
+            value={line.discount}
+            itemLabel={itemLabel}
+            onChange={(patch) => updateLine(idx, patch)}
+          />
+        </div>
+      ),
+    },
+    ...(gstEnabled
+      ? [
+          {
+            key: 'gst',
+            header: 'GST',
+            render: ({ line, idx, itemLabel }: { line: QuotationLine; idx: number; itemLabel: string }) => (
+              <div className="w-36 max-w-full">
+                <GstSelect
+                  aria-label={`GST for ${itemLabel}`}
+                  value={line.gst}
+                  onChange={(gst) => updateLine(idx, { gst })}
+                />
+              </div>
+            ),
+          },
+        ]
+      : []),
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: ({ idx, itemLabel }) =>
+        lines.length > 1 && (
+          <RowActions>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-label={`Remove ${itemLabel}`}
+              onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+            >
+              Remove
+            </Button>
+          </RowActions>
+        ),
+    },
+  ];
+
+  const itemColumns: ColumnDef<QuotationDetail['items'][number]>[] = [
+    {
+      key: 'productNameSnapshot',
+      header: 'Product',
+      render: (it) => (
+        <>
+          <span className="font-semibold">{it.productNameSnapshot}</span>
+          <span className="block text-ink-secondary">{it.skuSnapshot}</span>
+        </>
+      ),
+    },
+    {
+      key: 'quantity',
+      header: 'Quantity',
+      align: 'right',
+      render: (it) => `${formatNumber(it.quantity, 3)} ${it.unitNameSnapshot}`,
+    },
+    { key: 'unitPrice', header: 'Rate', align: 'right', render: (it) => formatCurrency(it.unitPrice, currency) },
+    {
+      key: 'lineTotal',
+      header: 'Total',
+      align: 'right',
+      render: (it) => <span className="font-semibold">{formatCurrency(it.lineTotal, currency)}</span>,
+    },
+  ];
+
+  const quote = detailQ.data?.quotation;
+  const isOpen = Boolean(quote && canStillBeUsed(quote.status));
+
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Quotations & Estimates"
-        subtitle="Create customer price quotes and convert them cleanly into sales orders or invoices"
+        title="Quotations"
+        subtitle="Prices you have offered. Turn one into an order or an invoice when the customer agrees."
         actions={
           canCreate ? (
             <Button onClick={() => setCreateOpen(true)}>
-              <Plus className="w-4 h-4 mr-1.5" />
-              New Quotation
+              <Plus className="h-4 w-4" />
+              New quotation
             </Button>
           ) : undefined
         }
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data?.items ?? []}
-          rowKey={(q) => q.id}
-          isLoading={listQ.isLoading}
-          search={search}
-          onSearchChange={(v) => {
-            setSearch(v);
-            setPage(1);
-          }}
-          searchPlaceholder="Search quote # or customer..."
-          pagination={listQ.data?.pagination}
-          onPageChange={setPage}
-          filters={
-            <div className="w-44">
-              <Select
-                value={statusFilter}
-                onChange={(e) => {
-                  setStatusFilter(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="">All Statuses</option>
-                <option value="draft">Draft</option>
-                <option value="sent">Sent</option>
-                <option value="accepted">Accepted</option>
-                <option value="converted">Converted</option>
-                <option value="rejected">Rejected</option>
-                <option value="expired">Expired</option>
-              </Select>
-            </div>
-          }
-        />
-      </Card>
+      <DataTable
+        columns={columns}
+        data={listQ.data?.items ?? []}
+        rowKey={(q) => q.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        search={search}
+        onSearchChange={(v) => {
+          setSearch(v);
+          setPage(1);
+        }}
+        searchPlaceholder="Search customer or quotation no."
+        emptyTitle={search || statusFilter ? 'No quotation found' : 'No quotations yet'}
+        emptyMessage={
+          search || statusFilter
+            ? 'Try another name, number or status.'
+            : 'Make one when a customer asks what something will cost.'
+        }
+        pagination={listQ.data?.pagination}
+        onPageChange={setPage}
+        filters={
+          <div className="w-44">
+            <Select
+              size="sm"
+              searchable={false}
+              aria-label="Status"
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">Any status</option>
+              <option value="draft">Draft</option>
+              <option value="sent">Sent</option>
+              <option value="accepted">Accepted</option>
+              <option value="converted">Converted</option>
+              <option value="rejected">Rejected</option>
+              <option value="expired">Expired</option>
+            </Select>
+          </div>
+        }
+      />
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Quotation" maxWidth="max-w-5xl">
+      <Slip
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="New quotation"
+        hint="A price for the customer to say yes to. Your stock does not change."
+        width="full"
+        facts={[
+          { label: 'Customer', value: customers.find((c) => c.id === customerId)?.name ?? 'Walk-in customer' },
+          { label: 'Valid until', value: validUntil && formatDate(validUntil) },
+          { label: 'Products', value: lines.filter((l) => l.item).length },
+          {
+            label: gstEnabled ? 'Total with GST' : 'Total',
+            value: hasAllRates ? formatCurrency(total, currency) : 'Enter every rate',
+          },
+        ]}
+      >
         <form
-          className="space-y-4"
+          className="space-y-5"
           onSubmit={(e) => {
             e.preventDefault();
-            createMutation.mutate();
+            checkRates(
+              lines.flatMap((l) => (l.item ? [{ name: l.item.name, unitPrice: l.unitPrice }] : [])),
+              () => createMutation.mutate(),
+            );
           }}
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -379,7 +556,7 @@ export function QuotationsPage() {
               label="Customer"
               value={customerId}
               onChange={(e) => setCustomerId(e.target.value)}
-              addNewLabel="Add New Customer"
+              addNewLabel="New customer"
               onAddNew={
                 hasPermission('customers:create')
                   ? (q) => {
@@ -389,15 +566,15 @@ export function QuotationsPage() {
                   : undefined
               }
             >
-              <option value="">Walk-in Customer</option>
-              {mergeCreated(customersQ.data?.items, extraCustomers).map((c) => (
+              <option value="">Walk-in customer</option>
+              {customers.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
               ))}
             </Select>
             <Input
-              label="Valid Until"
+              label="Valid until (optional)"
               type="date"
               min={todayIso()}
               value={validUntil}
@@ -405,226 +582,163 @@ export function QuotationsPage() {
             />
           </div>
 
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-ink">Line Items</label>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() => setLines((p) => [...p, EMPTY_LINE])}
-              >
-                + Add Line
-              </Button>
-            </div>
-            <div className="hidden md:grid grid-cols-12 gap-2 text-xs font-semibold text-ink-secondary">
-              <span className={gstEnabled ? 'col-span-4' : 'col-span-6'}>Item</span>
-              <span className="col-span-1">Qty</span>
-              <span className="col-span-2">Rate</span>
-              <span className="col-span-2">Discount</span>
-              {gstEnabled && <span className="col-span-2">GST %</span>}
-            </div>
-            {lines.map((line, idx) => {
-              const prod = products.find((pr) => pr.id === line.productId);
-              const itemLabel = prod?.name ?? `line ${idx + 1}`;
-              const gross = Number(line.quantity || 0) * Number(line.unitPrice || 0);
-              const problem = line.productId
-                ? (quantityProblem(line.quantity, prod?.unitShortName) ??
-                  discountProblem(line.discountType, line.discount, gross))
-                : null;
-              return (
-                <div key={idx} className="grid grid-cols-2 md:grid-cols-12 gap-2 items-start">
-                  <div className={`col-span-2 ${gstEnabled ? 'md:col-span-4' : 'md:col-span-6'}`}>
-                    <Select
-                      aria-label={`Product line ${idx + 1}`}
-                      value={line.productId}
-                      onChange={(e) =>
-                        setLineProduct(
-                          idx,
-                          e.target.value,
-                          products.find((pr) => pr.id === e.target.value),
-                        )
-                      }
-                      addNewLabel="Add New Product"
-                      onAddNew={
-                        hasPermission('products:create')
-                          ? (q) => {
-                              setProdInitialName(q);
-                              setPendingProdLineIdx(idx);
-                              setProdQuickOpen(true);
-                            }
-                          : undefined
-                      }
-                    >
-                      <option value="">Select product...</option>
-                      {products.map((pr) => (
-                        <option key={pr.id} value={pr.id}>
-                          {pr.name} ({pr.sku}) | {formatSellingPrice(pr.sellingPrice, currency)}
-                        </option>
-                      ))}
-                    </Select>
-                    {problem && <p className="text-[11px] text-status-errorText mt-1">{problem}</p>}
-                  </div>
-                  <div className="md:col-span-1">
-                    <Input
-                      {...quantityInputProps(prod?.unitShortName)}
-                      aria-label={`Quantity for ${itemLabel}`}
-                      placeholder="Qty"
-                      value={line.quantity}
-                      onChange={(e) => updateLine(idx, { quantity: e.target.value })}
-                    />
-                  </div>
-                  <div className="md:col-span-2">
-                    <Input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      aria-label={`Rate for ${itemLabel}`}
-                      placeholder="Rate"
-                      value={line.unitPrice}
-                      onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
-                    />
-                  </div>
-                  <div className="md:col-span-2">
-                    <DiscountInput
-                      type={line.discountType}
-                      value={line.discount}
-                      itemLabel={itemLabel}
-                      onChange={(patch) => updateLine(idx, patch)}
-                    />
-                  </div>
-                  {gstEnabled && (
-                    <div className="md:col-span-2">
-                      <GstSelect
-                        aria-label={`GST for ${itemLabel}`}
-                        value={line.gst}
-                        onChange={(gst) => updateLine(idx, { gst })}
-                      />
-                    </div>
-                  )}
-                  <div className="md:col-span-1 flex justify-end">
-                    {lines.length > 1 && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`Remove ${itemLabel}`}
-                        onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
-                      >
-                        <Trash2 className="w-4 h-4 text-status-danger" />
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+          <div>
+            <DataTable
+              columns={lineColumns}
+              data={lines.map((line, idx) => ({ line, idx, itemLabel: line.item?.name ?? `item ${idx + 1}` }))}
+              rowKey={({ idx }) => String(idx)}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="mt-1"
+              onClick={() => setLines((p) => [...p, EMPTY_LINE])}
+            >
+              <Plus className="h-4 w-4" />
+              Add another item
+            </Button>
+            <Sums
+              rows={[
+                {
+                  label: gstEnabled ? 'Total with GST' : 'Total',
+                  value: hasAllRates ? formatCurrency(total, currency) : 'Enter every rate',
+                  total: true,
+                },
+              ]}
+            />
           </div>
 
-          <Textarea label="Notes" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+          <Textarea label="Note (optional)" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
 
           <SignatureSection signature={signature} />
 
-          <div className="flex justify-end gap-2 pt-2">
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={createMutation.isPending}>
-              Save Quotation
+              Save quotation
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
 
-      <Modal
+      <Slip
         open={Boolean(detailId)}
         onClose={() => setDetailId(null)}
-        title={detailQ.data ? `Quotation ${detailQ.data.quotation.quotationNumber}` : 'Quotation Details'}
-        maxWidth="max-w-3xl"
+        title={quote ? `Quotation ${quote.quotationNumber}` : 'Quotation'}
+        reading
+        width="full"
+        facts={
+          quote && [
+            { label: 'Customer', value: quote.customerNameSnapshot },
+            { label: 'Date', value: formatDate(quote.quotationDate) },
+            ...(quote.expiryDate ? [{ label: 'Valid until', value: formatDate(quote.expiryDate) }] : []),
+            { label: 'Total', value: formatCurrency(quote.grandTotal, currency) },
+            { label: 'Status', value: <StatusBadge status={isExpired(quote) ? 'expired' : quote.status} /> },
+          ]
+        }
       >
-        {detailQ.isLoading || !detailQ.data ? (
-          <p className="py-8 text-center text-sm text-ink-secondary">Loading quotation...</p>
+        {detailQ.isError ? (
+          <p className="text-sm text-status-errorText">{apiErrorMessage(detailQ.error)}</p>
+        ) : !quote ? (
+          <p className="py-8 text-center text-sm text-ink-secondary">Opening the quotation</p>
         ) : (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-canvas border border-line rounded-md p-3 text-xs">
-              <div>
-                <p className="text-ink-muted">Customer</p>
-                <p className="font-semibold text-ink">{detailQ.data.quotation.customerNameSnapshot}</p>
-              </div>
-              <div>
-                <p className="text-ink-muted">Grand Total</p>
-                <p className="font-semibold text-ink">{formatCurrency(detailQ.data.quotation.grandTotal, currency)}</p>
-              </div>
-              <StatusBadge status={detailQ.data.quotation.status} />
-            </div>
+          <div className="space-y-5">
+            <DataTable columns={itemColumns} data={detailQ.data?.items ?? []} rowKey={(it) => it.id} />
+            {quote.notes && <p className="text-sm text-ink-secondary whitespace-pre-line">{quote.notes}</p>}
 
-            <div className="border border-line rounded-md overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-canvas text-xs text-ink-secondary uppercase">
-                  <tr>
-                    <th className="px-3 py-2 text-left">Item</th>
-                    <th className="px-3 py-2 text-right">Qty</th>
-                    <th className="px-3 py-2 text-right">Rate</th>
-                    <th className="px-3 py-2 text-right">Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {detailQ.data.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="px-3 py-2">
-                        {it.productNameSnapshot}
-                        <span className="text-xs text-ink-muted font-mono ml-1.5">({it.skuSnapshot})</span>
-                      </td>
-                      <td className="px-3 py-2 text-right">{formatNumber(it.quantity, 3)}</td>
-                      <td className="px-3 py-2 text-right">{formatCurrency(it.unitPrice, currency)}</td>
-                      <td className="px-3 py-2 text-right font-medium">{formatCurrency(it.lineTotal, currency)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {['draft', 'sent', 'accepted'].includes(detailQ.data.quotation.status) && (
-              <div className="flex flex-wrap justify-end gap-2">
-                <WhatsAppShareButton
-                  documentType="QUOTATION"
-                  documentId={detailQ.data.quotation.id}
-                  documentNumber={detailQ.data.quotation.quotationNumber}
-                  customerName={detailQ.data.quotation.customerNameSnapshot}
-                  customerPhone={detailQ.data.quotation.customerPhone}
-                  totalAmount={detailQ.data.quotation.grandTotal}
-                  currency={currency}
-                />
-                {canEdit && detailQ.data.quotation.status !== 'accepted' && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => statusMutation.mutate({ id: detailQ.data!.quotation.id, status: 'accepted' })}
-                  >
-                    Mark Accepted
-                  </Button>
-                )}
-                {canConvertToOrder && <Button
+            <div className="flex flex-wrap gap-2">
+              <WhatsAppShareButton
+                documentType="QUOTATION"
+                documentId={quote.id}
+                documentNumber={quote.quotationNumber}
+                customerName={quote.customerNameSnapshot}
+                customerPhone={quote.customerPhone}
+                totalAmount={quote.grandTotal}
+                currency={currency}
+              />
+              {canEdit && quote.status === 'draft' && (
+                <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => convertToOrderMutation.mutate(detailQ.data!.quotation.id)}
-                  isLoading={convertToOrderMutation.isPending}
+                  onClick={() => statusMutation.mutate({ id: quote.id, status: 'sent' })}
                 >
-                  <FileCheck className="w-3.5 h-3.5 mr-1" />
-                  Convert to Sales Order
-                </Button>}
-                {canConvertToInvoice && <Button
+                  Mark as sent
+                </Button>
+              )}
+              {canEdit && isOpen && quote.status !== 'accepted' && (
+                <Button
                   size="sm"
-                  onClick={() => convertToInvoiceMutation.mutate(detailQ.data!.quotation.id)}
-                  isLoading={convertToInvoiceMutation.isPending}
+                  variant="secondary"
+                  onClick={() => statusMutation.mutate({ id: quote.id, status: 'accepted' })}
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 mr-1" />
-                  Convert to Invoice
-                </Button>}
-              </div>
+                  Mark as accepted
+                </Button>
+              )}
+              {canEdit && isOpen && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => statusMutation.mutate({ id: quote.id, status: 'rejected' })}
+                >
+                  Mark as rejected
+                </Button>
+              )}
+              {canCreate && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => duplicateMutation.mutate(quote.id)}
+                  isLoading={duplicateMutation.isPending}
+                >
+                  Make a copy
+                </Button>
+              )}
+            </div>
+
+            {isOpen && (canConvertToOrder || canConvertToInvoice) && (
+              <SlipFooter>
+                {canConvertToOrder && (
+                  <Button
+                    variant="secondary"
+                    onClick={() => convert(quote, 'order')}
+                    isLoading={convertToOrderMutation.isPending}
+                  >
+                    Make a sales order
+                  </Button>
+                )}
+                {canConvertToInvoice && (
+                  <Button
+                    onClick={() => convert(quote, 'invoice')}
+                    isLoading={convertToInvoiceMutation.isPending}
+                  >
+                    Make the invoice
+                  </Button>
+                )}
+              </SlipFooter>
             )}
           </div>
         )}
-      </Modal>
+      </Slip>
+
+      {freeItemsDialog}
+      <ConfirmDialog
+        open={Boolean(expired)}
+        onClose={() => setExpired(null)}
+        onConfirm={() => {
+          if (!expired) return;
+          const yes = { id: expired.id, evenIfExpired: true };
+          if (expired.into === 'invoice') convertToInvoiceMutation.mutate(yes);
+          else convertToOrderMutation.mutate(yes);
+          setExpired(null);
+        }}
+        title="This quotation has expired"
+        message="The date it was valid until has passed. Do its rates still count?"
+        confirmLabel="Yes, use these rates"
+        variant="primary"
+      />
 
       <QuickAddCustomerModal
         open={custQuickOpen}
@@ -633,19 +747,6 @@ export function QuotationsPage() {
         onCreated={(cust) => {
           setExtraCustomers((p) => [...p, cust]);
           setCustomerId(cust.id);
-        }}
-      />
-      <QuickAddProductModal
-        open={prodQuickOpen}
-        onClose={() => {
-          setProdQuickOpen(false);
-          setPendingProdLineIdx(null);
-        }}
-        initialName={prodInitialName}
-        onCreated={(prod) => {
-          setExtraProducts((p) => [...p, prod]);
-          if (pendingProdLineIdx !== null) setLineProduct(pendingProdLineIdx, prod.id, prod);
-          setPendingProdLineIdx(null);
         }}
       />
     </div>

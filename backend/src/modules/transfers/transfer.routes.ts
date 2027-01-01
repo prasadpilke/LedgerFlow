@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { TransferService } from './transfer.service.js';
 
@@ -24,6 +25,18 @@ const createTransferSchema = z.object({
     .min(1),
 });
 
+const receiveTransferSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        itemId: z.string().uuid(),
+        receivedQuantity: z.coerce.number().min(0).max(MAX_NUMBER),
+      }),
+    )
+    .optional(),
+});
+
+/** Routes for moving stock between warehouses. */
 export function createTransferRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new TransferService(dbProvider);
@@ -94,12 +107,14 @@ export function createTransferRouter(dbProvider: DatabaseProvider): Router {
   router.post(
     '/:id/receive',
     requirePermission('warehouse_transfers:edit'),
+    validateBody(receiveTransferSchema),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.receiveTransfer(
           req.tenant!.organizationId,
           req.auth!.userId,
           String(req.params.id),
+          req.body.items,
         );
         res.json({ success: true, data });
       } catch (err) {

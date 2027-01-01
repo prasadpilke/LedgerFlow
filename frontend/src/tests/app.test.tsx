@@ -15,6 +15,7 @@ import { FinancialStatementsPage } from '../features/reports/FinancialStatements
 import { SuperAdminPage } from '../features/admin/SuperAdminPage';
 import { QuickAddProductModal } from '../components/quick-add';
 import { WhatsAppShareButton } from '../components/WhatsAppShareButton';
+import { WORK_AREAS } from '../config/appNavigation';
 import { matchesEntityQueryKey } from '../lib/queryKeys';
 import { resolveSyncTargets, syncEntity } from '../lib/syncCache';
 import { formatSellingPrice, hasSellingPrice } from '../utils/format';
@@ -83,13 +84,13 @@ function ThemeToggleHarness() {
 describe('LedgerFlow Frontend Foundation & Error Pages', () => {
   it('renders dedicated 401, 403, 404, 500, 503, maintenance, and offline pages', () => {
     const routes: Array<[string, RegExp]> = [
-      ['/401', /Authentication Required/i],
-      ['/403', /Permission Required/i],
-      ['/404', /We couldn't find that page/i],
-      ['/500', /Unexpected Server Error/i],
-      ['/503', /Service Temporarily Unavailable/i],
-      ['/maintenance', /Platform Maintenance in Progress/i],
-      ['/offline', /No Internet Connection/i],
+      ['/401', /Log in to open this page/i],
+      ['/403', /This page is not open to you/i],
+      ['/404', /There is nothing at this address/i],
+      ['/500', /That did not work/i],
+      ['/503', /LedgerFlow is not answering/i],
+      ['/maintenance', /We are working on LedgerFlow/i],
+      ['/offline', /You have no internet/i],
     ];
 
     for (const [route, heading] of routes) {
@@ -103,7 +104,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     const user = userEvent.setup();
     renderAtRoute('/login/email');
 
-    const submitBtn = await screen.findByRole('button', { name: /Sign In/i });
+    const submitBtn = await screen.findByRole('button', { name: 'Log in' });
     await user.click(submitBtn);
 
     expect(await screen.findByText(/Enter your email address or Employee ID/i)).toBeInTheDocument();
@@ -112,13 +113,20 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
 
   it('redirects unauthenticated users from protected /dashboard to /login', async () => {
     renderAtRoute('/dashboard');
-    expect(await screen.findByRole('heading', { name: /Login or start free/i })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /Log in or start free/i })).toBeInTheDocument();
+  });
+
+  it('gives the Super Admin a login of its own', async () => {
+    renderAtRoute('/admin');
+    expect(await screen.findByRole('heading', { name: 'Super Admin' })).toBeInTheDocument();
+    expect(screen.getByLabelText(/Admin ID/)).toBeInTheDocument();
+    expect(screen.queryByText(/mobile number/i)).not.toBeInTheDocument();
   });
 
   it('sends the retired /verify-email and /register pages to the mobile login', async () => {
     for (const route of ['/verify-email', '/register']) {
       const { unmount } = renderAtRoute(route);
-      expect(await screen.findByRole('heading', { name: /Login or start free/i })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: /Log in or start free/i })).toBeInTheDocument();
       unmount();
     }
   });
@@ -174,7 +182,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     expect(localStorage.getItem('ledgerflow_theme')).toBe('light');
   });
 
-  it('renders Phase 2 Badges, Reports tabs, and Import Wizard CSV templates', () => {
+  it('renders badges, the list of reports and the import page', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -183,7 +191,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
             <AuthProvider>
               <Badge variant="danger">Expired</Badge>
               <StatusBadge status="in_transit" />
-              <ReportsPage initialTab="tax-summary" />
+              <ReportsPage />
               <ImportWizardPage />
             </AuthProvider>
           </ToastProvider>
@@ -193,10 +201,13 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
 
     expect(screen.getByText('Expired')).toBeInTheDocument();
     expect(screen.getByText('in transit')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'GST Tax Summary' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Profit & Loss' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Dead & Slow Stock' })).toBeInTheDocument();
-    expect(screen.getByText(/CSV Data Import Wizard/i)).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'GST summary' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Profit and loss' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Not selling' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Import data' })).toBeInTheDocument();
+    // Starts empty, so sample rows can never be saved by mistake
+    expect(screen.getByLabelText(/^What the file says/)).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Check the lines' })).toBeDisabled();
   });
 
   it('toggles password visibility cleanly on Input type="password"', async () => {
@@ -236,44 +247,35 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     expect(handleChange).toHaveBeenCalled();
   });
 
-  it('renders public landing website at / with hero, interactive mega menu, document showcase, and official logo', async () => {
+  it('renders the public home page with its bill, menu and questions', async () => {
     window.scrollTo = vi.fn();
     const user = userEvent.setup();
     renderAtRoute('/');
 
-    expect(
-      await screen.findByRole('heading', { level: 1, name: /Everything Your Business Needs\./i }),
-    ).toBeInTheDocument();
-    expect(screen.getAllByAltText('LedgerFlow logo').length).toBeGreaterThan(0);
+    expect(await screen.findByRole('heading', { level: 1, name: /Write the bill once/ })).toBeInTheDocument();
+    // Every page is in the bar itself on phones too, so there is no menu to open
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    expect(within(nav).getAllByRole('link').map((a) => a.getAttribute('href'))).toEqual([
+      '/why-ledgerflow',
+      '/features',
+      '/industries',
+      '/pricing',
+    ]);
+    expect(screen.getAllByRole('link', { name: 'Start free' })[0]).toHaveAttribute('href', '/register');
+    expect(screen.getByRole('link', { name: 'Log in' })).toHaveAttribute('href', '/login');
+    expect(screen.getByRole('link', { name: 'Partner with us' })).toHaveAttribute('href', '/partners');
 
-    const nav = screen.getByRole('navigation', { name: /Primary Navigation/i });
-    expect(nav).toHaveTextContent('Features');
-    expect(nav).toHaveTextContent('Industries');
-    expect(nav).toHaveTextContent('Why LedgerFlow');
-    expect(nav).toHaveTextContent('Pricing');
-    expect(nav).toHaveTextContent('Partner With Us');
-    expect(screen.getAllByRole('link', { name: /Start Free Trial/i }).length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('link', { name: /Log In/i }).length).toBeGreaterThan(0);
+    await user.click(screen.getByText('Do I need a password?'));
+    expect(screen.getByText(/log in with a mobile number and a one-time password/)).toBeInTheDocument();
+  });
 
-    // Features Mega Menu interaction
-    await user.click(screen.getByRole('button', { name: /Toggle Features menu/i }));
-    expect(screen.getByRole('region', { name: /Features Mega Menu/i })).toBeInTheDocument();
-    expect(screen.getByText('INVENTORY MANAGEMENT')).toBeInTheDocument();
-    expect(screen.getByText('SALES & BILLING')).toBeInTheDocument();
-
-    // Industries 2-Column Mega Menu interaction
-    await user.click(screen.getByRole('button', { name: /Toggle Industries menu/i }));
-    const indMenu = screen.getByRole('region', { name: /Industries Mega Menu/i });
-    expect(indMenu).toBeInTheDocument();
-    expect(within(indMenu).getByText('COMMERCE & DISTRIBUTION')).toBeInTheDocument();
-    expect(within(indMenu).getByText('SPECIALIZED VERTICALS')).toBeInTheDocument();
-    expect(within(indMenu).getByText('Hardware & Sanitary')).toBeInTheDocument();
-
-    // Document Showcase interactive switching
-    expect(screen.getByRole('heading', { name: /GST Tax Invoice/i })).toBeInTheDocument();
-    await user.click(screen.getByRole('tab', { name: 'Purchase Order' }));
-    expect((await screen.findAllByRole('heading', { name: /^Purchase Order$/i })).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('PO-2026-0041')).toBeInTheDocument();
+  it('lists every page of the app on the features page', async () => {
+    window.scrollTo = vi.fn();
+    renderAtRoute('/features');
+    expect(await screen.findByRole('heading', { level: 1 })).toBeInTheDocument();
+    for (const link of WORK_AREAS.flatMap((a) => a.links)) {
+      expect(screen.getAllByText(link.label).length, link.label).toBeGreaterThan(0);
+    }
   });
 
   it('renders Modal via document.body Portal at z-[100] and manages body scroll lock cleanly', () => {
@@ -304,12 +306,12 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     const user = userEvent.setup();
     renderAtRoute('/partners');
 
-    expect(await screen.findByRole('heading', { name: /Partner With LedgerFlow/i })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /Submit Enquiry/i }));
+    expect(await screen.findByRole('heading', { name: 'Partner with LedgerFlow' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Send enquiry' }));
     expect(await screen.findByText(/Enter your full name/i)).toBeInTheDocument();
   });
 
-  it('renders Counter POS, Journal Vouchers, Financial Statements, and Trash & Recovery pages cleanly', () => {
+  it('renders the counter sale, journal vouchers, financial statements and trash pages', () => {
     const wrap = (node: React.ReactNode) => {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       return render(
@@ -326,7 +328,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     };
 
     const pos = wrap(<SalesDocPage mode="pos_bill" />);
-    expect(pos.getByRole('heading', { name: /Counter POS/i })).toBeInTheDocument();
+    expect(pos.getByRole('heading', { name: 'Counter sale' })).toBeInTheDocument();
     pos.unmount();
 
     const jv = wrap(<JournalVouchersPage />);
@@ -338,36 +340,11 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     fs.unmount();
 
     const tr = wrap(<TrashRecoveryPage />);
-    expect(tr.getByRole('heading', { name: /Trash & Recovery/i })).toBeInTheDocument();
+    expect(tr.getByRole('heading', { name: 'Trash' })).toBeInTheDocument();
     tr.unmount();
   });
 
-  it('renders full Features & Industries parity in mobile/tablet navigation drawer', async () => {
-    window.scrollTo = vi.fn();
-    const user = userEvent.setup();
-    renderAtRoute('/');
-
-    const openBtn = await screen.findByRole('button', { name: /Open navigation menu/i });
-    await user.click(openBtn);
-
-    const drawer = screen.getByRole('region', { name: /Mobile Navigation Drawer/i });
-    expect(drawer).toBeInTheDocument();
-    expect(drawer.className).toContain('overflow-y-auto');
-
-    // Expand Features accordion in mobile/tablet drawer and confirm every sidebar module appears
-    await user.click(within(drawer).getByRole('button', { name: /^Features$/i }));
-    expect(within(drawer).getByText('Counter POS')).toBeInTheDocument();
-    expect(within(drawer).getByText('GST Compliance')).toBeInTheDocument();
-    expect(within(drawer).getByText('Trash & Recovery')).toBeInTheDocument();
-    expect(within(drawer).getByText(/Explore complete feature directory/i)).toBeInTheDocument();
-
-    // Expand Industries accordion and confirm all vertical items render
-    await user.click(within(drawer).getByRole('button', { name: /^Industries$/i }));
-    expect(within(drawer).getByText('Garments & Textiles')).toBeInTheDocument();
-    expect(within(drawer).getByText('Electronics & Mobile Retailers')).toBeInTheDocument();
-  });
-
-  it('renders Business Visual Insights & Smart Decisions and Super Admin Profit-Share Leaderboard', () => {
+  it('renders the charts and the platform profit page', () => {
     const wrap = (node: React.ReactNode) => {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       return render(
@@ -384,13 +361,13 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     };
 
     const rep = wrap(<ReportsPage initialTab="visual" />);
-    expect(rep.getByText('Smart Business Decisions')).toBeInTheDocument();
-    expect(rep.getByText('Revenue vs. Expenses vs. Net Profit')).toBeInTheDocument();
+    expect(rep.getByText('What to do next')).toBeInTheDocument();
+    expect(rep.getByText('Sales, expenses and profit')).toBeInTheDocument();
     rep.unmount();
 
     const adm = wrap(<SuperAdminPage section="profit-share" />);
-    expect(adm.getByRole('heading', { name: /Profit & Revenue Analytics/i })).toBeInTheDocument();
-    expect(adm.getByText('Business Profit-Share Leaderboard')).toBeInTheDocument();
+    expect(adm.getByRole('heading', { name: 'Profits' })).toBeInTheDocument();
+    expect(adm.getByText('All businesses, highest profit first')).toBeInTheDocument();
     adm.unmount();
   });
 
@@ -408,7 +385,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
         label="Customer"
         value=""
         onChange={() => undefined}
-        addNewLabel="Add New Customer"
+        addNewLabel="New customer"
         onAddNew={onAddNew}
       >
         <option value="">Walk-in Customer</option>
@@ -419,7 +396,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     const trigger = screen.getByRole('combobox');
     await user.click(trigger);
 
-    const searchBox = screen.getByPlaceholderText('Filter options...');
+    const searchBox = screen.getByPlaceholderText('Type to search');
     await user.type(searchBox, 'Mahavir Traders');
 
     const dynamicAddBtn = screen.getByRole('button', {
@@ -431,7 +408,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     expect(onAddNew).toHaveBeenCalledWith('Mahavir Traders');
   });
 
-  it('renders QuickAddProductModal with a required Selling Price and an optional Purchase Price', () => {
+  it('asks for the selling price of a new product, and keeps the purchase price optional', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -450,8 +427,9 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
     );
 
     expect(screen.getByDisplayValue('Tata Salt 1kg')).toBeInTheDocument();
-    expect(screen.getByLabelText('Selling Price*')).toBeInTheDocument();
-    expect(screen.getByText('Purchase Price (Optional)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Selling price*')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'More details' }));
+    expect(screen.getByLabelText('Purchase price (optional)')).toBeInTheDocument();
   });
 
   it('normalizes Indian WhatsApp numbers, builds device-aware share URLs, and handles missing phone fallback', async () => {
@@ -474,8 +452,8 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
       shareUrl: 'https://ledgerflow2026.netlify.app/share/abc123',
     });
     expect(msgWithDue).toContain('Hello Apex Traders,');
-    expect(msgWithDue).toContain('Here is your Invoice (INV-2026-001) from *Hardware Shop*.');
-    expect(msgWithDue).toContain('Balance Due:');
+    expect(msgWithDue).toContain('Here is your invoice INV-2026-001 from *Hardware Shop*.');
+    expect(msgWithDue).toContain('Still to pay: ₹500.00');
     expect(msgWithDue).toContain('https://ledgerflow2026.netlify.app/share/abc123');
 
     const msgPaid = buildWhatsAppDocumentMessage({
@@ -487,7 +465,7 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
       balanceDue: 0,
       shareUrl: 'https://ledgerflow2026.netlify.app/share/abc123',
     });
-    expect(msgPaid).not.toContain('Balance Due:');
+    expect(msgPaid).not.toContain('Still to pay');
 
     expect(
       buildWhatsAppShareUrl(
@@ -534,8 +512,8 @@ describe('LedgerFlow Frontend Foundation & Error Pages', () => {
       </QueryClientProvider>,
     );
 
-    await user.click(screen.getByRole('button', { name: /Share Invoice INV-2026-001 on WhatsApp/i }));
-    expect(await screen.findByText(/Customer WhatsApp Number/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Send invoice INV-2026-001 on WhatsApp' }));
+    expect(await screen.findByLabelText(/^WhatsApp number/)).toBeInTheDocument();
   });
 
   it('resolves dependent sync targets and invalidates both standardized and selector query keys', () => {

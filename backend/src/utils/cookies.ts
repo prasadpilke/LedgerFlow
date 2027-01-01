@@ -1,3 +1,5 @@
+/** Cookie and CORS settings. Website and API are on different domains when live, so the cookies differ there. */
+
 import type { CookieOptions } from 'express';
 import { env } from '../config/env.js';
 

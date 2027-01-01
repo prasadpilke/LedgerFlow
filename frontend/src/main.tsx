@@ -1,4 +1,6 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+/** Starts the website: data cache, router, theme, messages and login around all pages. */
+
+import { MutationCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
@@ -10,7 +12,9 @@ import { ToastProvider } from './providers/ToastProvider';
 import { ApiClientError } from './services/apiClient';
 import './styles/index.css';
 
-const queryClient = new QueryClient({
+const queryClient: QueryClient = new QueryClient({
+  // One saved paper can change stock, dues, books, reports and the trash: after any save, no list may show old numbers
+  mutationCache: new MutationCache({ onSuccess: () => void queryClient.invalidateQueries() }),
   defaultOptions: {
     queries: {
       staleTime: 30_000,

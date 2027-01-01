@@ -1,3 +1,5 @@
+/** The warehouses a person can pick from, with the main one chosen first. */
+
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useAuth } from '../providers/AuthProvider';
@@ -6,7 +8,7 @@ import type { Warehouse } from '../types/api';
 import { mergeCreated } from '../utils/queryInvalidation';
 
 export function warehouseLabel(w: Warehouse): string {
-  return `${w.name}${w.isShared ? ' [Shared]' : ''}`;
+  return `${w.name}${w.isShared ? ' (shared)' : ''}`;
 }
 
 /** The Main Warehouse of the business, or its first own warehouse. */
@@ -16,7 +18,8 @@ export function findMainWarehouse(warehouses: Warehouse[]): Warehouse | undefine
 }
 
 /**
- * Warehouses linked to the active business, with the Main Warehouse preselected. Selling needs at
+ * Warehouses linked to the active business. The warehouse of this person is preselected, or else the
+ * Main Warehouse. Selling needs at
  * least sell access to a shared warehouse; changing its stock needs full access.
  */
 export function useWarehouseChoice(use: 'sell' | 'stock', enabled = true, initialId = '') {
@@ -33,7 +36,10 @@ export function useWarehouseChoice(use: 'sell' | 'stock', enabled = true, initia
   const warehouses = mergeCreated(warehousesQ.data, created).filter(
     (w) => !w.isShared || (use === 'sell' ? w.accessMode !== 'read_only' : w.accessMode === 'read_write'),
   );
-  const selected = warehouses.find((w) => w.id === chosen) ?? findMainWarehouse(warehouses);
+  const selected =
+    warehouses.find((w) => w.id === chosen) ??
+    warehouses.find((w) => w.id === activeOrg?.assignedWarehouseId) ??
+    findMainWarehouse(warehouses);
 
   return {
     warehouses,

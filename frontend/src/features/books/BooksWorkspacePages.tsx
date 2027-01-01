@@ -1,22 +1,54 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Download, Landmark, Lock, Plus, Printer, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { Badge } from '../../components/ui/Badge';
-import { QuickAddBankAccountDrawer } from '../../components/quick-add';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArrowRightLeft, Plus } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { MoveMoneyForm } from '../../components/MoveMoneyForm';
+import { QuickAddBankAccountModal, type EditableAccount } from '../../components/quick-add';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
+import { Card, Facts, PageHeader, Sheet, Sums } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
+import { DateRange } from '../../components/ui/DateRange';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { Line, LineField, Lines } from '../../components/ui/Lines';
+import { ConfirmDialog, Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { Choice } from '../../components/ui/Tabs';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { Customer, PaginatedData, Supplier } from '../../types/api';
-import { formatCurrency, formatDate, todayIso } from '../../utils/format';
+import type { Customer, PaginationMeta, Supplier } from '../../types/api';
+import { saveCsv } from '../../utils/csv';
+import { codeLabel, formatCurrency, formatDate, isoDaysAfter, todayIso } from '../../utils/format';
+import { OrgSettingsPage, useSaveSettings } from '../settings/OrgSettingsPage';
 
 // ---------------------------------------------------------------------------
 // 1. PARTY & CASH LEDGERS
 // ---------------------------------------------------------------------------
+
+interface LedgerRow {
+  date: string;
+  voucherNumber: string;
+  type: string;
+  particulars: string;
+  debit: string;
+  credit: string;
+  balance: string;
+  balanceType: 'Dr' | 'Cr';
+}
+
+const ENTRY_KINDS: Record<string, string> = {
+  bill: 'Bill',
+  note: 'Goods returned',
+  payment: 'Payment',
+  refund: 'Refund',
+  tds: 'TDS',
+  expense: 'Expense',
+  journal: 'Journal entry',
+};
+
+/** What an entry is, and what was written with it. */
+const describeEntry = ({ type, particulars }: LedgerRow) =>
+  [ENTRY_KINDS[type] ?? codeLabel(type), particulars].filter(Boolean).join(', ');
 
 export function PartyLedgersPage() {
   const { activeOrg } = useAuth();
@@ -29,13 +61,13 @@ export function PartyLedgersPage() {
 
   const customersQ = useQuery({
     queryKey: ['ledger-customers', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Customer>>('/customers?limit=100'),
+    queryFn: () => apiClient.getAll<Customer>('/customers'),
     enabled: partyType === 'customer',
   });
 
   const suppliersQ = useQuery({
     queryKey: ['ledger-suppliers', activeOrg?.organizationId],
-    queryFn: () => apiClient.get<PaginatedData<Supplier>>('/suppliers?limit=100'),
+    queryFn: () => apiClient.getAll<Supplier>('/suppliers'),
     enabled: partyType === 'supplier',
   });
 
@@ -45,10 +77,6 @@ export function PartyLedgersPage() {
       apiClient.get<{ items: Array<{ id: string; accountName: string; accountType: string }> }>('/books/bank-accounts'),
     enabled: partyType === 'cash' || partyType === 'bank',
   });
-
-  useEffect(() => {
-    setPartyId('');
-  }, [partyType]);
 
   const canFetch = partyType === 'cash' || partyType === 'bank' || Boolean(partyId);
   const ledgerQ = useQuery({
@@ -62,16 +90,7 @@ export function PartyLedgersPage() {
         openingType: 'Dr' | 'Cr';
         closingBalance: string;
         closingType: 'Dr' | 'Cr';
-        rows: Array<{
-          date: string;
-          voucherNumber: string;
-          type: string;
-          particulars: string;
-          debit: string;
-          credit: string;
-          balance: string;
-          balanceType: 'Dr' | 'Cr';
-        }>;
+        rows: LedgerRow[];
       }>(`/books/ledger?${p.toString()}`);
     },
     enabled: canFetch,
@@ -79,138 +98,167 @@ export function PartyLedgersPage() {
 
   const downloadCsv = () => {
     if (!ledgerQ.data) return;
-    const header = ['Date', 'Voucher #', 'Type', 'Particulars', 'Debit', 'Credit', 'Balance', 'Dr/Cr'];
-    const rows = ledgerQ.data.rows.map((r) =>
-      [r.date, r.voucherNumber, r.type, r.particulars, r.debit, r.credit, r.balance, r.balanceType].join(','),
-    );
-    const blob = new Blob([[header.join(','), ...rows].join('\n')], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `ledger-${partyType}-${fromDate}-to-${toDate}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const { partyName, rows, openingBalance, openingType, closingBalance, closingType } = ledgerQ.data;
+    saveCsv(`ledger ${partyName} ${fromDate} to ${toDate}`, [
+      ['Date', 'Entry no.', 'What it is', 'Debit', 'Credit', 'Balance', 'Dr or Cr'],
+      [fromDate, '', 'At the start', '', '', openingBalance, openingType],
+      ...rows.map((r) => [r.date, r.voucherNumber, describeEntry(r), r.debit, r.credit, r.balance, r.balanceType]),
+      [toDate, '', 'At the end', '', '', closingBalance, closingType],
+    ]);
   };
+
+  const isParty = partyType === 'customer' || partyType === 'supplier';
+  const inWords = (amount: string, side: 'Dr' | 'Cr') => {
+    const money = formatCurrency(amount, currency);
+    if (Number(amount) === 0) return money;
+    if (isParty) return `${money}, ${side === 'Dr' ? 'they owe you' : 'you owe them'}`;
+    return side === 'Dr' ? money : `${money} short`;
+  };
+
+  const columns: ColumnDef<LedgerRow>[] = [
+    {
+      key: 'voucherNumber',
+      header: 'Entry',
+      render: (r) => (
+        <>
+          <span className="font-semibold">{r.voucherNumber}</span>
+          <span className="block text-ink-secondary whitespace-normal">{describeEntry(r)}</span>
+        </>
+      ),
+    },
+    { key: 'date', header: 'Date', render: (r) => formatDate(r.date) },
+    {
+      key: 'debit',
+      header: 'Debit',
+      align: 'right',
+      render: (r) => (Number(r.debit) > 0 ? formatCurrency(r.debit, currency) : '-'),
+    },
+    {
+      key: 'credit',
+      header: 'Credit',
+      align: 'right',
+      render: (r) => (Number(r.credit) > 0 ? formatCurrency(r.credit, currency) : '-'),
+    },
+    {
+      key: 'balance',
+      header: 'Balance',
+      align: 'right',
+      render: (r) => (
+        <span className="font-semibold">
+          {formatCurrency(r.balance, currency)} {r.balanceType}
+        </span>
+      ),
+    },
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Party & Cash Ledgers"
-        subtitle="Running debit/credit statement with opening & closing balances across Customers, Suppliers, Cash & Bank"
+        title="Ledgers"
+        subtitle="Every entry in one account, with the balance after each. Pick a customer, a supplier, cash or bank."
         actions={
           <div className="flex gap-2 no-print">
             <Button variant="secondary" disabled={!ledgerQ.data} onClick={downloadCsv}>
-              <Download className="h-4 w-4" />
-              Export CSV
+              Download CSV
             </Button>
-            <Button variant="secondary" onClick={() => window.print()}>
-              <Printer className="h-4 w-4" />
-              Print / PDF
+            <Button variant="secondary" disabled={!ledgerQ.data} onClick={() => window.print()}>
+              Print
             </Button>
           </div>
         }
       />
 
-      <Card className="p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 no-print">
-        <Select
-          label="Ledger Type"
+      <Card className="p-4 flex flex-wrap items-end gap-3 no-print">
+        <Choice
+          label="Whose account?"
+          className="w-full sm:w-auto"
+          options={[
+            { id: 'customer', label: 'Customer' },
+            { id: 'supplier', label: 'Supplier' },
+            { id: 'cash', label: 'Cash' },
+            { id: 'bank', label: 'Bank' },
+          ]}
           value={partyType}
-          onChange={(e) => setPartyType(e.target.value as 'customer' | 'supplier' | 'cash' | 'bank')}
-        >
-          <option value="customer">Customer Ledger</option>
-          <option value="supplier">Supplier Ledger</option>
-          <option value="cash">Cash Account</option>
-          <option value="bank">Bank Account</option>
-        </Select>
-
-        <Select label="Select Account / Party" value={partyId} onChange={(e) => setPartyId(e.target.value)}>
-          <option value="">{partyType === 'cash' || partyType === 'bank' ? 'Primary Account' : 'Select Party...'}</option>
-          {partyType === 'customer' &&
-            (customersQ.data?.items ?? []).map((c) => (
-              <option key={c.id} value={c.id}>{c.name}</option>
-            ))}
-          {partyType === 'supplier' &&
-            (suppliersQ.data?.items ?? []).map((s) => (
-              <option key={s.id} value={s.id}>{s.name}</option>
-            ))}
-          {(partyType === 'cash' || partyType === 'bank') &&
-            (bankQ.data?.items ?? [])
-              .filter((b) => (partyType === 'cash' ? b.accountType === 'cash' : b.accountType !== 'cash'))
-              .map((b) => (
-                <option key={b.id} value={b.id}>{b.accountName}</option>
+          onChange={(type) => {
+            setPartyType(type);
+            setPartyId('');
+          }}
+        />
+        <div className="flex-1 min-w-[14rem]">
+          <Select aria-label="Account" value={partyId} onChange={(e) => setPartyId(e.target.value)}>
+            <option value="">
+              {partyType === 'customer'
+                ? 'Choose a customer'
+                : partyType === 'supplier'
+                  ? 'Choose a supplier'
+                  : 'Main account'}
+            </option>
+            {partyType === 'customer' &&
+              (customersQ.data?.items ?? []).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
               ))}
-        </Select>
-
-        <Input label="From Date" type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-        <Input label="To Date" type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} />
+            {partyType === 'supplier' &&
+              (suppliersQ.data?.items ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            {!isParty &&
+              (bankQ.data?.items ?? [])
+                .filter((b) => (partyType === 'cash' ? b.accountType === 'cash' : b.accountType !== 'cash'))
+                .map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.accountName}
+                  </option>
+                ))}
+          </Select>
+        </div>
+        <DateRange
+          from={fromDate}
+          to={toDate}
+          onChange={(from, to) => {
+            setFromDate(from);
+            setToDate(to);
+          }}
+        />
       </Card>
 
       {ledgerQ.data ? (
-        <Card className="p-5 space-y-4">
-          <div className="flex flex-wrap justify-between items-center border-b border-line pb-3 gap-2">
-            <div>
-              <h2 className="text-base font-semibold text-ink">{ledgerQ.data.partyName}</h2>
-              <p className="text-xs text-ink-secondary">
-                Period: {formatDate(fromDate)} to {formatDate(toDate)}
-              </p>
-            </div>
-            <div className="flex gap-6 text-sm">
-              <div>
-                <span className="text-ink-secondary">Opening: </span>
-                <span className="font-semibold">
-                  {formatCurrency(ledgerQ.data.openingBalance, currency)} {ledgerQ.data.openingType}
-                </span>
-              </div>
-              <div>
-                <span className="text-ink-secondary">Closing: </span>
-                <span className="font-bold text-brand">
-                  {formatCurrency(ledgerQ.data.closingBalance, currency)} {ledgerQ.data.closingType}
-                </span>
-              </div>
-            </div>
+        <Sheet title={ledgerQ.data.partyName}>
+          <div className="p-4">
+            <p className="hidden print:block mb-2 text-lg font-semibold">{activeOrg?.organizationName}</p>
+            <Facts
+              items={[
+                { label: 'Dates', value: `${formatDate(fromDate)} to ${formatDate(toDate)}` },
+                {
+                  label: 'At the start',
+                  value: inWords(ledgerQ.data.openingBalance, ledgerQ.data.openingType),
+                },
+                {
+                  label: 'At the end',
+                  value: inWords(ledgerQ.data.closingBalance, ledgerQ.data.closingType),
+                },
+              ]}
+            />
           </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-surface-subtle border-b border-line text-left">
-                <tr>
-                  <th className="px-3 py-2.5 font-medium">Date</th>
-                  <th className="px-3 py-2.5 font-medium">Voucher #</th>
-                  <th className="px-3 py-2.5 font-medium">Type</th>
-                  <th className="px-3 py-2.5 font-medium">Particulars</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Debit</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Credit</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Running Balance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {ledgerQ.data.rows.map((r, i) => (
-                  <tr key={`${r.voucherNumber}-${i}`}>
-                    <td className="px-3 py-2">{formatDate(r.date)}</td>
-                    <td className="px-3 py-2 font-medium">{r.voucherNumber}</td>
-                    <td className="px-3 py-2 text-xs uppercase">{r.type}</td>
-                    <td className="px-3 py-2">{r.particulars}</td>
-                    <td className="px-3 py-2 text-right">{Number(r.debit) > 0 ? formatCurrency(r.debit, currency) : '-'}</td>
-                    <td className="px-3 py-2 text-right">{Number(r.credit) > 0 ? formatCurrency(r.credit, currency) : '-'}</td>
-                    <td className="px-3 py-2 text-right font-semibold">
-                      {formatCurrency(r.balance, currency)} {r.balanceType}
-                    </td>
-                  </tr>
-                ))}
-                {ledgerQ.data.rows.length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="px-3 py-6 text-center text-ink-secondary">
-                      No transactions in selected date window.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+          <DataTable
+            bare
+            columns={columns}
+            data={ledgerQ.data.rows}
+            rowKey={(r) => `${r.type}-${r.voucherNumber}-${r.date}-${r.balance}`}
+            emptyTitle="No entries between these dates"
+            emptyMessage="Choose an earlier first date to see older ones."
+          />
+        </Sheet>
       ) : (
         <Card className="p-8 text-center text-sm text-ink-secondary">
-          Select a Customer or Supplier above to view their statement.
+          {ledgerQ.isError
+            ? apiErrorMessage(ledgerQ.error)
+            : canFetch
+              ? 'Opening the account'
+              : `Choose a ${partyType} above to see their account.`}
         </Card>
       )}
     </div>
@@ -221,51 +269,70 @@ export function PartyLedgersPage() {
 // 2. BANK ACCOUNTS & RECONCILIATION
 // ---------------------------------------------------------------------------
 
+interface BankEntry {
+  transaction_type: 'payment' | 'expense' | 'journal';
+  transaction_id: string;
+  reference_number: string;
+  tx_date: string;
+  debit_in: string;
+  credit_out: string;
+  mode: string;
+  description: string;
+  reconciled_at: string | null;
+}
+
 export function BankAccountsPage() {
   const { activeOrg, hasPermission } = useAuth();
+  const { showToast } = useToast();
   const qc = useQueryClient();
   const currency = activeOrg?.currency || 'INR';
 
   const [selectedId, setSelectedId] = useState<string>('');
-  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState<'new' | 'edit' | 'move' | 'close' | null>(null);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState('');
+  const [onlyOpen, setOnlyOpen] = useState(false);
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [onStatement, setOnStatement] = useState('');
 
   const accountsQ = useQuery({
     queryKey: ['bank-accounts', activeOrg?.organizationId],
     queryFn: () =>
-      apiClient.get<{
-        items: Array<{
-          id: string;
-          accountName: string;
-          accountType: string;
-          bankName: string | null;
-          accountNumber: string | null;
-          ifscCode: string | null;
-          openingBalance: string;
-          currentBalance: string;
-          isDefault: boolean;
-        }>;
-      }>('/books/bank-accounts'),
+      apiClient.get<{ items: EditableAccount[] }>('/books/bank-accounts'),
   });
 
   const activeId = selectedId || accountsQ.data?.items[0]?.id || '';
 
   const txQ = useQuery({
-    queryKey: ['bank-tx', activeId],
-    queryFn: () =>
-      apiClient.get<{
-        transactions: Array<{
-          transaction_type: 'payment' | 'expense' | 'journal';
-          transaction_id: string;
-          reference_number: string;
-          tx_date: string;
-          debit_in: string;
-          credit_out: string;
-          mode: string;
-          description: string;
-          reconciled_at: string | null;
-        }>;
-      }>(`/books/bank-accounts/${activeId}/transactions`),
+    queryKey: ['bank-tx', activeId, page, search, onlyOpen, fromDate, toDate],
+    queryFn: () => {
+      const p = new URLSearchParams({ page: String(page), limit: '25', onlyOpen: String(onlyOpen) });
+      if (search) p.set('search', search);
+      if (fromDate) p.set('fromDate', fromDate);
+      if (toDate) p.set('toDate', toDate);
+      return apiClient.get<{
+        account: { tickedBalance: string };
+        transactions: BankEntry[];
+        pagination: PaginationMeta;
+      }>(`/books/bank-accounts/${activeId}/transactions?${p.toString()}`);
+    },
     enabled: Boolean(activeId),
+    placeholderData: keepPreviousData,
+  });
+
+  const closeMutation = useMutation({
+    mutationFn: () => apiClient.delete(`/books/bank-accounts/${activeId}`),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      showToast('success', 'Account closed');
+      setSelectedId('');
+      setForm(null);
+    },
+    onError: (e) => {
+      setForm(null);
+      showToast('error', 'The account was not closed', apiErrorMessage(e));
+    },
   });
 
   const reconcileMutation = useMutation({
@@ -276,112 +343,226 @@ export function BankAccountsPage() {
         transactionId: tx.id,
         reconciled: tx.reconciled,
       }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['bank-tx', activeId] }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['bank-tx'] }),
+    onError: (e) => showToast('error', 'The tick was not saved', apiErrorMessage(e)),
   });
+
+  const accounts = accountsQ.data?.items ?? [];
+  const active = accounts.find((b) => b.id === activeId);
+  const canTick = hasPermission('bank_accounts:edit');
+  const ticked = txQ.data?.account.tickedBalance ?? '0';
+  const difference = Number(onStatement || 0) - Number(ticked);
+
+  const columns: ColumnDef<BankEntry>[] = [
+    {
+      key: 'description',
+      header: 'Entry',
+      render: (t) => (
+        <>
+          <span className="font-semibold whitespace-normal">{t.description}</span>
+          <span className="block text-ink-secondary">{t.reference_number}</span>
+        </>
+      ),
+    },
+    { key: 'tx_date', header: 'Date', render: (t) => formatDate(t.tx_date) },
+    {
+      key: 'debit_in',
+      header: 'Money in',
+      align: 'right',
+      render: (t) => (Number(t.debit_in) > 0 ? formatCurrency(t.debit_in, currency) : '-'),
+    },
+    {
+      key: 'credit_out',
+      header: 'Money out',
+      align: 'right',
+      render: (t) => (Number(t.credit_out) > 0 ? formatCurrency(t.credit_out, currency) : '-'),
+    },
+    {
+      key: 'reconciled_at',
+      header: 'On the statement',
+      align: 'center',
+      render: (t) => (
+        <input
+          type="checkbox"
+          className="h-5 w-5 align-middle"
+          aria-label={`${t.reference_number} is on the bank statement`}
+          checked={Boolean(t.reconciled_at)}
+          disabled={!canTick || (reconcileMutation.isPending && reconcileMutation.variables?.id === t.transaction_id)}
+          onChange={(e) =>
+            reconcileMutation.mutate({
+              type: t.transaction_type,
+              id: t.transaction_id,
+              reconciled: e.target.checked,
+            })
+          }
+        />
+      ),
+    },
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Bank Accounts"
-        subtitle="Manage bank, cash, and UPI accounts with linked transactions and 1-click reconciliation"
+        title="Bank accounts"
+        subtitle="Your bank, cash and UPI accounts. Tick each entry you can also see on the bank statement."
         actions={
-          hasPermission('bank_accounts:create') && (
-            <Button onClick={() => setModalOpen(true)}>
-              <Plus className="h-4 w-4" />
-              Add Bank / Cash Account
-            </Button>
-          )
+          <div className="flex flex-wrap gap-2">
+            {canTick && accounts.length > 0 && (
+              <Button variant="secondary" onClick={() => setForm('move')}>
+                <ArrowRightLeft className="h-4 w-4" strokeWidth={1.75} />
+                Move money
+              </Button>
+            )}
+            {hasPermission('bank_accounts:create') && (
+              <Button onClick={() => setForm('new')}>
+                <Plus className="h-4 w-4" />
+                New account
+              </Button>
+            )}
+          </div>
         }
       />
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        {(accountsQ.data?.items ?? []).map((b) => (
+      {accountsQ.isError && <p className="text-sm text-status-errorText">{apiErrorMessage(accountsQ.error)}</p>}
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        {accounts.map((b) => (
           <button
             key={b.id}
             type="button"
-            onClick={() => setSelectedId(b.id)}
-            className={`text-left p-4 rounded-lg border transition-colors ${
-              activeId === b.id
-                ? 'border-brand bg-surface ring-1 ring-brand'
-                : 'border-line bg-surface hover:bg-surface-subtle'
+            aria-pressed={activeId === b.id}
+            onClick={() => {
+              setSelectedId(b.id);
+              setPage(1);
+              setOnStatement('');
+            }}
+            className={`text-left p-4 rounded-md border bg-surface transition-colors ${
+              activeId === b.id ? 'border-brand ring-1 ring-brand' : 'border-line hover:border-line-strong'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-sm text-ink flex items-center gap-1.5">
-                <Landmark className="h-4 w-4 text-brand" />
-                {b.accountName}
-              </span>
-              <Badge variant="neutral">{b.accountType.toUpperCase()}</Badge>
-            </div>
-            <div className="text-xl font-bold text-ink mt-2">{formatCurrency(b.currentBalance, currency)}</div>
-            <div className="text-xs text-ink-secondary mt-1">
-              {b.bankName ? `${b.bankName} · ${b.accountNumber || ''}` : 'Opening: ' + formatCurrency(b.openingBalance, currency)}
-            </div>
+            <span className="block text-sm font-semibold text-ink">{b.accountName}</span>
+            <span className="block text-sm text-ink-secondary">
+              {[b.bankName || codeLabel(b.accountType), b.accountNumber, b.isDefault && 'main account']
+                .filter(Boolean)
+                .join(', ')}
+            </span>
+            <span className="block mt-2 text-xl font-semibold text-ink">
+              {formatCurrency(b.currentBalance, currency)}
+            </span>
           </button>
         ))}
       </div>
 
-      <Card className="overflow-x-auto">
-        <div className="px-4 py-3 border-b border-line font-semibold text-sm text-ink">
-          Linked Register &amp; Reconciliation
-        </div>
-        <table className="w-full text-sm">
-          <thead className="bg-surface-subtle border-b border-line text-left">
-            <tr>
-              <th className="px-4 py-2.5 font-medium">Date</th>
-              <th className="px-4 py-2.5 font-medium">Reference #</th>
-              <th className="px-4 py-2.5 font-medium">Description</th>
-              <th className="px-4 py-2.5 font-medium text-right">Deposit (+)</th>
-              <th className="px-4 py-2.5 font-medium text-right">Withdrawal (-)</th>
-              <th className="px-4 py-2.5 font-medium text-right">Reconcile</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {(txQ.data?.transactions ?? []).map((t) => {
-              const isRec = Boolean(t.reconciled_at);
-              return (
-                <tr key={`${t.transaction_type}-${t.transaction_id}`}>
-                  <td className="px-4 py-2.5">{formatDate(t.tx_date)}</td>
-                  <td className="px-4 py-2.5 font-medium">{t.reference_number}</td>
-                  <td className="px-4 py-2.5">{t.description}</td>
-                  <td className="px-4 py-2.5 text-right text-emerald-600 dark:text-emerald-400">
-                    {Number(t.debit_in) > 0 ? formatCurrency(t.debit_in, currency) : '-'}
-                  </td>
-                  <td className="px-4 py-2.5 text-right text-red-600 dark:text-red-400">
-                    {Number(t.credit_out) > 0 ? formatCurrency(t.credit_out, currency) : '-'}
-                  </td>
-                  <td className="px-4 py-2.5 text-right">
-                    <Button
-                      size="sm"
-                      disabled={!hasPermission('bank_accounts:edit')}
-                      variant={isRec ? 'secondary' : 'primary'}
-                      onClick={() =>
-                        reconcileMutation.mutate({
-                          type: t.transaction_type,
-                          id: t.transaction_id,
-                          reconciled: !isRec,
-                        })
-                      }
-                    >
-                      {isRec && <Check className="h-3.5 w-3.5" />}
-                      {isRec ? 'Reconciled' : 'Mark Reconciled'}
-                    </Button>
-                  </td>
-                </tr>
-              );
-            })}
-            {(txQ.data?.transactions ?? []).length === 0 && (
-              <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-ink-secondary">
-                  No linked bank/cash transactions found for this account.
-                </td>
-              </tr>
+      {active && (
+        <Sheet
+          title={`Entries in ${active.accountName}`}
+          action={
+            canTick && (
+              <div className="flex gap-1">
+                <Button size="sm" variant="ghost" onClick={() => setForm('edit')}>
+                  Edit account
+                </Button>
+                {accounts.length > 1 && (
+                  <Button size="sm" variant="ghost" onClick={() => setForm('close')}>
+                    Close account
+                  </Button>
+                )}
+              </div>
+            )
+          }
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-b border-line p-4">
+            <Input
+              label="Balance on the bank statement"
+              type="number"
+              step="0.01"
+              value={onStatement}
+              onChange={(e) => setOnStatement(e.target.value)}
+            />
+            <div className="text-sm">
+              <p className="text-ink-secondary">Balance of the ticked entries</p>
+              <p className="mt-2 text-lg font-semibold">{formatCurrency(ticked, currency)}</p>
+            </div>
+            {onStatement !== '' && (
+              <div className="text-sm">
+                <p className="text-ink-secondary">Difference</p>
+                <p
+                  className={`mt-2 text-lg font-semibold ${
+                    Math.abs(difference) < 0.005 ? 'text-status-successText' : 'text-status-errorText'
+                  }`}
+                >
+                  {Math.abs(difference) < 0.005 ? 'None, it fits' : formatCurrency(Math.abs(difference), currency)}
+                </p>
+              </div>
             )}
-          </tbody>
-        </table>
-      </Card>
+          </div>
+          <DataTable
+            bare
+            columns={columns}
+            data={txQ.data?.transactions ?? []}
+            rowKey={(t) => `${t.transaction_type}-${t.transaction_id}`}
+            isLoading={txQ.isLoading}
+            error={txQ.isError ? apiErrorMessage(txQ.error) : null}
+            emptyTitle={onlyOpen ? 'Everything is ticked' : 'No entries here'}
+            emptyMessage="Payments, expenses and money you move show up here."
+            search={search}
+            onSearchChange={(v) => {
+              setSearch(v);
+              setPage(1);
+            }}
+            searchPlaceholder="Search entry or name"
+            pagination={txQ.data?.pagination}
+            onPageChange={setPage}
+            filters={
+              <div className="flex flex-wrap items-center gap-3">
+                <DateRange
+                  canBeEmpty
+                  from={fromDate}
+                  to={toDate}
+                  onChange={(from, to) => {
+                    setFromDate(from);
+                    setToDate(to);
+                    setPage(1);
+                  }}
+                />
+                <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyOpen}
+                    onChange={(e) => {
+                      setOnlyOpen(e.target.checked);
+                      setPage(1);
+                    }}
+                  />
+                  Only not ticked
+                </label>
+              </div>
+            }
+          />
+        </Sheet>
+      )}
 
-      <QuickAddBankAccountDrawer open={modalOpen} onClose={() => setModalOpen(false)} />
+      <MoveMoneyForm
+        open={form === 'move'}
+        onClose={() => setForm(null)}
+        accounts={accounts}
+        fromId={activeId}
+        currency={currency}
+      />
+      <ConfirmDialog
+        open={form === 'close'}
+        onClose={() => setForm(null)}
+        onConfirm={() => closeMutation.mutate()}
+        title={`Close ${active?.accountName ?? 'this account'}?`}
+        message="It can no longer be chosen for payments. Its old entries stay in the books. The balance must be 0, so move the money first."
+        confirmLabel="Close account"
+        isLoading={closeMutation.isPending}
+      />
+      <QuickAddBankAccountModal
+        open={form === 'new' || form === 'edit'}
+        onClose={() => setForm(null)}
+        account={form === 'edit' ? active : undefined}
+      />
     </div>
   );
 }
@@ -390,115 +571,256 @@ export function BankAccountsPage() {
 // 3. ACCOUNT DIRECTORY (CHART OF ACCOUNTS)
 // ---------------------------------------------------------------------------
 
+const ACCOUNT_GROUPS = {
+  assets: 'Assets',
+  liabilities: 'Liabilities',
+  income: 'Income',
+  expenses: 'Expenses',
+  equity: 'Capital',
+};
+
+interface AccountHead {
+  id: string;
+  code: string;
+  name: string;
+  accountGroup: keyof typeof ACCOUNT_GROUPS;
+  subGroup: string | null;
+  normalBalance: string;
+  isSystem: boolean;
+}
+
 export function AccountDirectoryPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
 
+  const canChange = hasPermission('books:create');
   const [modalOpen, setModalOpen] = useState(false);
+  const [renaming, setRenaming] = useState<AccountHead | null>(null);
+  const [newName, setNewName] = useState('');
+  const [deleting, setDeleting] = useState<AccountHead | null>(null);
+  const [opening, setOpening] = useState('');
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
-  const [accountGroup, setAccountGroup] = useState<'assets' | 'liabilities' | 'income' | 'expenses' | 'equity'>('expenses');
+  const [accountGroup, setAccountGroup] = useState<AccountHead['accountGroup']>('expenses');
   const [subGroup, setSubGroup] = useState('');
 
   const accountsQ = useQuery({
     queryKey: ['coa-accounts', activeOrg?.organizationId],
     queryFn: () =>
-      apiClient.get<{
-        items: Array<{
-          id: string;
-          code: string;
-          name: string;
-          accountGroup: string;
-          subGroup: string | null;
-          normalBalance: string;
-          isSystem: boolean;
-        }>;
-      }>('/books/accounts'),
+      apiClient.get<{ items: AccountHead[] }>('/books/accounts'),
   });
 
   const createMutation = useMutation({
-    mutationFn: () => apiClient.post('/books/accounts', { code, name, accountGroup, subGroup }),
+    mutationFn: () => apiClient.post('/books/accounts', { code, name, accountGroup, subGroup, openingBalance: Number(opening || 0) }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['coa-accounts'] });
-      showToast('success', 'Sub-account added');
+      void qc.invalidateQueries();
+      showToast('success', 'Account head saved');
       setModalOpen(false);
       setCode('');
       setName('');
+      setSubGroup('');
+      setOpening('');
     },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'The account head was not saved', apiErrorMessage(e)),
   });
+
+  const renameMutation = useMutation({
+    mutationFn: () => apiClient.put(`/books/accounts/${renaming?.id}`, { name: newName }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      showToast('success', 'Name changed');
+      setRenaming(null);
+    },
+    onError: (e) => showToast('error', 'The name was not changed', apiErrorMessage(e)),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: () => apiClient.delete(`/books/accounts/${deleting?.id}`),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      showToast('success', 'Account head deleted');
+      setDeleting(null);
+    },
+    onError: (e) => {
+      setDeleting(null);
+      showToast('error', 'The account head was not deleted', apiErrorMessage(e));
+    },
+  });
+
+  const columns: ColumnDef<AccountHead>[] = [
+    {
+      key: 'name',
+      header: 'Account head',
+      render: (a) => (
+        <>
+          <span className="font-semibold">{a.name}</span>
+          <span className="block text-ink-secondary">{a.code}</span>
+        </>
+      ),
+    },
+    { key: 'accountGroup', header: 'Group', render: (a) => ACCOUNT_GROUPS[a.accountGroup] },
+    { key: 'subGroup', header: 'Under', render: (a) => a.subGroup || '-' },
+    { key: 'normalBalance', header: 'Usual side', render: (a) => codeLabel(a.normalBalance) },
+    { key: 'isSystem', header: 'Added by', render: (a) => (a.isSystem ? 'LedgerFlow' : 'Your business') },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (a) =>
+        canChange &&
+        !a.isSystem && (
+          <RowActions>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setNewName(a.name);
+                setRenaming(a);
+              }}
+            >
+              Rename
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setDeleting(a)}>
+              Delete
+            </Button>
+          </RowActions>
+        ),
+    },
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Account Directory"
-        subtitle="Pre-seeded Indian Chart of Accounts (Assets, Liabilities, Income, Expenses, Equity) + custom sub-accounts"
+        title="Account heads"
+        subtitle="The heads your books are kept under. The usual Indian ones are already here; add your own if you need to."
         actions={
-          hasPermission('books:create') && (
+          canChange && (
             <Button onClick={() => setModalOpen(true)}>
               <Plus className="h-4 w-4" />
-              Add Sub-Account
+              New account head
             </Button>
           )
         }
       />
 
-      <Card className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="bg-surface-subtle border-b border-line text-left">
-            <tr>
-              <th className="px-4 py-3 font-medium">Code</th>
-              <th className="px-4 py-3 font-medium">Account Name</th>
-              <th className="px-4 py-3 font-medium">Group</th>
-              <th className="px-4 py-3 font-medium">Sub-Group</th>
-              <th className="px-4 py-3 font-medium">Normal Balance</th>
-              <th className="px-4 py-3 font-medium">Origin</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-line">
-            {(accountsQ.data?.items ?? []).map((a) => (
-              <tr key={a.id}>
-                <td className="px-4 py-3 font-mono font-semibold">{a.code}</td>
-                <td className="px-4 py-3 font-medium text-ink">{a.name}</td>
-                <td className="px-4 py-3 uppercase text-xs font-semibold">{a.accountGroup}</td>
-                <td className="px-4 py-3 text-ink-secondary">{a.subGroup || '-'}</td>
-                <td className="px-4 py-3 uppercase text-xs">{a.normalBalance}</td>
-                <td className="px-4 py-3">
-                  <Badge variant={a.isSystem ? 'neutral' : 'info'}>{a.isSystem ? 'Standard' : 'Custom'}</Badge>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </Card>
+      <DataTable
+        columns={columns}
+        data={accountsQ.data?.items ?? []}
+        rowKey={(a) => a.id}
+        isLoading={accountsQ.isLoading}
+        error={accountsQ.isError ? apiErrorMessage(accountsQ.error) : null}
+      />
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Create Custom Sub-Account">
-        <div className="space-y-3">
-          <div className="grid grid-cols-3 gap-3">
-            <Input label="Code" placeholder="5210" value={code} onChange={(e) => setCode(e.target.value)} />
-            <div className="col-span-2">
-              <Input label="Account Name" placeholder="Warehouse Electricity" value={name} onChange={(e) => setName(e.target.value)} />
-            </div>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <Select label="Account Group" value={accountGroup} onChange={(e) => setAccountGroup(e.target.value as typeof accountGroup)}>
-              <option value="assets">Assets</option>
-              <option value="liabilities">Liabilities</option>
-              <option value="income">Income</option>
-              <option value="expenses">Expenses</option>
-              <option value="equity">Equity</option>
+      <Slip
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title="New account head"
+        hint="A name your books keep amounts under."
+        facts={[
+          { label: 'Name', value: name },
+          { label: 'Code', value: code },
+          { label: 'Group', value: ACCOUNT_GROUPS[accountGroup] },
+        ]}
+      >
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            createMutation.mutate();
+          }}
+        >
+          <Input
+            label="Name"
+            required
+            placeholder="Godown electricity"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Code"
+              required
+              placeholder="5210"
+              description="Any number that is not used yet"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+            />
+            <Select
+              label="Group"
+              searchable={false}
+              value={accountGroup}
+              onChange={(e) => setAccountGroup(e.target.value as AccountHead['accountGroup'])}
+            >
+              {Object.entries(ACCOUNT_GROUPS).map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
             </Select>
-            <Input label="Sub-Group" placeholder="Utilities" value={subGroup} onChange={(e) => setSubGroup(e.target.value)} />
           </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-            <Button disabled={!code || !name} isLoading={createMutation.isPending} onClick={() => createMutation.mutate()}>
-              Save Account
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Under (optional)"
+              placeholder="Indirect expenses"
+              value={subGroup}
+              onChange={(e) => setSubGroup(e.target.value)}
+            />
+            {['assets', 'liabilities', 'equity'].includes(accountGroup) && (
+              <Input
+                label="Opening balance (optional)"
+                type="number"
+                step="0.01"
+                value={opening}
+                onChange={(e) => setOpening(e.target.value)}
+              />
+            )}
+          </div>
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" isLoading={createMutation.isPending}>
+              Save account head
+            </Button>
+          </SlipFooter>
+        </form>
+      </Slip>
+
+      <Modal open={Boolean(renaming)} onClose={() => setRenaming(null)} title={`Rename ${renaming?.name ?? ''}`}>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            renameMutation.mutate();
+          }}
+        >
+          <Input
+            label="New name"
+            required
+            minLength={2}
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" onClick={() => setRenaming(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" isLoading={renameMutation.isPending}>
+              Save name
             </Button>
           </div>
-        </div>
+        </form>
       </Modal>
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onClose={() => setDeleting(null)}
+        onConfirm={() => deleteMutation.mutate()}
+        title={`Delete ${deleting?.name ?? 'this head'}?`}
+        message="Only a head without entries can be deleted."
+        confirmLabel="Delete"
+        isLoading={deleteMutation.isPending}
+      />
     </div>
   );
 }
@@ -506,6 +828,33 @@ export function AccountDirectoryPage() {
 // ---------------------------------------------------------------------------
 // 4. JOURNAL VOUCHERS (DOUBLE-ENTRY)
 // ---------------------------------------------------------------------------
+
+interface JournalVoucher {
+  id: string;
+  voucherNumber: string;
+  voucherDate: string;
+  narration: string;
+  totalDebit: string;
+  totalCredit: string;
+  lines: Array<{
+    id: string;
+    accountCode: string;
+    accountName: string;
+    partyName: string | null;
+    debitAmount: string;
+    creditAmount: string;
+  }>;
+}
+
+const EMPTY_JOURNAL_LINE = { accountId: '', partyId: '', debitAmount: '', creditAmount: '' };
+
+/** These heads need to know whose money it is, or which account. */
+const OWNERS: Record<string, { label: string; field: 'customerId' | 'supplierId' | 'bankAccountId' }> = {
+  '1100': { label: 'Customer', field: 'customerId' },
+  '2000': { label: 'Supplier', field: 'supplierId' },
+  '1001': { label: 'Cash account', field: 'bankAccountId' },
+  '1010': { label: 'Bank or UPI account', field: 'bankAccountId' },
+};
 
 export function JournalVouchersPage() {
   const { activeOrg, hasPermission } = useAuth();
@@ -516,31 +865,69 @@ export function JournalVouchersPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [voucherDate, setVoucherDate] = useState(todayIso());
   const [narration, setNarration] = useState('');
-  const [lines, setLines] = useState([
-    { accountId: '', debitAmount: '0', creditAmount: '0', description: '' },
-    { accountId: '', debitAmount: '0', creditAmount: '0', description: '' },
-  ]);
+  const [lines, setLines] = useState([EMPTY_JOURNAL_LINE, EMPTY_JOURNAL_LINE]);
+
+  const [deleting, setDeleting] = useState<JournalVoucher | null>(null);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
 
   const jvQ = useQuery({
-    queryKey: ['journal-vouchers', activeOrg?.organizationId],
-    queryFn: () =>
-      apiClient.get<{
-        items: Array<{
-          id: string;
-          voucherNumber: string;
-          voucherDate: string;
-          narration: string;
-          totalDebit: string;
-          totalCredit: string;
-          lines: Array<{ id: string; accountCode: string; accountName: string; debitAmount: string; creditAmount: string }>;
-        }>;
-      }>('/books/journals'),
+    queryKey: ['journal-vouchers', activeOrg?.organizationId, page, search, fromDate, toDate],
+    queryFn: () => {
+      const p = new URLSearchParams({ page: String(page), limit: '20' });
+      if (search) p.set('search', search);
+      if (fromDate) p.set('fromDate', fromDate);
+      if (toDate) p.set('toDate', toDate);
+      return apiClient.get<{ items: JournalVoucher[]; pagination: PaginationMeta }>(`/books/journals?${p.toString()}`);
+    },
   });
 
   const coaQ = useQuery({
     queryKey: ['coa-jv', activeOrg?.organizationId],
     queryFn: () => apiClient.get<{ items: Array<{ id: string; code: string; name: string }> }>('/books/accounts'),
     enabled: modalOpen,
+  });
+  const ownerOf = (accountId: string) => OWNERS[(coaQ.data?.items ?? []).find((a) => a.id === accountId)?.code ?? ''];
+  const needs = (field: string) => modalOpen && lines.some((l) => ownerOf(l.accountId)?.field === field);
+
+  const customersQ = useQuery({
+    queryKey: ['jv-customers', activeOrg?.organizationId],
+    queryFn: () => apiClient.getAll<Customer>('/customers'),
+    enabled: needs('customerId'),
+  });
+  const suppliersQ = useQuery({
+    queryKey: ['jv-suppliers', activeOrg?.organizationId],
+    queryFn: () => apiClient.getAll<Supplier>('/suppliers'),
+    enabled: needs('supplierId'),
+  });
+  const banksQ = useQuery({
+    queryKey: ['jv-banks', activeOrg?.organizationId],
+    queryFn: () =>
+      apiClient.get<{ items: Array<{ id: string; accountName: string; accountType: string }> }>('/books/bank-accounts'),
+    enabled: needs('bankAccountId'),
+  });
+  const ownersFor = (accountId: string): Array<{ id: string; name: string }> => {
+    const owner = ownerOf(accountId);
+    if (owner?.field === 'customerId') return customersQ.data?.items ?? [];
+    if (owner?.field === 'supplierId') return suppliersQ.data?.items ?? [];
+    return (banksQ.data?.items ?? [])
+      .filter((b) => (b.accountType === 'cash') === (owner?.label === 'Cash account'))
+      .map((b) => ({ id: b.id, name: b.accountName }));
+  };
+
+  const deleteMutation = useMutation({
+    mutationFn: () => apiClient.post('/trash/delete', { entityType: 'journal_voucher', entityId: deleting?.id }),
+    onSuccess: () => {
+      void qc.invalidateQueries();
+      showToast('success', 'Journal voucher deleted');
+      setDeleting(null);
+    },
+    onError: (e) => {
+      setDeleting(null);
+      showToast('error', 'The voucher was not deleted', apiErrorMessage(e));
+    },
   });
 
   const totals = useMemo(() => {
@@ -558,161 +945,275 @@ export function JournalVouchersPage() {
           accountId: l.accountId,
           debitAmount: Number(l.debitAmount || 0),
           creditAmount: Number(l.creditAmount || 0),
-          description: l.description || undefined,
+          ...(l.partyId && { [ownerOf(l.accountId).field]: l.partyId }),
         })),
       }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['journal-vouchers'] });
-      showToast('success', 'Journal voucher posted');
+      // A voucher changes balances, ledgers and statements.
+      void qc.invalidateQueries();
+      showToast('success', 'Journal voucher saved');
       setModalOpen(false);
+      setNarration('');
+      setLines([EMPTY_JOURNAL_LINE, EMPTY_JOURNAL_LINE]);
     },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
+    onError: (e) => showToast('error', 'The voucher was not saved', apiErrorMessage(e)),
   });
+
+  const updateLine = (idx: number, patch: Partial<typeof EMPTY_JOURNAL_LINE>) =>
+    setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
+
+  const columns: ColumnDef<JournalVoucher>[] = [
+    {
+      key: 'narration',
+      header: 'What for',
+      render: (jv) => (
+        <>
+          <span className="font-semibold whitespace-normal">{jv.narration}</span>
+          <span className="block text-ink-secondary">{jv.voucherNumber}</span>
+        </>
+      ),
+    },
+    { key: 'voucherDate', header: 'Date', render: (jv) => formatDate(jv.voucherDate) },
+    {
+      key: 'lines',
+      header: 'Accounts',
+      render: (jv) => (
+        <ul className="space-y-0.5 whitespace-normal">
+          {jv.lines.map((l) => (
+            <li key={l.id}>
+              {Number(l.debitAmount) > 0
+                ? `Debit ${l.accountName}${l.partyName ? ` (${l.partyName})` : ''}, ${formatCurrency(l.debitAmount, currency)}`
+                : `Credit ${l.accountName}${l.partyName ? ` (${l.partyName})` : ''}, ${formatCurrency(l.creditAmount, currency)}`}
+            </li>
+          ))}
+        </ul>
+      ),
+    },
+    {
+      key: 'totalDebit',
+      header: 'Total',
+      align: 'right',
+      render: (jv) => <span className="font-semibold">{formatCurrency(jv.totalDebit, currency)}</span>,
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (jv) =>
+        hasPermission('books:create') && (
+          <RowActions>
+            <Button size="sm" variant="ghost" onClick={() => setDeleting(jv)}>
+              Delete
+            </Button>
+          </RowActions>
+        ),
+    },
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Journal Vouchers"
-        subtitle="Double-entry accounting vouchers enforcing Total Debit === Total Credit"
+        title="Journal vouchers"
+        subtitle="Entries made directly in the books. Debit and credit must come to the same total."
         actions={
           hasPermission('books:create') && (
             <Button onClick={() => setModalOpen(true)}>
               <Plus className="h-4 w-4" />
-              New Journal Voucher
+              New journal voucher
             </Button>
           )
         }
       />
 
-      <Card className="divide-y divide-line">
-        {(jvQ.data?.items ?? []).map((jv) => (
-          <div key={jv.id} className="p-4 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-semibold text-sm text-ink">
-                {jv.voucherNumber} · {formatDate(jv.voucherDate)}
-              </div>
-              <div className="text-sm font-semibold text-brand">
-                {formatCurrency(jv.totalDebit, currency)} Dr / Cr
-              </div>
-            </div>
-            <p className="text-xs text-ink-secondary">{jv.narration}</p>
-            <div className="text-xs bg-surface-subtle rounded border border-line p-2 space-y-1">
-              {jv.lines.map((l) => (
-                <div key={l.id} className="flex justify-between">
-                  <span>{l.accountCode} · {l.accountName}</span>
-                  <span className="font-mono">
-                    {Number(l.debitAmount) > 0 ? `Dr ${formatCurrency(l.debitAmount, currency)}` : `Cr ${formatCurrency(l.creditAmount, currency)}`}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        ))}
-        {(jvQ.data?.items ?? []).length === 0 && (
-          <div className="p-8 text-center text-sm text-ink-secondary">
-            No journal vouchers posted yet.
-          </div>
-        )}
-      </Card>
+      <DataTable
+        columns={columns}
+        data={jvQ.data?.items ?? []}
+        rowKey={(jv) => jv.id}
+        isLoading={jvQ.isLoading}
+        error={jvQ.isError ? apiErrorMessage(jvQ.error) : null}
+        search={search}
+        onSearchChange={(v) => {
+          setSearch(v);
+          setPage(1);
+        }}
+        searchPlaceholder="Search voucher or what for"
+        pagination={jvQ.data?.pagination}
+        onPageChange={setPage}
+        filters={
+          <DateRange
+            canBeEmpty
+            from={fromDate}
+            to={toDate}
+            onChange={(from, to) => {
+              setFromDate(from);
+              setToDate(to);
+              setPage(1);
+            }}
+          />
+        }
+        emptyTitle={search || fromDate || toDate ? 'No journal vouchers here' : 'No journal vouchers yet'}
+        emptyMessage="Bills, payments and expenses are entered for you. Use a voucher only for the rest, such as depreciation."
+      />
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Post Double-Entry Journal Voucher" maxWidth="max-w-2xl">
-        <div className="space-y-3">
+      <Slip
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title="New journal voucher"
+        hint="Debit and credit must come to the same amount."
+        width="wide"
+        facts={[
+          { label: 'Date', value: formatDate(voucherDate) },
+          { label: 'What it is for', value: narration },
+          { label: 'Debit', value: formatCurrency(totals.dr, currency) },
+          { label: 'Credit', value: formatCurrency(totals.cr, currency) },
+        ]}
+      >
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            createMutation.mutate();
+          }}
+        >
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <Input label="Voucher Date" type="date" value={voucherDate} onChange={(e) => setVoucherDate(e.target.value)} />
+            <Input
+              label="Date"
+              type="date"
+              required
+              max={todayIso()}
+              value={voucherDate}
+              onChange={(e) => setVoucherDate(e.target.value)}
+            />
             <div className="sm:col-span-2">
-              <Input label="Narration" value={narration} onChange={(e) => setNarration(e.target.value)} placeholder="Monthly depreciation / Accrual adjustment" />
+              <Input
+                label="What is it for?"
+                required
+                placeholder="Depreciation for March"
+                value={narration}
+                onChange={(e) => setNarration(e.target.value)}
+              />
             </div>
           </div>
 
-          <div className="space-y-2 border-t border-line pt-3">
+          <Lines
+            title="Accounts"
+            addLabel="Add another account"
+            onAdd={() => setLines((p) => [...p, EMPTY_JOURNAL_LINE])}
+          >
             {lines.map((l, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-end">
-                <div className="col-span-6">
+              <Line
+                key={idx}
+                number={idx + 1}
+                onRemove={lines.length > 2 ? () => setLines((p) => p.filter((_, i) => i !== idx)) : undefined}
+              >
+                <LineField size="wide">
                   <Select
-                    label={idx === 0 ? 'Account' : undefined}
+                    label="Account"
                     value={l.accountId}
-                    onChange={(e) =>
-                      setLines((prev) => prev.map((r, i) => (i === idx ? { ...r, accountId: e.target.value } : r)))
-                    }
+                    onChange={(e) => updateLine(idx, { accountId: e.target.value, partyId: '' })}
                   >
-                    <option value="">Select Account...</option>
+                    <option value="">Choose an account</option>
                     {(coaQ.data?.items ?? []).map((a) => (
-                      <option key={a.id} value={a.id}>{a.code} · {a.name}</option>
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({a.code})
+                      </option>
                     ))}
                   </Select>
-                </div>
-                <div className="col-span-2">
+                  {ownerOf(l.accountId) && (
+                    <div className="mt-3">
+                      <Select
+                        label={ownerOf(l.accountId).label}
+                        required={ownerOf(l.accountId).field !== 'bankAccountId'}
+                        value={l.partyId}
+                        onChange={(e) => updateLine(idx, { partyId: e.target.value })}
+                      >
+                        <option value="">
+                          {ownerOf(l.accountId).field === 'bankAccountId' ? 'The main one' : 'Choose'}
+                        </option>
+                        {ownersFor(l.accountId).map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                  )}
+                </LineField>
+                <LineField size="money">
                   <Input
-                    label={idx === 0 ? 'Debit' : undefined}
+                    label="Debit"
                     type="number"
                     min="0"
                     step="0.01"
                     value={l.debitAmount}
                     onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, debitAmount: e.target.value, creditAmount: Number(e.target.value) > 0 ? '0' : r.creditAmount } : r)),
-                      )
+                      updateLine(idx, {
+                        debitAmount: e.target.value,
+                        ...(Number(e.target.value) > 0 && { creditAmount: '' }),
+                      })
                     }
                   />
-                </div>
-                <div className="col-span-3">
+                </LineField>
+                <LineField size="money">
                   <Input
-                    label={idx === 0 ? 'Credit' : undefined}
+                    label="Credit"
                     type="number"
                     min="0"
                     step="0.01"
                     value={l.creditAmount}
                     onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, creditAmount: e.target.value, debitAmount: Number(e.target.value) > 0 ? '0' : r.debitAmount } : r)),
-                      )
+                      updateLine(idx, {
+                        creditAmount: e.target.value,
+                        ...(Number(e.target.value) > 0 && { debitAmount: '' }),
+                      })
                     }
                   />
-                </div>
-                <div className="col-span-1">
-                  {lines.length > 2 && (
-                    <button
-                      type="button"
-                      onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-2 text-ink-muted hover:text-red-600"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  )}
-                </div>
-              </div>
+                </LineField>
+              </Line>
             ))}
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setLines((p) => [...p, { accountId: '', debitAmount: '0', creditAmount: '0', description: '' }])}
-            >
-              + Add Line
-            </Button>
-          </div>
+          </Lines>
 
-          <div className="flex items-center justify-between pt-3 border-t border-line text-sm">
-            <div>
-              Debit: <strong>{formatCurrency(totals.dr, currency)}</strong> · Credit: <strong>{formatCurrency(totals.cr, currency)}</strong>{' '}
-              {totals.balanced ? (
-                <Badge variant="success">Balanced</Badge>
-              ) : (
-                <Badge variant="danger">Must Balance</Badge>
-              )}
-            </div>
-            <div className="flex gap-2">
-              <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-              <Button
-                disabled={!totals.balanced || !narration || lines.some((l) => !l.accountId)}
-                isLoading={createMutation.isPending}
-                onClick={() => createMutation.mutate()}
-              >
-                Post Voucher
-              </Button>
-            </div>
-          </div>
-        </div>
-      </Modal>
+          <Sums
+            rows={[
+              { label: 'Debit', value: formatCurrency(totals.dr, currency) },
+              { label: 'Credit', value: formatCurrency(totals.cr, currency) },
+              {
+                label: 'Difference',
+                value: formatCurrency(Math.abs(totals.dr - totals.cr), currency),
+                tone: totals.balanced ? 'success' : 'error',
+                total: true,
+              },
+            ]}
+          />
+
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={
+                !totals.balanced ||
+                !narration ||
+                lines.some((l) => !l.accountId || (!l.partyId && /customer|supplier/.test(ownerOf(l.accountId)?.field ?? '')))
+              }
+              isLoading={createMutation.isPending}
+            >
+              Save voucher
+            </Button>
+          </SlipFooter>
+        </form>
+      </Slip>
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onClose={() => setDeleting(null)}
+        onConfirm={() => deleteMutation.mutate()}
+        title={`Delete ${deleting?.voucherNumber ?? 'this voucher'}?`}
+        message={`${deleting?.narration ?? ''}. Its amounts leave the books. You can bring it back from Trash.`}
+        confirmLabel="Delete voucher"
+        isLoading={deleteMutation.isPending}
+      />
     </div>
   );
 }
@@ -722,62 +1223,81 @@ export function JournalVouchersPage() {
 // ---------------------------------------------------------------------------
 
 export function PeriodLockPage() {
-  const { activeOrg } = useAuth();
-  const { showToast } = useToast();
-  const qc = useQueryClient();
+  return (
+    <OrgSettingsPage
+      title="Period lock"
+      subtitle="Close your books up to a date, for example once you have filed your GST returns."
+    >
+      {(org) => <PeriodLockForm lockedUpTo={org.settings.periodLockDate} />}
+    </OrgSettingsPage>
+  );
+}
 
-  const orgQ = useQuery({
-    queryKey: ['org-period-lock', activeOrg?.organizationId],
-    queryFn: () =>
-      apiClient.get<{ settings: { periodLockDate?: string | null } }>('/organizations/current'),
-  });
-
-  const [lockDate, setLockDate] = useState('');
-  useEffect(() => {
-    if (orgQ.data?.settings?.periodLockDate !== undefined) {
-      setLockDate(orgQ.data.settings.periodLockDate || '');
-    }
-  }, [orgQ.data]);
-
-  const saveMutation = useMutation({
-    mutationFn: (dateVal: string | null) =>
-      apiClient.put('/organizations/settings', { periodLockDate: dateVal }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['org-period-lock'] });
-      showToast('success', 'Accounting period lock updated');
-    },
-    onError: (e) => showToast('error', 'Failed', apiErrorMessage(e)),
-  });
+function PeriodLockForm({ lockedUpTo }: { lockedUpTo: string | null }) {
+  const saveMutation = useSaveSettings();
+  const [lockDate, setLockDate] = useState(lockedUpTo ?? '');
+  const [asking, setAsking] = useState<'lock' | 'unlock' | null>(null);
+  const yesterday = isoDaysAfter(-1);
+  const done = () => setAsking(null);
 
   return (
-    <div className="space-y-5 max-w-2xl">
-      <PageHeader
-        title="Period Lock"
-        subtitle="Protect closed GST months and financial years by blocking edits on or before the lock date"
+    <Sheet title={lockedUpTo ? `Locked up to ${formatDate(lockedUpTo)}` : 'Nothing is locked'}>
+      <form
+        className="p-4 space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setAsking('lock');
+        }}
+      >
+        <p className="text-sm text-ink">
+          No bill, purchase, payment, expense or journal entry can be added, changed or deleted with a date on or before the
+          lock date, and no bill from that time can be cancelled. Opening balances stay as they are too.
+        </p>
+        <div className="max-w-xs">
+          <Input
+            label="Lock everything up to"
+            type="date"
+            required
+            max={yesterday}
+            description="Yesterday at the latest"
+            value={lockDate}
+            onChange={(e) => setLockDate(e.target.value)}
+          />
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" isLoading={saveMutation.isPending}>
+            Lock the books
+          </Button>
+          {lockedUpTo && (
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={saveMutation.isPending}
+              onClick={() => setAsking('unlock')}
+            >
+              Take the lock off
+            </Button>
+          )}
+        </div>
+      </form>
+      <ConfirmDialog
+        open={asking !== null}
+        onClose={done}
+        onConfirm={() =>
+          asking === 'lock'
+            ? saveMutation.mutate({ periodLockDate: lockDate }, { onSettled: done })
+            : saveMutation.mutate({ periodLockDate: null }, { onSuccess: () => setLockDate(''), onSettled: done })
+        }
+        title={asking === 'unlock' ? 'Take the lock off?' : `Lock everything up to ${formatDate(lockDate)}?`}
+        message={
+          asking === 'unlock'
+            ? 'Bills and payments of the closed time can be changed again. If you have filed GST for it, the figures may no longer fit.'
+            : 'You can take the lock off again later. The change is kept in the record of changes.'
+        }
+        confirmLabel={asking === 'unlock' ? 'Take the lock off' : 'Lock the books'}
+        variant={asking === 'unlock' ? 'danger' : 'primary'}
+        isLoading={saveMutation.isPending}
       />
-      <Card className="p-6 space-y-4">
-        <div className="flex items-start gap-3 p-3 rounded-lg bg-surface-subtle border border-line text-xs text-ink-secondary">
-          <Lock className="h-4 w-4 text-brand shrink-0 mt-0.5" />
-          <span>
-            When a lock date is active, creating, modifying, finalizing, or soft-deleting any Sales Invoice, Purchase Bill, Payment, Expense, or Journal Voucher dated on or before the lock date will be rejected automatically.
-          </span>
-        </div>
-        <Input
-          label="Lock Transactions On or Before Date"
-          type="date"
-          value={lockDate}
-          onChange={(e) => setLockDate(e.target.value)}
-        />
-        <div className="flex justify-between gap-3 pt-2">
-          <Button variant="secondary" onClick={() => saveMutation.mutate(null)} isLoading={saveMutation.isPending}>
-            Clear Period Lock
-          </Button>
-          <Button disabled={!lockDate} onClick={() => saveMutation.mutate(lockDate)} isLoading={saveMutation.isPending}>
-            <Lock className="h-4 w-4" />
-            Enforce Period Lock
-          </Button>
-        </div>
-      </Card>
-    </div>
+    </Sheet>
   );
 }

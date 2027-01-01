@@ -1,16 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Archive, Edit2, Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
+import { PageHeader, Sheet } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { ConfirmDialog, Modal } from '../../components/ui/Modal';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { Category, Unit } from '../../types/api';
 
+/** Categories and units of products. */
 export function CategoriesUnitsPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
@@ -20,6 +21,7 @@ export function CategoriesUnitsPage() {
   const [editingCat, setEditingCat] = useState<Category | null>(null);
   const [catName, setCatName] = useState('');
   const [catDesc, setCatDesc] = useState('');
+  const [archivingCat, setArchivingCat] = useState<Category | null>(null);
 
   const [unitModal, setUnitModal] = useState(false);
   const [unitName, setUnitName] = useState('');
@@ -42,11 +44,11 @@ export function CategoriesUnitsPage() {
         : apiClient.post('/categories', { name: catName, description: catDesc }),
     onSuccess: () => {
       syncEntity(qc, 'categories', { businessId: activeOrg?.organizationId });
-      showToast('success', editingCat ? 'Category updated' : 'Category created');
+      showToast('success', 'Category saved');
       setCatModal(false);
     },
     onError: (err) => {
-      showToast('error', 'Failed', apiErrorMessage(err));
+      showToast('error', 'The category was not saved', apiErrorMessage(err));
     },
   });
 
@@ -55,6 +57,10 @@ export function CategoriesUnitsPage() {
     onSuccess: () => {
       syncEntity(qc, 'categories', { businessId: activeOrg?.organizationId });
       showToast('success', 'Category archived');
+      setArchivingCat(null);
+    },
+    onError: (err) => {
+      showToast('error', 'The category was not archived', apiErrorMessage(err));
     },
   });
 
@@ -62,121 +68,127 @@ export function CategoriesUnitsPage() {
     mutationFn: () => apiClient.post('/units', { name: unitName, shortName: unitShort }),
     onSuccess: () => {
       syncEntity(qc, 'units', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Custom unit created');
+      showToast('success', 'Unit saved');
       setUnitModal(false);
       setUnitName('');
       setUnitShort('');
     },
     onError: (err) => {
-      showToast('error', 'Failed', apiErrorMessage(err));
+      showToast('error', 'The unit was not saved', apiErrorMessage(err));
     },
   });
 
+  const openCategory = (c: Category | null) => {
+    setEditingCat(c);
+    setCatName(c?.name ?? '');
+    setCatDesc(c?.description || '');
+    setCatModal(true);
+  };
+
+  const categoryColumns: ColumnDef<Category>[] = [
+    {
+      key: 'name',
+      header: 'Category',
+      render: (c) => (
+        <>
+          <span className="font-semibold">{c.name}</span>
+          {c.description && <span className="block whitespace-normal text-ink-secondary">{c.description}</span>}
+        </>
+      ),
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (c) =>
+        hasPermission('products:edit') && (
+          <RowActions>
+            <Button size="sm" variant="ghost" onClick={() => openCategory(c)}>
+              Edit
+            </Button>
+            {hasPermission('products:delete') && (
+              <Button size="sm" variant="ghost" onClick={() => setArchivingCat(c)}>
+                Archive
+              </Button>
+            )}
+          </RowActions>
+        ),
+    },
+  ];
+
+  const unitColumns: ColumnDef<Unit>[] = [
+    { key: 'name', header: 'Unit', render: (u) => <span className="font-semibold">{u.name}</span> },
+    { key: 'shortName', header: 'On bills', render: (u) => u.shortName },
+    { key: 'isSystem', header: 'Added by', render: (u) => (u.isSystem ? 'LedgerFlow' : 'You') },
+  ];
+
   return (
-    <div className="space-y-6">
+    <div>
       <PageHeader
-        title="Categories &amp; Units"
-        subtitle="Organize your product catalog and measurement units"
+        title="Categories and units"
+        subtitle="Groups for your products, and the units you count them in."
       />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card className="p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-sm font-semibold text-ink">Product Categories</h2>
-            {hasPermission('products:create') && (
-              <Button
-                size="sm"
-                onClick={() => {
-                  setEditingCat(null);
-                  setCatName('');
-                  setCatDesc('');
-                  setCatModal(true);
-                }}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add Category
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+        <Sheet
+          title="Categories"
+          action={
+            hasPermission('products:create') && (
+              <Button size="sm" variant="secondary" onClick={() => openCategory(null)}>
+                New category
               </Button>
-            )}
-          </div>
-          <div className="divide-y divide-line">
-            {categoriesQ.data?.length ? (
-              categoriesQ.data.map((c) => (
-                <div key={c.id} className="py-3 flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-sm font-medium text-ink">{c.name}</p>
-                    {c.description && <p className="text-xs text-ink-secondary">{c.description}</p>}
-                  </div>
-                  {hasPermission('products:edit') && (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingCat(c);
-                          setCatName(c.name);
-                          setCatDesc(c.description || '');
-                          setCatModal(true);
-                        }}
-                        className="p-1.5 rounded text-ink-secondary hover:bg-surface-bg"
-                      >
-                        <Edit2 className="h-4 w-4" />
-                      </button>
-                      {hasPermission('products:delete') && (
-                        <button
-                          type="button"
-                          onClick={() => archiveCat.mutate(c.id)}
-                          className="p-1.5 rounded text-ink-secondary hover:bg-status-errorBg hover:text-status-errorText"
-                        >
-                          <Archive className="h-4 w-4" />
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))
-            ) : (
-              <p className="text-xs text-ink-secondary py-6 text-center">No categories added yet</p>
-            )}
-          </div>
-        </Card>
+            )
+          }
+        >
+          <DataTable
+            bare
+            columns={categoryColumns}
+            data={categoriesQ.data ?? []}
+            rowKey={(c) => c.id}
+            isLoading={categoriesQ.isLoading}
+            error={categoriesQ.isError ? apiErrorMessage(categoriesQ.error) : null}
+            emptyTitle="No categories yet"
+            emptyMessage="Use them to group products, such as Fasteners or Paints."
+          />
+        </Sheet>
 
-        <Card className="p-5">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-sm font-semibold text-ink">Units of Measurement</h2>
-            {hasPermission('products:create') && (
-              <Button size="sm" onClick={() => setUnitModal(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                Custom Unit
+        <Sheet
+          title="Units"
+          action={
+            hasPermission('products:create') && (
+              <Button size="sm" variant="secondary" onClick={() => setUnitModal(true)}>
+                New unit
               </Button>
-            )}
-          </div>
-          <div className="divide-y divide-line">
-            {unitsQ.data?.map((u) => (
-              <div key={u.id} className="py-2.5 flex items-center justify-between">
-                <div>
-                  <span className="text-sm font-medium text-ink">{u.name}</span>
-                  <span className="ml-2 text-xs text-ink-secondary">({u.shortName})</span>
-                </div>
-                <StatusBadge status={u.isSystem ? 'system' : 'custom'} />
-              </div>
-            ))}
-          </div>
-        </Card>
+            )
+          }
+        >
+          <DataTable
+            bare
+            columns={unitColumns}
+            data={unitsQ.data ?? []}
+            rowKey={(u) => u.id}
+            isLoading={unitsQ.isLoading}
+            error={unitsQ.isError ? apiErrorMessage(unitsQ.error) : null}
+            emptyTitle="No units yet"
+            emptyMessage="Add the ones you sell in, such as Piece or Kilogram."
+          />
+        </Sheet>
       </div>
 
       <Modal
         open={catModal}
         onClose={() => setCatModal(false)}
-        title={editingCat ? 'Edit Category' : 'New Category'}
+        title={editingCat ? 'Edit category' : 'New category'}
       >
         <div className="space-y-4">
           <Input
-            label="Category Name"
+            label="Name"
             required
             value={catName}
             onChange={(e) => setCatName(e.target.value)}
           />
           <Input
-            label="Description"
+            label="What goes in it (optional)"
             value={catDesc}
             onChange={(e) => setCatDesc(e.target.value)}
           />
@@ -185,23 +197,23 @@ export function CategoriesUnitsPage() {
               Cancel
             </Button>
             <Button onClick={() => saveCat.mutate()} isLoading={saveCat.isPending}>
-              Save
+              Save category
             </Button>
           </div>
         </div>
       </Modal>
 
-      <Modal open={unitModal} onClose={() => setUnitModal(false)} title="Create Custom Unit">
+      <Modal open={unitModal} onClose={() => setUnitModal(false)} title="New unit">
         <div className="space-y-4">
           <Input
-            label="Unit Name"
+            label="Name"
             required
             placeholder="Carton"
             value={unitName}
             onChange={(e) => setUnitName(e.target.value)}
           />
           <Input
-            label="Short Code"
+            label="Short form on bills"
             required
             placeholder="CTN"
             value={unitShort}
@@ -212,11 +224,21 @@ export function CategoriesUnitsPage() {
               Cancel
             </Button>
             <Button onClick={() => saveUnit.mutate()} isLoading={saveUnit.isPending}>
-              Create Unit
+              Save unit
             </Button>
           </div>
         </div>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(archivingCat)}
+        onClose={() => setArchivingCat(null)}
+        onConfirm={() => archivingCat && archiveCat.mutate(archivingCat.id)}
+        title="Archive this category?"
+        message={`${archivingCat?.name} will no longer be offered for new products. Products already in it keep it.`}
+        confirmLabel="Archive"
+        isLoading={archiveCat.isPending}
+      />
     </div>
   );
 }

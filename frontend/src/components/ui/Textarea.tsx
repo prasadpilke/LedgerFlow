@@ -1,3 +1,5 @@
+/** A text box for several lines. */
+
 import React, { forwardRef, useId } from 'react';
 
 interface TextareaProps extends React.TextareaHTMLAttributes<HTMLTextAreaElement> {
@@ -12,7 +14,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
     return (
       <div className="w-full">
         {label && (
-          <label htmlFor={fieldId} className="block text-xs font-medium text-ink mb-1">
+          <label htmlFor={fieldId} className="block text-sm font-semibold text-ink mb-1">
             {label}
             {required && <span className="text-status-errorText ml-0.5">*</span>}
           </label>
@@ -20,7 +22,8 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
         <textarea
           ref={ref}
           id={fieldId}
-          className={`w-full min-h-[84px] p-3 rounded-md border bg-surface text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand ${
+          required={required}
+          className={`w-full min-h-[84px] p-3 rounded-md border bg-surface text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:ring-[3px] focus:ring-brand/25 focus:border-brand ${
             error ? 'border-status-errorText' : 'border-line-strong'
           } ${className}`}
           {...props}

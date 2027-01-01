@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { Decimal } from 'decimal.js';
 import {
   businessInventories,
   products,
@@ -6,20 +7,23 @@ import {
   stockBalances,
   stockTransferItems,
   stockTransfers,
+  units,
   users,
   warehouses,
 } from '../../database/schema.js';
 import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
-import { dec, getFinancialYear, round4, todayIsoDate } from '../../utils/money.js';
+import { dec, getFinancialYear, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { roundStock } from '../../utils/stockUnits.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import {
   accessibleProductFilter,
   assertProductQuantities,
   assertProductsAccessible,
+  looseUnits,
 } from '../products/productAccess.js';
 
 export interface CreateTransferInput {
@@ -35,11 +39,31 @@ export interface CreateTransferInput {
   }>;
 }
 
+/** Moving stock: it leaves one warehouse when sent, and is in the other one when it has arrived. */
 export class TransferService {
   private readonly inventoryService: InventoryService;
 
   constructor(private readonly dbProvider: DatabaseProvider) {
     this.inventoryService = new InventoryService(dbProvider);
+  }
+
+  /** The goods of a transfer, with one entry for a product that stands on two lines. */
+  private async goodsOf(tx: AppDb, organizationId: string, transferId: string) {
+    const rows = await tx
+      .select({
+        productId: stockTransferItems.productId,
+        variantId: stockTransferItems.variantId,
+        quantity: sql<string>`SUM(${stockTransferItems.quantity})`,
+      })
+      .from(stockTransferItems)
+      .where(
+        and(
+          eq(stockTransferItems.organizationId, organizationId),
+          eq(stockTransferItems.transferId, transferId),
+        ),
+      )
+      .groupBy(stockTransferItems.productId, stockTransferItems.variantId);
+    return rows.map((row) => ({ ...row, quantity: dec(row.quantity) }));
   }
 
   private async adjustInTransit(
@@ -49,7 +73,7 @@ export class TransferService {
       warehouseId: string;
       productId: string;
       variantId: string | null;
-      delta: number;
+      delta: string | Decimal;
     },
   ) {
     const [prod] = await tx
@@ -99,7 +123,7 @@ export class TransferService {
     await tx
       .update(stockBalances)
       .set({
-        inTransitQuantity: round4(nextInTransit.lt(0) ? dec(0) : nextInTransit),
+        inTransitQuantity: roundStock(nextInTransit.lt(0.000001) ? dec(0) : nextInTransit),
         updatedAt: new Date(),
       })
       .where(eq(stockBalances.id, row.id));
@@ -177,6 +201,9 @@ export class TransferService {
           productId: stockTransferItems.productId,
           productName: products.name,
           sku: products.sku,
+          unitShortName: units.shortName,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
           variantId: stockTransferItems.variantId,
           variantName: productVariants.name,
           quantity: stockTransferItems.quantity,
@@ -184,6 +211,8 @@ export class TransferService {
         })
         .from(stockTransferItems)
         .innerJoin(products, eq(products.id, stockTransferItems.productId))
+        .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .leftJoin(productVariants, eq(productVariants.id, stockTransferItems.variantId))
         .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
 
@@ -234,6 +263,11 @@ export class TransferService {
         throw new BadRequestError('Both source and destination warehouses must be active and linked to this business');
       }
 
+      // Refused here, and not only when the goods stand at the door.
+      for (const id of [input.fromWarehouseId, input.toWarehouseId]) {
+        await this.inventoryService.assertWarehouseAccess(tx, organizationId, id, 'write');
+      }
+
       const productIds = [...new Set(input.items.map((i) => i.productId))];
       const prodRows = await tx
         .select()
@@ -246,11 +280,16 @@ export class TransferService {
           ),
         );
       await assertProductsAccessible(tx, organizationId, input.items);
-      await assertProductQuantities(tx, organizationId, input.items);
+      await assertProductQuantities(tx, organizationId, input.items, { pieces: true });
       const prodMap = new Map(prodRows.map((p) => [p.id, p]));
       for (const item of input.items) {
         if (!prodMap.has(item.productId)) {
-          throw new BadRequestError(`Invalid product in transfer: ${item.productId}`);
+          throw new BadRequestError('One of the products is archived. Take it off the transfer');
+        }
+        if (prodMap.get(item.productId)!.isService) {
+          throw new BadRequestError(
+            `${prodMap.get(item.productId)!.name} is a service, so there is nothing to move`,
+          );
         }
       }
 
@@ -281,8 +320,8 @@ export class TransferService {
           transferId: transfer.id,
           productId: item.productId,
           variantId: item.variantId ?? null,
-          quantity: round4(item.quantity),
-          receivedQuantity: '0.0000',
+          quantity: roundStock(item.quantity),
+          receivedQuantity: '0',
         })),
       );
 
@@ -315,7 +354,8 @@ export class TransferService {
       .where(
         and(eq(stockTransfers.id, transferId), eq(stockTransfers.organizationId, organizationId)),
       )
-      .limit(1);
+      .limit(1)
+      .for('update');
 
     if (!transfer) throw new NotFoundError('Stock transfer not found');
     if (transfer.status !== 'draft' && transfer.status !== 'pending') {
@@ -347,7 +387,7 @@ export class TransferService {
         warehouseId: transfer.destinationWarehouseId,
         productId: item.productId,
         variantId: item.variantId,
-        delta: Number(item.quantity),
+        delta: item.quantity,
       });
     }
 
@@ -380,7 +420,13 @@ export class TransferService {
     );
   }
 
-  async receiveTransfer(organizationId: string, userId: string, transferId: string) {
+  async receiveTransfer(
+    organizationId: string,
+    userId: string,
+    transferId: string,
+    /** What really arrived. Left out, everything that was sent did. */
+    arrived: Array<{ itemId: string; receivedQuantity: number }> = [],
+  ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const [transfer] = await tx
         .select()
@@ -388,55 +434,67 @@ export class TransferService {
         .where(
           and(eq(stockTransfers.id, transferId), eq(stockTransfers.organizationId, organizationId)),
         )
-        .limit(1);
+        .limit(1)
+        .for('update');
 
       if (!transfer) throw new NotFoundError('Stock transfer not found');
       if (transfer.status !== 'in_transit' && transfer.status !== 'dispatched') {
         throw new ConflictError(`Transfer cannot be received in "${transfer.status}" status`);
       }
 
-      const items = await tx
+      const items = await this.goodsOf(tx, organizationId, transferId);
+      const sent = await tx
         .select()
         .from(stockTransferItems)
-        .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
+        .where(
+          and(
+            eq(stockTransferItems.organizationId, organizationId),
+            eq(stockTransferItems.transferId, transferId),
+          ),
+        );
+      const lines = sent.map((line) => {
+        const typed = arrived.find((a) => a.itemId === line.id);
+        return { ...line, arrived: typed ? dec(roundStock(typed.receivedQuantity)) : dec(line.quantity) };
+      });
+      if (lines.some((l) => l.arrived.gt(dec(l.quantity)))) {
+        throw new BadRequestError('More cannot arrive than was sent');
+      }
+      await assertProductQuantities(
+        tx,
+        organizationId,
+        lines.map((l) => ({ productId: l.productId, quantity: l.arrived })),
+        { allowZero: true, pieces: true },
+      );
 
       for (const item of items) {
-        const [srcBal] = await tx
-          .select({ avgCost: stockBalances.avgCost })
-          .from(stockBalances)
-          .where(
-            and(
-              eq(stockBalances.warehouseId, transfer.sourceWarehouseId),
-              eq(stockBalances.productId, item.productId),
-            ),
-          )
-          .limit(1);
-
-        const [prod] = await tx
-          .select({ purchasePrice: products.purchasePrice })
-          .from(products)
-          .where(eq(products.id, item.productId))
-          .limit(1);
-
-        const transferCost =
-          srcBal && Number(srcBal.avgCost) > 0 ? srcBal.avgCost : (prod?.purchasePrice ?? '0');
+        const from = await this.inventoryService.takenOutBy(
+          tx,
+          organizationId,
+          'transfer_out',
+          transfer.id,
+          item,
+        );
+        const missing = lines
+          .filter((l) => l.productId === item.productId && l.variantId === item.variantId)
+          .reduce((sum, l) => sum.plus(dec(l.quantity)).minus(l.arrived), dec(0));
 
         await this.adjustInTransit(tx, {
           organizationId,
           warehouseId: transfer.destinationWarehouseId,
           productId: item.productId,
           variantId: item.variantId,
-          delta: -Number(item.quantity),
+          delta: item.quantity.negated(),
         });
 
-        await this.inventoryService.recordMovementInTx(tx, {
+        const booked = await this.inventoryService.putBackInTx(tx, {
           organizationId,
           productId: item.productId,
           variantId: item.variantId,
           warehouseId: transfer.destinationWarehouseId,
           movementType: 'transfer_in',
-          quantityDelta: item.quantity,
-          unitCost: transferCost,
+          quantity: item.quantity,
+          from,
+          unitCost: from[0]?.unitCost,
           referenceType: 'stock_transfer',
           referenceId: transfer.id,
           referenceNumber: transfer.transferNumber,
@@ -444,10 +502,34 @@ export class TransferService {
           userId,
         });
 
+        // What broke or got lost on the way is written off, so both places stay right.
+        let left = missing;
+        for (const part of booked.reverse()) {
+          const lost = Decimal.min(part.quantity, left);
+          if (lost.lte(0)) continue;
+          left = left.minus(lost);
+          await this.inventoryService.recordMovementInTx(tx, {
+            organizationId,
+            productId: item.productId,
+            variantId: item.variantId,
+            warehouseId: transfer.destinationWarehouseId,
+            movementType: 'negative_adjustment',
+            batchId: part.batchId,
+            batchSettled: true,
+            quantityDelta: lost.negated(),
+            referenceType: 'stock_transfer',
+            referenceId: transfer.id,
+            referenceNumber: transfer.transferNumber,
+            remarks: `Did not arrive with transfer ${transfer.transferNumber}`,
+            userId,
+          });
+        }
+      }
+      for (const line of lines) {
         await tx
           .update(stockTransferItems)
-          .set({ receivedQuantity: item.quantity })
-          .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.id, item.id)));
+          .set({ receivedQuantity: roundStock(line.arrived) })
+          .where(eq(stockTransferItems.id, line.id));
       }
 
       const [updated] = await tx
@@ -482,7 +564,8 @@ export class TransferService {
         .where(
           and(eq(stockTransfers.id, transferId), eq(stockTransfers.organizationId, organizationId)),
         )
-        .limit(1);
+        .limit(1)
+        .for('update');
 
       if (!transfer) throw new NotFoundError('Stock transfer not found');
       if (transfer.status === 'received' || transfer.status === 'cancelled') {
@@ -490,10 +573,7 @@ export class TransferService {
       }
 
       if (transfer.status === 'in_transit' || transfer.status === 'dispatched') {
-        const items = await tx
-          .select()
-          .from(stockTransferItems)
-          .where(and(eq(stockTransferItems.organizationId, organizationId), eq(stockTransferItems.transferId, transferId)));
+        const items = await this.goodsOf(tx, organizationId, transferId);
 
         for (const item of items) {
           await this.adjustInTransit(tx, {
@@ -501,16 +581,23 @@ export class TransferService {
             warehouseId: transfer.destinationWarehouseId,
             productId: item.productId,
             variantId: item.variantId,
-            delta: -Number(item.quantity),
+            delta: item.quantity.negated(),
           });
 
-          await this.inventoryService.recordMovementInTx(tx, {
+          await this.inventoryService.putBackInTx(tx, {
             organizationId,
             productId: item.productId,
             variantId: item.variantId,
             warehouseId: transfer.sourceWarehouseId,
             movementType: 'transfer_in',
-            quantityDelta: item.quantity,
+            quantity: item.quantity,
+            from: await this.inventoryService.takenOutBy(
+              tx,
+              organizationId,
+              'transfer_out',
+              transfer.id,
+              item,
+            ),
             referenceType: 'stock_transfer_cancel',
             referenceId: transfer.id,
             referenceNumber: transfer.transferNumber,

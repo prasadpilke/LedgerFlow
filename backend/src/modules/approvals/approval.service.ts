@@ -7,17 +7,46 @@ import {
   stockCounts,
   users,
 } from '../../database/schema.js';
-import type { DatabaseProvider } from '../../providers/interfaces.js';
+import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
+import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { ConflictError, NotFoundError } from '../../utils/errors.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
+import { assertMayApprove } from './mayApprove.js';
 import { StockCountService } from '../stockCounts/stockCount.service.js';
 
+/** Approves or rejects what staff asked for, and carries out what was waiting. */
 export class ApprovalService {
   private readonly stockCountService: StockCountService;
 
   constructor(private readonly dbProvider: DatabaseProvider) {
     this.stockCountService = new StockCountService(dbProvider);
+  }
+
+  /** The open request, locked, and only for somebody who may decide it. */
+  private async openRequest(
+    tx: AppDb,
+    organizationId: string,
+    userId: string,
+    approvalId: string,
+  ) {
+    const [request] = await tx
+      .select()
+      .from(approvalRequests)
+      .where(
+        and(
+          eq(approvalRequests.id, approvalId),
+          eq(approvalRequests.organizationId, organizationId),
+        ),
+      )
+      .limit(1)
+      .for('update');
+    if (!request) throw new NotFoundError('This request was not found');
+    if (request.status !== 'pending') {
+      throw new ConflictError(`This request was already ${request.status}`);
+    }
+    await assertMayApprove(tx, organizationId, userId, request.requestedBy);
+    return request;
   }
 
   async listApprovals(
@@ -75,28 +104,9 @@ export class ApprovalService {
     reviewNotes?: string,
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      await tx.execute(sql`
-        SELECT id FROM approval_requests
-        WHERE id = ${approvalId} AND organization_id = ${organizationId}
-        FOR UPDATE
-      `);
+      const reqRow = await this.openRequest(tx, organizationId, reviewerUserId, approvalId);
 
-      const [reqRow] = await tx
-        .select()
-        .from(approvalRequests)
-        .where(
-          and(
-            eq(approvalRequests.id, approvalId),
-            eq(approvalRequests.organizationId, organizationId),
-          ),
-        )
-        .limit(1);
-
-      if (!reqRow) throw new NotFoundError('Approval request not found');
-      if (reqRow.status !== 'pending') {
-        throw new ConflictError(`Approval request is already "${reqRow.status}"`);
-      }
-
+      let changed: Array<{ id: string }> | undefined;
       if (reqRow.entityType === 'stock_count') {
         await this.stockCountService.applyCountInTx(
           tx,
@@ -105,7 +115,7 @@ export class ApprovalService {
           reqRow.entityId,
         );
       } else if (reqRow.entityType === 'purchase_order') {
-        await tx
+        changed = await tx
           .update(purchaseOrders)
           .set({ status: 'approved', updatedAt: new Date() })
           .where(
@@ -114,17 +124,28 @@ export class ApprovalService {
               eq(purchaseOrders.organizationId, organizationId),
               eq(purchaseOrders.status, 'pending_approval'),
             ),
-          );
+          )
+          .returning({ id: purchaseOrders.id });
       } else if (reqRow.entityType === 'expense') {
-        await tx
+        const [exp] = await tx
+          .select({ day: expenses.expenseDate })
+          .from(expenses)
+          .where(and(eq(expenses.id, reqRow.entityId), eq(expenses.organizationId, organizationId)));
+        if (exp) await assertNotPeriodLocked(tx, organizationId, exp.day);
+        changed = await tx
           .update(expenses)
           .set({ status: 'approved', approvedBy: reviewerUserId, approvedAt: new Date(), updatedAt: new Date() })
           .where(
             and(
               eq(expenses.id, reqRow.entityId),
               eq(expenses.organizationId, organizationId),
+              eq(expenses.status, 'pending_approval'),
             ),
-          );
+          )
+          .returning({ id: expenses.id });
+      }
+      if (changed?.length === 0) {
+        throw new ConflictError('It was cancelled or paid in the meantime. Reject this request to close it');
       }
 
       const [updated] = await tx
@@ -142,8 +163,12 @@ export class ApprovalService {
         organizationId,
         userId: reqRow.requestedBy,
         eventType: 'approval_decision',
-        title: `Request approved: ${reqRow.referenceNumber || reqRow.entityType}`,
-        message: `Your ${reqRow.entityType.replace('_', ' ')} request was approved.${reviewNotes ? ` Note: ${reviewNotes}` : ''}`,
+        title: `${reqRow.referenceNumber ?? 'Your request'} was approved`,
+        message:
+          reviewNotes ||
+          (reqRow.requestedAction === 'large_discount'
+            ? 'The discount is fine. You can finish the bill now.'
+            : 'You can go on with it.'),
         entityType: reqRow.entityType,
         entityId: reqRow.entityId,
       });
@@ -168,26 +193,12 @@ export class ApprovalService {
     reviewNotes?: string,
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [reqRow] = await tx
-        .select()
-        .from(approvalRequests)
-        .where(
-          and(
-            eq(approvalRequests.id, approvalId),
-            eq(approvalRequests.organizationId, organizationId),
-          ),
-        )
-        .limit(1);
-
-      if (!reqRow) throw new NotFoundError('Approval request not found');
-      if (reqRow.status !== 'pending') {
-        throw new ConflictError(`Approval request is already "${reqRow.status}"`);
-      }
+      const reqRow = await this.openRequest(tx, organizationId, reviewerUserId, approvalId);
 
       if (reqRow.entityType === 'stock_count') {
         await tx
           .update(stockCounts)
-          .set({ status: 'rejected', updatedAt: new Date() })
+          .set({ status: 'draft', submittedAt: null, updatedAt: new Date() })
           .where(and(eq(stockCounts.organizationId, organizationId), eq(stockCounts.id, reqRow.entityId)));
       } else if (reqRow.entityType === 'purchase_order') {
         await tx
@@ -200,7 +211,13 @@ export class ApprovalService {
         await tx
           .update(expenses)
           .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(and(eq(expenses.organizationId, organizationId), eq(expenses.id, reqRow.entityId)));
+          .where(
+            and(
+              eq(expenses.organizationId, organizationId),
+              eq(expenses.id, reqRow.entityId),
+              eq(expenses.status, 'pending_approval'),
+            ),
+          );
       }
 
       const [updated] = await tx
@@ -218,8 +235,8 @@ export class ApprovalService {
         organizationId,
         userId: reqRow.requestedBy,
         eventType: 'approval_decision',
-        title: `Request rejected: ${reqRow.referenceNumber || reqRow.entityType}`,
-        message: `Your ${reqRow.entityType.replace('_', ' ')} request was rejected.${reviewNotes ? ` Reason: ${reviewNotes}` : ''}`,
+        title: `${reqRow.referenceNumber ?? 'Your request'} was rejected`,
+        message: reviewNotes || 'No reason was given.',
         entityType: reqRow.entityType,
         entityId: reqRow.entityId,
       });

@@ -50,7 +50,7 @@ describe('Multi-Tenant Inventory & Billing Integration Suite', () => {
       pinCode: '560001',
       country: 'India',
       gstRegistered: true,
-      gstin: '29ABCDE1234F1Z5',
+      gstin: '29ABCDE1234F1ZW',
       currency: 'INR',
       timezone: 'Asia/Kolkata',
       financialYearStartMonth: 4,

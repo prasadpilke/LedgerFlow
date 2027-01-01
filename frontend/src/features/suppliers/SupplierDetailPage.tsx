@@ -1,23 +1,20 @@
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, Download } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
+import { AccountTable, saveAccountCsv, type AccountEntry } from '../../components/AccountTable';
+import { QuickAddSupplierModal } from '../../components/quick-add';
+import { UndoPayment } from '../../components/UndoPayment';
+import { Button, LinkButton } from '../../components/ui/Button';
+import { PageHeader, Sheet, StatusBadge, Totals } from '../../components/ui/Card';
+import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { LoadError } from '../../components/ui/LoadError';
+import { Tabs } from '../../components/ui/Tabs';
 import { useAuth } from '../../providers/AuthProvider';
+import { MoneyForm } from '../payments/MoneyForm';
 import { apiClient } from '../../services/apiClient';
 import type { PaymentRecord, Purchase, Supplier } from '../../types/api';
-import { formatCurrency, formatDate } from '../../utils/format';
-
-interface LedgerRow {
-  date: string;
-  type: string;
-  reference: string;
-  credit: number;
-  debit: number;
-  balance: string;
-  notes: string | null;
-}
+import { codeLabel, formatCurrency, formatDues, formatDate } from '../../utils/format';
 
 interface DebitNoteRow {
   id: string;
@@ -28,10 +25,13 @@ interface DebitNoteRow {
   status: string;
 }
 
+/** One supplier: what was bought, paid and is still to be paid. */
 export function SupplierDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const currency = activeOrg?.currency || 'INR';
+  const [paying, setPaying] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [tab, setTab] = useState<'ledger' | 'purchases' | 'debits'>('ledger');
 
   const detailQ = useQuery({
@@ -44,238 +44,165 @@ export function SupplierDetailPage() {
         debitNotes?: DebitNoteRow[];
         openDebitBalance?: string;
         outstandingAmount: string;
-        ledger?: LedgerRow[];
+        ledger?: AccountEntry[];
       }>(`/suppliers/${id}`),
     enabled: Boolean(id),
   });
 
   const d = detailQ.data;
 
-  const exportLedgerCsv = () => {
-    if (!d?.ledger?.length) return;
-    const rows = [
-      ['Date', 'Type', 'Reference', 'Credit (Purchased)', 'Debit (Paid/Return)', 'Running Balance', 'Notes'].join(','),
-      ...d.ledger.map((l) =>
-        [l.date, l.type, l.reference, l.credit, l.debit, l.balance, `"${(l.notes || '').replace(/"/g, '""')}"`].join(','),
+  const money = (amount: string | number) => formatCurrency(amount, currency);
+
+  const billColumns: ColumnDef<Purchase>[] = [
+    {
+      key: 'purchaseNumber',
+      header: 'Bill no.',
+      render: (pur) => (
+        <Link to={`/purchases/${pur.id}`} className="font-semibold text-brand hover:underline">
+          {pur.purchaseNumber}
+        </Link>
       ),
-    ].join('\n');
-    const blob = new Blob([rows], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${d.supplier.name.replace(/[^a-z0-9]+/gi, '-')}-ledger.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+    },
+    { key: 'purchaseDate', header: 'Date', render: (pur) => formatDate(pur.purchaseDate) },
+    { key: 'grandTotal', header: 'Total', align: 'right', render: (pur) => money(pur.grandTotal) },
+    { key: 'status', header: 'Status', render: (pur) => <StatusBadge status={pur.status} /> },
+  ];
+
+  const paymentColumns: ColumnDef<PaymentRecord>[] = [
+    { key: 'paymentNumber', header: 'Payment no.', render: (pay) => <span className="font-semibold">{pay.paymentNumber}</span> },
+    { key: 'paymentDate', header: 'Date', render: (pay) => formatDate(pay.paymentDate) },
+    { key: 'paymentMethod', header: 'Paid by', render: (pay) => codeLabel(pay.paymentMethod) },
+    { key: 'purpose', header: 'For', render: (pay) => pay.noteNumber || pay.billNumbers || 'Paid ahead' },
+    { key: 'amount', header: 'Amount', align: 'right', render: (pay) => money(pay.amount) },
+    { key: 'actions', header: '', align: 'right', render: (pay) => <UndoPayment payment={pay} /> },
+  ];
+
+  const debitColumns: ColumnDef<DebitNoteRow>[] = [
+    { key: 'debitNoteNumber', header: 'Debit note no.', render: (dn) => <span className="font-semibold">{dn.debitNoteNumber}</span> },
+    { key: 'issueDate', header: 'Date', render: (dn) => formatDate(dn.issueDate) },
+    { key: 'totalAmount', header: 'Amount', align: 'right', render: (dn) => money(dn.totalAmount) },
+    { key: 'remainingAmount', header: 'Still to use', align: 'right', render: (dn) => money(dn.remainingAmount) },
+    { key: 'status', header: 'Status', render: (dn) => <StatusBadge status={dn.status} /> },
+  ];
+
+  const s = d?.supplier;
 
   return (
     <div className="space-y-5">
-      <Link to="/contacts/suppliers" className="inline-flex items-center gap-1 text-xs text-ink-secondary hover:text-ink">
-        <ArrowLeft className="h-3.5 w-3.5" />
-        Back to Suppliers
-      </Link>
-
       <PageHeader
-        title={d?.supplier.name || 'Supplier Details'}
+        back={{ to: '/contacts/suppliers', label: 'All suppliers' }}
+        title={s?.name || 'Supplier'}
         subtitle={
-          d?.supplier
-            ? `${d.supplier.contactPerson || d.supplier.phone || 'Supplier'} • Terms: ${d.supplier.paymentTerms || 'Due on Receipt'}`
-            : undefined
+          s &&
+          ([s.contactPerson, s.phone, s.email, s.gstin && `GSTIN ${s.gstin}`, s.address, s.state].filter(Boolean).join(', ') ||
+            'No contact details saved')
         }
         actions={
-          d?.ledger?.length ? (
-            <Button variant="secondary" onClick={exportLedgerCsv}>
-              <Download className="h-4 w-4" />
-              Export Ledger CSV
-            </Button>
-          ) : undefined
+          d && (
+            <>
+              {d.supplier.status === 'active' && hasPermission('purchase_bills:create') && (
+                <LinkButton to={`/purchases/new?supplierId=${id}`}>New purchase bill</LinkButton>
+              )}
+              {hasPermission('payments_made:create') && (
+                <Button variant="secondary" onClick={() => setPaying(true)}>
+                  Pay them
+                </Button>
+              )}
+              {hasPermission('vendors:edit') && (
+                <Button variant="secondary" onClick={() => setEditing(true)}>
+                  Edit
+                </Button>
+              )}
+              {Boolean(d.ledger?.length) && (
+                <Button variant="secondary" onClick={() => saveAccountCsv(d.supplier.name, d.ledger ?? [], 'supplier')}>
+                  <Download className="h-4 w-4" strokeWidth={1.75} />
+                  Save account as CSV
+                </Button>
+              )}
+            </>
+          )
         }
       />
 
+      {detailQ.isError && <LoadError onRetry={() => void detailQ.refetch()} />}
+
       {d && (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Outstanding Payable</p>
-              <p className="text-xl font-semibold text-status-warningText mt-1">
-                {formatCurrency(d.outstandingAmount, currency)}
-              </p>
-            </Card>
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Open Debit Notes</p>
-              <p className="text-xl font-semibold text-status-successText mt-1">
-                {formatCurrency(d.openDebitBalance ?? '0', currency)}
-              </p>
-            </Card>
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">State &amp; GSTIN</p>
-              <p className="text-sm font-medium text-ink mt-1">{d.supplier.state || '-'}</p>
-              <p className="text-xs text-ink-secondary">{d.supplier.gstin || 'Unregistered'}</p>
-            </Card>
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Address</p>
-              <p className="text-xs text-ink mt-1">{d.supplier.address || '-'}</p>
-            </Card>
-          </div>
+          <Totals
+            items={[
+              {
+                label: 'You owe',
+                value: formatDues(d.outstandingAmount, currency),
+                note: s?.paymentTerms ? `Payment terms: ${s.paymentTerms}` : undefined,
+                tone: Number(d.outstandingAmount) > 0 ? 'warning' : undefined,
+              },
+              { label: 'Debit notes still to use', value: money(d.openDebitBalance ?? '0') },
+            ]}
+          />
 
-          <div className="flex gap-2 border-b border-line pb-2">
-            {[
-              { key: 'ledger', label: `Account Ledger (${d.ledger?.length ?? 0})` },
-              { key: 'purchases', label: `Purchases & Payments (${d.purchases.length})` },
-              { key: 'debits', label: `Debit Notes (${d.debitNotes?.length ?? 0})` },
-            ].map((t) => (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => setTab(t.key as typeof tab)}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium border ${
-                  tab === t.key
-                    ? 'bg-brand text-brand-on border-brand'
-                    : 'bg-surface text-ink-secondary border-line hover:text-ink'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            label="Supplier records"
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              { id: 'ledger', label: 'Account' },
+              { id: 'purchases', label: `Bills and payments (${d.purchases.length + d.payments.length})` },
+              { id: 'debits', label: `Debit notes (${d.debitNotes?.length ?? 0})` },
+            ]}
+          />
 
           {tab === 'ledger' && (
-            <Card className="p-4">
-              <h2 className="text-sm font-semibold text-ink mb-3">Chronological Supplier Ledger</h2>
-              {!(d.ledger ?? []).length ? (
-                <p className="text-xs text-ink-secondary py-6 text-center">No ledger transactions yet</p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-left">
-                    <thead className="border-b border-line text-ink-secondary uppercase">
-                      <tr>
-                        <th className="py-2 pr-3">Date</th>
-                        <th className="py-2 px-3">Type</th>
-                        <th className="py-2 px-3">Reference</th>
-                        <th className="py-2 px-3 text-right">Payable (+)</th>
-                        <th className="py-2 px-3 text-right">Paid/Return (-)</th>
-                        <th className="py-2 pl-3 text-right">Balance</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line">
-                      {d.ledger?.map((row, i) => (
-                        <tr key={`${row.reference}-${i}`}>
-                          <td className="py-2 pr-3 text-ink-secondary">{formatDate(row.date)}</td>
-                          <td className="py-2 px-3">
-                            <StatusBadge status={row.type} />
-                          </td>
-                          <td className="py-2 px-3 font-medium text-ink">
-                            {row.reference}
-                            {row.notes && (
-                              <span className="block text-[11px] text-ink-muted font-normal">
-                                {row.notes}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right">
-                            {row.credit > 0 ? formatCurrency(row.credit, currency) : '-'}
-                          </td>
-                          <td className="py-2 px-3 text-right text-status-successText">
-                            {row.debit > 0 ? formatCurrency(row.debit, currency) : '-'}
-                          </td>
-                          <td className="py-2 pl-3 text-right font-semibold text-ink">
-                            {formatCurrency(row.balance, currency)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </Card>
+            <AccountTable
+              currency={currency}
+              entries={d.ledger ?? []}
+              side="supplier"
+            />
           )}
 
           {tab === 'purchases' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <Card className="p-4">
-                <h2 className="text-sm font-semibold text-ink mb-3">Purchase History</h2>
-                {d.purchases.length ? (
-                  <div className="divide-y divide-line">
-                    {d.purchases.map((pur) => (
-                      <Link
-                        key={pur.id}
-                        to={`/purchases/${pur.id}`}
-                        className="py-2.5 flex items-center justify-between hover:bg-surface-subtle/60 px-2 -mx-2 rounded"
-                      >
-                        <div>
-                          <p className="text-sm font-medium text-brand">{pur.purchaseNumber}</p>
-                          <p className="text-xs text-ink-secondary">{formatDate(pur.purchaseDate)}</p>
-                        </div>
-                        <div className="text-right">
-                          <p className="text-sm font-medium">{formatCurrency(pur.grandTotal, currency)}</p>
-                          <StatusBadge status={pur.status} />
-                        </div>
-                      </Link>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-ink-secondary py-6 text-center">No purchases yet</p>
-                )}
-              </Card>
-
-              <Card className="p-4">
-                <h2 className="text-sm font-semibold text-ink mb-3">Payment History</h2>
-                {d.payments.length ? (
-                  <div className="divide-y divide-line">
-                    {d.payments.map((pay) => (
-                      <div key={pay.id} className="py-2.5 flex items-center justify-between">
-                        <div>
-                          <p className="text-sm font-medium text-ink">{pay.paymentNumber}</p>
-                          <p className="text-xs text-ink-secondary uppercase">
-                            {formatDate(pay.paymentDate)} • {pay.paymentMethod.replace(/_/g, ' ')}
-                          </p>
-                        </div>
-                        <p className="text-sm font-semibold text-ink">
-                          {formatCurrency(pay.amount, currency)}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-ink-secondary py-6 text-center">No payments yet</p>
-                )}
-              </Card>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <Sheet title="Purchase bills">
+                <DataTable
+                  bare
+                  columns={billColumns}
+                  data={d.purchases}
+                  rowKey={(pur) => pur.id}
+                  emptyTitle="No bills yet"
+                  emptyMessage="Bills from this supplier show up here."
+                />
+              </Sheet>
+              <Sheet title="Payments made">
+                <DataTable
+                  bare
+                  columns={paymentColumns}
+                  data={d.payments}
+                  rowKey={(pay) => pay.id}
+                  emptyTitle="No payments yet"
+                  emptyMessage="Money you pay this supplier shows up here."
+                />
+              </Sheet>
             </div>
           )}
 
           {tab === 'debits' && (
-            <Card className="p-4">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-sm font-semibold text-ink">Debit Notes</h2>
-                <Link to="/purchases/returns" className="text-xs text-brand hover:underline font-medium">
-                  Manage Purchase Returns &amp; Debit Notes
-                </Link>
-              </div>
-              {!(d.debitNotes ?? []).length ? (
-                <p className="text-xs text-ink-secondary py-6 text-center">No debit notes issued</p>
-              ) : (
-                <div className="divide-y divide-line">
-                  {d.debitNotes?.map((dn) => (
-                    <div key={dn.id} className="py-2.5 flex items-center justify-between text-xs">
-                      <div>
-                        <p className="font-medium text-ink">{dn.debitNoteNumber}</p>
-                        <p className="text-ink-secondary">{formatDate(dn.issueDate)}</p>
-                      </div>
-                      <div className="text-right">
-                        <p className="font-semibold text-ink">
-                          Remaining: {formatCurrency(dn.remainingAmount, currency)} /{' '}
-                          {formatCurrency(dn.totalAmount, currency)}
-                        </p>
-                        <StatusBadge status={dn.status} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </Card>
+            <>
+              <DataTable
+                columns={debitColumns}
+                data={d.debitNotes ?? []}
+                rowKey={(dn) => dn.id}
+                emptyTitle="No debit notes yet"
+                emptyMessage="You get one when you send goods back."
+              />
+              <Link to="/purchases/returns" className="inline-block text-sm font-semibold text-brand hover:underline">
+                Open purchase returns
+              </Link>
+            </>
           )}
         </>
       )}
+
+      <MoneyForm open={paying} onClose={() => setPaying(false)} side="supplier" partyId={id} />
+      <QuickAddSupplierModal open={editing} onClose={() => setEditing(false)} editing={d?.supplier} />
     </div>
   );
 }

@@ -1,3 +1,10 @@
+/*
+ * White paper, navy ink.
+ * White is the main colour and LedgerFlow's navy frames it.
+ * Each module has one strong colour. It goes on its icon, its open tab and the button to press first, and never
+ * on whole bars or backgrounds.
+ * Green, amber and red are also kept for what they mean: settled, still open, and late or cancelled.
+ */
 :root {
   color-scheme: light;
 
@@ -6,47 +13,59 @@
   --color-brand-light: #E8EFF5;
   --color-on-brand: #FFFFFF;
 
-  --color-bg: #F5F7FA;
+  --area-today: #3F6F90;
+  --area-sell: #1A5FCB;
+  --area-buy: #C2520A;
+  --area-stock: #0A7A80;
+  --area-money: #1B7F3E;
+  --area-reports: #6B43BF;
+  --area-setup: #94285F;
+  --color-accent: var(--color-brand);
+  --color-accent-ink: var(--color-brand);
+  --color-on-accent: #FFFFFF;
+
+  /* Navy surfaces: the header, and the counterfoil beside every form */
+  --color-bar: #183B56;
+  --color-bar-raised: #2A506F;
+  --color-on-bar: #FFFFFF;
+  --color-on-bar-muted: #BACDDC;
+
+  /* The desk is a shade off white, so that the white sheets on it stand out. */
+  --color-bg: #F8FAFC;
   --color-surface: #FFFFFF;
-  --color-surface-subtle: #EEF2F6;
+  --color-surface-subtle: #F3F6F9;
   --color-surface-elevated: #FFFFFF;
 
-  --color-text: #17212B;
-  --color-text-secondary: #657180;
-  --color-text-muted: #84909D;
+  --color-text: #111C26;
+  --color-text-secondary: #465564;
+  --color-text-muted: #5F6E7C;
 
-  --color-border: #DCE3E9;
-  --color-border-strong: #C5D0DA;
+  --color-border: #D7E0E8;
+  --color-border-strong: #8496A5;
 
-  --color-success-text: #166534;
-  --color-success-bg: #F0FDF4;
-  --color-success-border: #BBF7D0;
+  --color-success-text: #15803D;
+  --color-success-bg: #EDF8F1;
+  --color-success-border: #9BD3B0;
 
-  --color-warning-text: #92400E;
-  --color-warning-bg: #FFFBEB;
-  --color-warning-border: #FDE68A;
+  --color-warning-text: #8F5A00;
+  --color-warning-bg: #FDF3E1;
+  --color-warning-border: #EDBE7E;
 
-  --color-error-text: #991B1B;
-  --color-error-bg: #FEF2F2;
-  --color-error-border: #FECACA;
+  --color-error-text: #C81E1E;
+  --color-error-bg: #FDEEEE;
+  --color-error-border: #F0A9A9;
 
-  --color-chart-primary: #183B56;
-  --color-chart-secondary: #4A7A9B;
-  --color-chart-tertiary: #2A8C6E;
-  --color-chart-grid: #E6ECF1;
+  /* Sales, purchases, expenses, profit: checked for colour-blind separation on white. Then dues and stock. */
+  --chart-1: #1D5C99;
+  --chart-2: #C9761A;
+  --chart-3: #B3372F;
+  --chart-4: #2A8C6E;
+  --chart-5: #4A7A9B;
+  --chart-grid: #E3E9EF;
 
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-
-  --control-height: 40px;
-  --control-height-sm: 36px;
-  --sidebar-width: 260px;
-  --topbar-height: 64px;
-  --navbar-height: 65px;
-
-  --shadow-card: 0 1px 2px rgba(23, 33, 43, 0.04);
-  --shadow-modal: 0 10px 28px rgba(23, 33, 43, 0.14);
+  --shadow-card: 0 1px 2px rgba(15, 32, 48, 0.05), 0 10px 24px -18px rgba(15, 32, 48, 0.28);
+  --shadow-button: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(15, 32, 48, 0.24);
+  --shadow-modal: 0 2px 6px rgba(15, 32, 48, 0.12), 0 32px 64px -20px rgba(15, 32, 48, 0.45);
 }
 
 html.dark {
@@ -54,38 +73,68 @@ html.dark {
 
   --color-brand: #8FB5CF;
   --color-brand-hover: #A8C9DD;
-  --color-brand-light: #1F3242;
+  --color-brand-light: #1C3040;
   --color-on-brand: #0F1720;
 
-  --color-bg: #0F1720;
-  --color-surface: #16212B;
-  --color-surface-subtle: #1C2A36;
-  --color-surface-elevated: #22313E;
+  /* Buttons and icon squares stay as strong as on white. Words and lines need a lighter shade on a dark page. */
+  --area-sell: #2A6FDD;
+  --area-reports: #7A52CE;
+  --area-setup: #A93470;
+  --area-today-ink: #8FB5CF;
+  --area-sell-ink: #7FB2FA;
+  --area-buy-ink: #F39A5E;
+  --area-stock-ink: #55C5CA;
+  --area-money-ink: #6BCB8B;
+  --area-reports-ink: #B9A2F2;
+  --area-setup-ink: #EE92B8;
+
+  --color-bar: #1B3448;
+  --color-bar-raised: #2A4A63;
+  --color-on-bar: #EDF2F6;
+  --color-on-bar-muted: #A9BDCC;
+
+  --color-bg: #0C131A;
+  --color-surface: #121B24;
+  --color-surface-subtle: #1A2632;
+  --color-surface-elevated: #17222D;
 
   --color-text: #EDF2F6;
-  --color-text-secondary: #A8B5C0;
-  --color-text-muted: #7D8D9B;
+  --color-text-secondary: #B2BFCA;
+  --color-text-muted: #8C9BA8;
 
   --color-border: #2B3C49;
-  --color-border-strong: #374B5B;
+  --color-border-strong: #5F7485;
 
-  --color-success-text: #86EFAC;
-  --color-success-bg: #122920;
-  --color-success-border: #1F4A37;
+  --color-success-text: #7DDCA0;
+  --color-success-bg: #12291E;
+  --color-success-border: #27543C;
 
-  --color-warning-text: #FCD34D;
+  --color-warning-text: #F7C35F;
   --color-warning-bg: #2B2414;
-  --color-warning-border: #4D3D1C;
+  --color-warning-border: #5C481D;
 
-  --color-error-text: #FCA5A5;
-  --color-error-bg: #2E1719;
-  --color-error-border: #58282C;
+  --color-error-text: #FF9C9C;
+  --color-error-bg: #311A1D;
+  --color-error-border: #6B2F35;
 
-  --color-chart-primary: #8FB5CF;
-  --color-chart-secondary: #5B8CAD;
-  --color-chart-tertiary: #4CAF8C;
-  --color-chart-grid: #253441;
+  --chart-1: #5B95D6;
+  --chart-2: #BE921C;
+  --chart-3: #C94A52;
+  --chart-4: #3CB38C;
+  --chart-5: #6E9CBB;
+  --chart-grid: #253441;
 
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.28);
-  --shadow-modal: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-card: none;
+  --shadow-button: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  --shadow-modal: 0 32px 64px -20px rgba(0, 0, 0, 0.8);
 }
+
+/* Whatever is inside takes the colour of its module. AppLayout sets it for the open page. */
+html.dark:not([data-area]) { --color-accent: var(--area-today); }
+[data-area='today'] { --color-accent: var(--area-today); --color-accent-ink: var(--area-today-ink, var(--area-today)); }
+[data-area='sell'] { --color-accent: var(--area-sell); --color-accent-ink: var(--area-sell-ink, var(--area-sell)); }
+[data-area='buy'] { --color-accent: var(--area-buy); --color-accent-ink: var(--area-buy-ink, var(--area-buy)); }
+[data-area='stock'] { --color-accent: var(--area-stock); --color-accent-ink: var(--area-stock-ink, var(--area-stock)); }
+[data-area='money'] { --color-accent: var(--area-money); --color-accent-ink: var(--area-money-ink, var(--area-money)); }
+[data-area='reports'] { --color-accent: var(--area-reports); --color-accent-ink: var(--area-reports-ink, var(--area-reports)); }
+[data-area='setup'] { --color-accent: var(--area-setup); --color-accent-ink: var(--area-setup-ink, var(--area-setup)); }

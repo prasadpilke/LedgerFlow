@@ -1,26 +1,18 @@
-import { and, asc, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
+import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import {
-  customers,
-  expenseCategories,
-  expenses,
-  payments,
-  productBatches,
-  productCategories,
-  products,
-  purchaseReturns,
-  purchases,
-  salesInvoiceItems,
-  salesInvoices,
-  salesReturns,
-  stockBalances,
-  stockMovements,
-  suppliers,
-  units,
-  users,
-  warehouses,
-} from '../../database/schema.js';
-import type { DatabaseProvider } from '../../providers/interfaces.js';
-import { dec, round2, todayIsoDate } from '../../utils/money.js';
+  customerBalance,
+  expenseFlow,
+  indianDay,
+  livePurchase,
+  liveSale,
+  purchaseFlow,
+  salesFlow,
+  salesLines,
+  stockWorth,
+  supplierBalance,
+} from '../../utils/ledger.js';
+import { dec, isoDaysAfter, round2, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 
 export interface ReportFilter {
@@ -36,94 +28,105 @@ export interface ReportFilter {
   exportAll?: boolean;
 }
 
-export function toCsv(
-  headers: string[],
-  rows: Array<Array<string | number | boolean | null | undefined>>,
-): string {
-  const escape = (val: string | number | boolean | null | undefined) => {
-    const str = val === null || val === undefined ? '' : String(val);
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-      return `"${str.replace(/"/g, '""')}"`;
-    }
-    return str;
+type Row = Record<string, string | null>;
+type Cell = string | number | boolean | null | undefined;
+
+/** A CSV file. Text that a spreadsheet would run as a formula gets a ' in front. */
+export function toCsv(headers: string[], rows: Cell[][]): string {
+  const escape = (val: Cell) => {
+    const text = val === null || val === undefined ? '' : String(val);
+    const safe = /^[=+\-@\t]/.test(text) && Number.isNaN(Number(text)) ? `'${text}` : text;
+    return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
   };
-  return [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))].join('\n');
+  return [headers, ...rows].map((r) => r.map(escape).join(',')).join('\n');
 }
 
+const all = async (tx: AppDb, query: SQL) => (await tx.execute(query)).rows as Row[];
+const one = async (tx: AppDb, query: SQL) => (await all(tx, query))[0];
+
+const period = (f: { fromDate?: string; toDate?: string }) => ({ from: f.fromDate, to: f.toDate });
+
+const between = (column: SQL, f: ReportFilter) =>
+  sql`${f.fromDate ? sql`AND ${column} >= ${f.fromDate}` : sql``} ${f.toDate ? sql`AND ${column} <= ${f.toDate}` : sql``}`;
+
+/** Looks for the text in any of these columns. */
+const matches = (f: ReportFilter, ...columns: string[]) =>
+  f.search
+    ? sql`AND (${sql.join(
+        columns.map((c) => sql`${sql.raw(c)} ILIKE ${`%${f.search}%`}`),
+        sql` OR `,
+      )})`
+    : sql``;
+
+const onePage = (f: ReportFilter) =>
+  f.exportAll ? sql`` : sql`LIMIT ${f.limit} OFFSET ${(f.page - 1) * f.limit}`;
+
+/** How a quantity of the product p is written: its unit, and the loose piece when it has one. */
+const UNIT = sql.raw(`u.short_name AS "unitShortName", lu.short_name AS "looseUnitShortName",
+  p.pieces_per_unit AS "piecesPerUnit"`);
+const UNIT_JOIN = sql.raw(
+  'INNER JOIN units u ON u.id = p.unit_id LEFT JOIN units lu ON lu.id = p.loose_unit_id',
+);
+
+/** Both of these reports are about a period, and start with the month that is running. */
+const monthOr = (query: { fromDate?: string; toDate?: string }) => {
+  const toDate = query.toDate || todayIsoDate();
+  return { fromDate: query.fromDate || `${toDate.slice(0, 7)}-01`, toDate };
+};
+
+/**
+ * What the reports show. Sales, returns, purchases and dues come from utils/ledger.ts, like in the
+ * books and on the dashboard, so the same question has the same answer everywhere.
+ */
 export class ReportsService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
   async salesReport(organizationId: string, f: ReportFilter) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [
-        eq(salesInvoices.organizationId, organizationId),
-        isNull(salesInvoices.deletedAt),
-        sql`${salesInvoices.docType} IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')`,
-        sql`${salesInvoices.status} IN ('finalized', 'partially_paid', 'paid')`,
-      ];
-      if (f.fromDate) conditions.push(sql`${salesInvoices.invoiceDate} >= ${f.fromDate}`);
-      if (f.toDate) conditions.push(sql`${salesInvoices.invoiceDate} <= ${f.toDate}`);
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(
-          or(
-            ilike(salesInvoices.invoiceNumber, pattern),
-            ilike(salesInvoices.customerNameSnapshot, pattern),
-          )!,
-        );
-      }
-
-      const whereClause = and(...conditions);
-
-      const [totals] = await tx
-        .select({
-          count: sql<number>`count(*)::int`,
-          grossRevenue: sql<string>`COALESCE(SUM(${salesInvoices.grandTotal}), 0)::numeric(14,2)`,
-          netRevenueExclTax: sql<string>`COALESCE(SUM(${salesInvoices.taxableAmount}), 0)::numeric(14,2)`,
-          taxCollected: sql<string>`COALESCE(SUM(${salesInvoices.taxAmount}), 0)::numeric(14,2)`,
-          costOfGoodsSold: sql<string>`COALESCE(SUM(${salesInvoices.costTotal}), 0)::numeric(14,2)`,
-          cashReceived: sql<string>`COALESCE(SUM(${salesInvoices.paidAmount}), 0)::numeric(14,2)`,
-          outstanding: sql<string>`COALESCE(SUM(${salesInvoices.balanceDue}), 0)::numeric(14,2)`,
-        })
-        .from(salesInvoices)
-        .where(whereClause);
-
-      const orderDir = f.sortOrder === 'asc' ? asc : desc;
-      const orderCol =
-        f.sortBy === 'grandTotal'
-          ? orderDir(salesInvoices.grandTotal)
-          : orderDir(salesInvoices.invoiceDate);
-
-      const q = tx
-        .select()
-        .from(salesInvoices)
-        .where(whereClause)
-        .orderBy(orderCol, desc(salesInvoices.createdAt));
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
-      const enriched = rows.map((r) => {
-        const netRev = dec(r.taxableAmount);
-        const cogs = dec(r.costTotal);
-        return {
-          ...r,
-          estimatedGrossProfit: round2(netRev.minus(cogs)),
-        };
-      });
-
-      const estimatedGrossProfit = round2(
-        dec(totals.netRevenueExclTax).minus(dec(totals.costOfGoodsSold)),
+      const where = sql`si.organization_id = ${organizationId} AND ${liveSale('si')}
+        ${between(sql`si.invoice_date`, f)}
+        ${matches(f, 'si.invoice_number', 'si.customer_name_snapshot', 'si.customer_gstin_snapshot')}`;
+      const order = sql.raw(
+        `${f.sortBy === 'grandTotal' ? 'si.grand_total' : 'si.invoice_date'} ${f.sortOrder === 'asc' ? 'ASC' : 'DESC'}`,
       );
 
+      const totals = await one(
+        tx,
+        sql`SELECT COUNT(*)::int AS count,
+                   COALESCE(SUM(si.grand_total * si.exchange_rate), 0)::numeric(14,2) AS "grossRevenue",
+                   COALESCE(SUM((si.grand_total - si.tax_amount) * si.exchange_rate), 0)::numeric(14,2) AS "netRevenueExclTax",
+                   COALESCE(SUM(si.tax_amount * si.exchange_rate), 0)::numeric(14,2) AS "taxCollected",
+                   COALESCE(SUM(CASE WHEN si.doc_type = 'sales_adjustment' THEN 0 ELSE si.cost_total END), 0)::numeric(14,2) AS "costOfGoodsSold",
+                   COALESCE(SUM(si.paid_amount * si.exchange_rate), 0)::numeric(14,2) AS "cashReceived",
+                   COALESCE(SUM(si.balance_due * si.exchange_rate), 0)::numeric(14,2) AS outstanding
+            FROM sales_invoices si WHERE ${where}`,
+      );
+      // Bills in dollars are shown in rupees, so that the column can be added up.
+      const rows = await all(
+        tx,
+        sql`SELECT si.id, si.invoice_number AS "invoiceNumber", si.invoice_date::text AS "invoiceDate",
+                   COALESCE(si.customer_name_snapshot, 'Walk-in customer') AS "customerNameSnapshot",
+                   si.customer_gstin_snapshot AS "customerGstin", si.place_of_supply AS "placeOfSupply", si.status,
+                   (si.taxable_amount * si.exchange_rate)::numeric(14,2) AS "taxableAmount",
+                   (si.cgst_amount * si.exchange_rate)::numeric(14,2) AS "cgstAmount",
+                   (si.sgst_amount * si.exchange_rate)::numeric(14,2) AS "sgstAmount",
+                   (si.igst_amount * si.exchange_rate)::numeric(14,2) AS "igstAmount",
+                   (si.tax_amount * si.exchange_rate)::numeric(14,2) AS "taxAmount",
+                   (si.grand_total * si.exchange_rate)::numeric(14,2) AS "grandTotal",
+                   (si.paid_amount * si.exchange_rate)::numeric(14,2) AS "paidAmount",
+                   (si.balance_due * si.exchange_rate)::numeric(14,2) AS "balanceDue",
+                   ((si.grand_total - si.tax_amount) * si.exchange_rate
+                     - CASE WHEN si.doc_type = 'sales_adjustment' THEN 0 ELSE si.cost_total END)::numeric(14,2) AS "estimatedGrossProfit"
+            FROM sales_invoices si WHERE ${where}
+            ORDER BY ${order}, si.created_at DESC ${onePage(f)}`,
+      );
       return {
-        ...buildPaginatedResult(enriched, totals.count, f.page, f.limit),
+        ...buildPaginatedResult(rows, Number(totals.count), f.page, f.limit),
         summary: {
           ...totals,
-          estimatedGrossProfit,
-          valuationNote:
-            'Gross profit uses weighted average / product cost snapshots recorded at invoice finalization.',
+          estimatedGrossProfit: round2(
+            dec(totals.netRevenueExclTax ?? 0).minus(dec(totals.costOfGoodsSold ?? 0)),
+          ),
         },
       };
     });
@@ -131,140 +134,83 @@ export class ReportsService {
 
   async productSalesReport(organizationId: string, f: ReportFilter) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [
-        eq(salesInvoices.organizationId, organizationId),
-        isNull(salesInvoices.deletedAt),
-        sql`${salesInvoices.docType} IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')`,
-        sql`${salesInvoices.status} IN ('finalized', 'partially_paid', 'paid')`,
-      ];
-      if (f.fromDate) conditions.push(sql`${salesInvoices.invoiceDate} >= ${f.fromDate}`);
-      if (f.toDate) conditions.push(sql`${salesInvoices.invoiceDate} <= ${f.toDate}`);
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(
-          or(
-            ilike(salesInvoiceItems.productNameSnapshot, pattern),
-            ilike(salesInvoiceItems.skuSnapshot, pattern),
-          )!,
-        );
-      }
-
-      const whereClause = and(...conditions);
-
-      const rows = await tx
-        .select({
-          productId: salesInvoiceItems.productId,
-          productName: sql<string>`MAX(${salesInvoiceItems.productNameSnapshot})`,
-          sku: sql<string>`MAX(${salesInvoiceItems.skuSnapshot})`,
-          quantitySold: sql<string>`COALESCE(SUM(${salesInvoiceItems.quantity}), 0)::numeric(14,2)`,
-          taxableAmount: sql<string>`COALESCE(SUM(${salesInvoiceItems.taxableAmount}), 0)::numeric(14,2)`,
-          taxAmount: sql<string>`COALESCE(SUM(${salesInvoiceItems.taxAmount}), 0)::numeric(14,2)`,
-          revenue: sql<string>`COALESCE(SUM(${salesInvoiceItems.lineTotal}), 0)::numeric(14,2)`,
-          cogs: sql<string>`COALESCE(SUM(${salesInvoiceItems.quantity} * ${salesInvoiceItems.costPriceSnapshot}), 0)::numeric(14,2)`,
-        })
-        .from(salesInvoiceItems)
-        .innerJoin(salesInvoices, eq(salesInvoices.id, salesInvoiceItems.invoiceId))
-        .where(whereClause)
-        .groupBy(salesInvoiceItems.productId)
-        .orderBy(desc(sql`SUM(${salesInvoiceItems.lineTotal})`));
-
-      const enriched = rows.map((r) => ({
-        ...r,
-        grossProfit: round2(dec(r.taxableAmount).minus(dec(r.cogs))),
-      }));
-
-      const paged = f.exportAll
-        ? enriched
-        : enriched.slice((f.page - 1) * f.limit, f.page * f.limit);
-
-      return buildPaginatedResult(paged, enriched.length, f.page, f.limit);
+      const rows = await all(
+        tx,
+        sql`SELECT p.id AS "productId", p.name AS "productName", p.sku, ${UNIT},
+                   SUM(l.quantity)::numeric(14,3) AS "quantitySold",
+                   SUM(l.taxable)::numeric(14,2) AS "taxableAmount",
+                   SUM(l.tax)::numeric(14,2) AS "taxAmount",
+                   SUM(l.gross)::numeric(14,2) AS revenue,
+                   SUM(l.cost)::numeric(14,2) AS cogs,
+                   SUM(l.taxable - l.cost)::numeric(14,2) AS "grossProfit",
+                   COUNT(*) OVER ()::int AS count
+            FROM ${salesLines(organizationId, period(f))} l
+            INNER JOIN products p ON p.id = l.product_id ${UNIT_JOIN}
+            WHERE TRUE ${matches(f, 'p.name', 'p.sku')}
+            GROUP BY p.id, p.name, p.sku, u.short_name, lu.short_name, p.pieces_per_unit
+            ORDER BY SUM(l.gross) DESC, p.name ${onePage(f)}`,
+      );
+      return buildPaginatedResult(rows, Number(rows[0]?.count ?? 0), f.page, f.limit);
     });
   }
 
   async customerSalesReport(organizationId: string, f: ReportFilter) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [
-        eq(salesInvoices.organizationId, organizationId),
-        isNull(salesInvoices.deletedAt),
-        sql`${salesInvoices.docType} IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')`,
-        sql`${salesInvoices.status} IN ('finalized', 'partially_paid', 'paid')`,
-      ];
-      if (f.fromDate) conditions.push(sql`${salesInvoices.invoiceDate} >= ${f.fromDate}`);
-      if (f.toDate) conditions.push(sql`${salesInvoices.invoiceDate} <= ${f.toDate}`);
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(ilike(salesInvoices.customerNameSnapshot, pattern));
-      }
-
-      const rows = await tx
-        .select({
-          customerKey: sql<string>`COALESCE(${salesInvoices.customerId}::text, 'walk_in')`,
-          customerName: sql<string>`MAX(${salesInvoices.customerNameSnapshot})`,
-          invoiceCount: sql<number>`COUNT(*)::int`,
-          taxableAmount: sql<string>`COALESCE(SUM(${salesInvoices.taxableAmount}), 0)::numeric(14,2)`,
-          taxAmount: sql<string>`COALESCE(SUM(${salesInvoices.taxAmount}), 0)::numeric(14,2)`,
-          totalInvoiced: sql<string>`COALESCE(SUM(${salesInvoices.grandTotal}), 0)::numeric(14,2)`,
-          totalPaid: sql<string>`COALESCE(SUM(${salesInvoices.paidAmount}), 0)::numeric(14,2)`,
-          balanceDue: sql<string>`COALESCE(SUM(${salesInvoices.balanceDue}), 0)::numeric(14,2)`,
-        })
-        .from(salesInvoices)
-        .where(and(eq(salesInvoices.organizationId, organizationId), ...conditions))
-        .groupBy(sql`COALESCE(${salesInvoices.customerId}::text, 'walk_in')`)
-        .orderBy(desc(sql`SUM(${salesInvoices.grandTotal})`));
-
-      const paged = f.exportAll
-        ? rows
-        : rows.slice((f.page - 1) * f.limit, f.page * f.limit);
-
-      return buildPaginatedResult(paged, rows.length, f.page, f.limit);
+      const rows = await all(
+        tx,
+        sql`SELECT COALESCE(f.customer_id::text, 'walk_in') AS "customerKey",
+                   COALESCE(c.name, 'Walk-in customers') AS "customerName",
+                   SUM(f.bills)::int AS "invoiceCount",
+                   SUM(f.taxable)::numeric(14,2) AS "taxableAmount",
+                   SUM(f.tax)::numeric(14,2) AS "taxAmount",
+                   SUM(f.gross)::numeric(14,2) AS "totalInvoiced",
+                   COALESCE(MAX(b.paid), 0)::numeric(14,2) AS "totalPaid",
+                   COALESCE(MAX(b.due), 0)::numeric(14,2) AS "balanceDue",
+                   COUNT(*) OVER ()::int AS count
+            FROM ${salesFlow(organizationId, period(f))} f
+            LEFT JOIN customers c ON c.id = f.customer_id
+            LEFT JOIN (
+              SELECT si.customer_id, SUM(si.paid_amount * si.exchange_rate) AS paid, SUM(si.balance_due * si.exchange_rate) AS due
+              FROM sales_invoices si
+              WHERE si.organization_id = ${organizationId} AND ${liveSale('si')} ${between(sql`si.invoice_date`, f)}
+              GROUP BY si.customer_id
+            ) b ON b.customer_id IS NOT DISTINCT FROM f.customer_id
+            WHERE TRUE ${matches(f, "COALESCE(c.name, 'Walk-in customers')")}
+            GROUP BY f.customer_id, c.name
+            ORDER BY SUM(f.gross) DESC ${onePage(f)}`,
+      );
+      return buildPaginatedResult(rows, Number(rows[0]?.count ?? 0), f.page, f.limit);
     });
   }
 
   async purchaseReport(organizationId: string, f: ReportFilter) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [
-        eq(purchases.organizationId, organizationId),
-        sql`${purchases.status} IN ('received', 'partially_paid', 'paid')`,
-      ];
-      if (f.fromDate) conditions.push(sql`${purchases.purchaseDate} >= ${f.fromDate}`);
-      if (f.toDate) conditions.push(sql`${purchases.purchaseDate} <= ${f.toDate}`);
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(
-          or(
-            ilike(purchases.purchaseNumber, pattern),
-            ilike(purchases.supplierNameSnapshot, pattern),
-          )!,
-        );
-      }
-
-      const whereClause = and(...conditions);
-
-      const [totals] = await tx
-        .select({
-          count: sql<number>`count(*)::int`,
-          totalPurchases: sql<string>`COALESCE(SUM(${purchases.grandTotal}), 0)::numeric(14,2)`,
-          totalTax: sql<string>`COALESCE(SUM(${purchases.taxAmount}), 0)::numeric(14,2)`,
-          totalPaid: sql<string>`COALESCE(SUM(${purchases.paidAmount}), 0)::numeric(14,2)`,
-          totalPayable: sql<string>`COALESCE(SUM(${purchases.balanceDue}), 0)::numeric(14,2)`,
-        })
-        .from(purchases)
-        .where(whereClause);
-
-      const q = tx
-        .select()
-        .from(purchases)
-        .where(whereClause)
-        .orderBy(
-          f.sortOrder === 'asc' ? asc(purchases.purchaseDate) : desc(purchases.purchaseDate),
-        );
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
+      const where = sql`p.organization_id = ${organizationId} AND ${livePurchase('p')}
+        ${between(sql`p.purchase_date`, f)}
+        ${matches(f, 'p.purchase_number', 'p.supplier_name_snapshot', 'p.supplier_invoice_number', 'p.supplier_gstin_snapshot')}`;
+      const totals = await one(
+        tx,
+        sql`SELECT COUNT(*)::int AS count,
+                   COALESCE(SUM(p.grand_total), 0)::numeric(14,2) AS "totalPurchases",
+                   COALESCE(SUM(p.tax_amount), 0)::numeric(14,2) AS "totalTax",
+                   COALESCE(SUM(p.paid_amount), 0)::numeric(14,2) AS "totalPaid",
+                   COALESCE(SUM(p.balance_due), 0)::numeric(14,2) AS "totalPayable"
+            FROM purchases p WHERE ${where}`,
+      );
+      const rows = await all(
+        tx,
+        sql`SELECT p.id, p.purchase_number AS "purchaseNumber", p.purchase_date::text AS "purchaseDate",
+                   p.supplier_invoice_number AS "supplierInvoiceNumber",
+                   p.supplier_name_snapshot AS "supplierNameSnapshot", p.supplier_gstin_snapshot AS "supplierGstin",
+                   p.supplier_state_snapshot AS "supplierState", p.status,
+                   (p.subtotal - p.discount_amount)::numeric(14,2) AS "taxableAmount",
+                   p.tax_amount AS "taxAmount", p.grand_total AS "grandTotal",
+                   p.paid_amount AS "paidAmount", p.balance_due AS "balanceDue"
+            FROM purchases p WHERE ${where}
+            ORDER BY p.purchase_date ${sql.raw(f.sortOrder === 'asc' ? 'ASC' : 'DESC')}, p.created_at DESC ${onePage(f)}`,
+      );
       return {
-        ...buildPaginatedResult(rows, totals.count, f.page, f.limit),
+        ...buildPaginatedResult(rows, Number(totals.count), f.page, f.limit),
         summary: totals,
       };
     });
@@ -272,562 +218,343 @@ export class ReportsService {
 
   async stockReport(organizationId: string, f: ReportFilter, lowStockOnly = false) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const stockAgg = tx
-        .select({
-          productId: stockBalances.productId,
-          totalQty: sql<string>`COALESCE(SUM(${stockBalances.quantity}), 0)`.as('rep_qty'),
-          weightedVal: sql<string>`COALESCE(SUM(GREATEST(${stockBalances.quantity}, 0) * CASE WHEN ${stockBalances.avgCost} > 0 THEN ${stockBalances.avgCost} ELSE 0 END), 0)`.as('rep_weighted_val'),
-          avgCost: sql<string>`CASE WHEN COALESCE(SUM(${stockBalances.quantity}), 0) > 0 THEN SUM(${stockBalances.quantity} * ${stockBalances.avgCost}) / SUM(${stockBalances.quantity}) ELSE COALESCE(MAX(${stockBalances.avgCost}), 0) END`.as('rep_avg_cost'),
-        })
-        .from(stockBalances)
-        .where(
-          f.warehouseId
-            ? and(
-                eq(stockBalances.organizationId, organizationId),
-                eq(stockBalances.warehouseId, f.warehouseId),
-              )
-            : eq(stockBalances.organizationId, organizationId),
-        )
-        .groupBy(stockBalances.productId)
-        .as('stock_rep_agg');
-
-      const conditions = [
-        eq(products.organizationId, organizationId),
-        isNull(products.deletedAt),
-        eq(products.status, 'active'),
-      ];
-      if (lowStockOnly) {
-        conditions.push(sql`COALESCE(${stockAgg.totalQty}, 0) <= ${products.minStockLevel}`);
-      }
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(or(ilike(products.name, pattern), ilike(products.sku, pattern))!);
-      }
-
-      const whereClause = and(...conditions);
-
-      const [totals] = await tx
-        .select({
-          count: sql<number>`count(*)::int`,
-          totalStockValue: sql<string>`COALESCE(SUM(CASE WHEN COALESCE(${stockAgg.weightedVal}, 0) > 0 THEN ${stockAgg.weightedVal} ELSE GREATEST(COALESCE(${stockAgg.totalQty}, 0), 0) * ${products.purchasePrice} END), 0)::numeric(14,2)`,
-          totalRetailValue: sql<string>`COALESCE(SUM(GREATEST(COALESCE(${stockAgg.totalQty}, 0), 0) * COALESCE(${products.sellingPrice}, 0)), 0)::numeric(14,2)`,
-        })
-        .from(products)
-        .leftJoin(stockAgg, eq(stockAgg.productId, products.id))
-        .where(whereClause);
-
-      const q = tx
-        .select({
-          id: products.id,
-          name: products.name,
-          sku: products.sku,
-          hsnSac: products.hsnSac,
-          categoryName: productCategories.name,
-          unitShortName: units.shortName,
-          purchasePrice: products.purchasePrice,
-          avgCost: sql<string>`CASE WHEN COALESCE(${stockAgg.avgCost}, 0) > 0 THEN ROUND(${stockAgg.avgCost}::numeric, 4) ELSE ${products.purchasePrice} END`,
-          sellingPrice: products.sellingPrice,
-          taxRate: products.taxRate,
-          minStockLevel: products.minStockLevel,
-          currentStock: sql<string>`COALESCE(${stockAgg.totalQty}, 0)`,
-          stockValue: sql<string>`ROUND((CASE WHEN COALESCE(${stockAgg.weightedVal}, 0) > 0 THEN ${stockAgg.weightedVal} ELSE COALESCE(${stockAgg.totalQty}, 0) * ${products.purchasePrice} END)::numeric, 2)`,
-          isLowStock: sql<boolean>`COALESCE(${stockAgg.totalQty}, 0) <= ${products.minStockLevel}`,
-        })
-        .from(products)
-        .leftJoin(productCategories, eq(productCategories.id, products.categoryId))
-        .innerJoin(units, eq(units.id, products.unitId))
-        .leftJoin(stockAgg, eq(stockAgg.productId, products.id))
-        .where(whereClause)
-        .orderBy(f.sortOrder === 'desc' ? desc(products.name) : asc(products.name));
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
+      const low = sql`(p.min_stock_level > 0 AND COALESCE(s.qty, 0) <= p.min_stock_level)`;
+      const from = sql`
+        FROM products p
+        LEFT JOIN product_categories pc ON pc.id = p.category_id
+        LEFT JOIN (
+          SELECT sb.product_id, SUM(sb.quantity) AS qty, SUM(sb.in_transit_quantity) AS coming,
+                 SUM(${stockWorth('sb', 'x')}) AS worth
+          FROM stock_balances sb INNER JOIN products x ON x.id = sb.product_id
+          WHERE sb.organization_id = ${organizationId}
+            ${f.warehouseId ? sql`AND sb.warehouse_id = ${f.warehouseId}` : sql``}
+          GROUP BY sb.product_id
+        ) s ON s.product_id = p.id
+        ${UNIT_JOIN}
+        WHERE p.organization_id = ${organizationId} AND p.deleted_at IS NULL AND NOT p.is_service
+          AND (p.status = 'active' OR COALESCE(s.qty, 0) <> 0)
+          ${lowStockOnly ? sql`AND ${low}` : sql``}
+          ${matches(f, 'p.name', 'p.sku', 'p.hsn_sac')}`;
+      const totals = await one(
+        tx,
+        sql`SELECT COUNT(*)::int AS count,
+                   COALESCE(SUM(s.worth), 0)::numeric(14,2) AS "totalStockValue",
+                   COALESCE(SUM((COALESCE(s.qty, 0) + COALESCE(s.coming, 0)) * COALESCE(p.selling_price, 0)), 0)::numeric(14,2) AS "totalRetailValue"
+            ${from}`,
+      );
+      const rows = await all(
+        tx,
+        sql`SELECT p.id, p.name, p.sku, p.hsn_sac AS "hsnSac", pc.name AS "categoryName", ${UNIT},
+                   p.purchase_price AS "purchasePrice", p.selling_price AS "sellingPrice", p.tax_rate AS "taxRate",
+                   p.min_stock_level AS "minStockLevel",
+                   COALESCE(s.qty, 0) AS "currentStock", COALESCE(s.coming, 0) AS "onTheWay",
+                   CASE WHEN COALESCE(s.qty, 0) + COALESCE(s.coming, 0) > 0
+                        THEN ROUND(s.worth / (s.qty + s.coming), 4) ELSE p.purchase_price END AS "avgCost",
+                   COALESCE(s.worth, 0)::numeric(14,2) AS "stockValue",
+                   ${low} AS "isLowStock"
+            ${from}
+            ORDER BY p.name ${onePage(f)}`,
+      );
       return {
-        ...buildPaginatedResult(rows, totals.count, f.page, f.limit),
+        ...buildPaginatedResult(rows, Number(totals.count), f.page, f.limit),
         summary: totals,
       };
     });
   }
 
   async warehouseStockReport(organizationId: string) {
-    return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const rows = await tx.execute(sql`
-        SELECT w.id AS warehouse_id,
-               w.name AS warehouse_name,
-               w.code AS warehouse_code,
-               COUNT(DISTINCT CASE WHEN sb.quantity > 0 THEN sb.product_id END)::int AS sku_count,
-               COALESCE(SUM(sb.quantity), 0)::numeric(14,2) AS total_units,
-               COALESCE(SUM(sb.in_transit_quantity), 0)::numeric(14,2) AS in_transit_units,
-               COALESCE(SUM(GREATEST(sb.quantity, 0) * CASE WHEN sb.avg_cost > 0 THEN sb.avg_cost ELSE p.purchase_price END), 0)::numeric(14,2) AS cost_valuation,
-               COALESCE(SUM(GREATEST(sb.quantity, 0) * COALESCE(p.selling_price, 0)), 0)::numeric(14,2) AS retail_valuation
-        FROM warehouses w
-        LEFT JOIN stock_balances sb ON sb.warehouse_id = w.id AND sb.organization_id = w.organization_id
-        LEFT JOIN products p ON p.id = sb.product_id
-        WHERE w.organization_id = ${organizationId} AND w.is_active = true
-        GROUP BY w.id, w.name, w.code
-        ORDER BY w.name ASC
-      `);
-      return rows.rows;
-    });
+    return this.dbProvider.withTenant(organizationId, async (tx) =>
+      all(
+        tx,
+        sql`SELECT w.id AS warehouse_id, w.name AS warehouse_name, w.code AS warehouse_code,
+                   COUNT(DISTINCT sb.product_id) FILTER (WHERE sb.quantity > 0)::int AS sku_count,
+                   COUNT(DISTINCT sb.product_id) FILTER (WHERE sb.in_transit_quantity > 0)::int AS in_transit_count,
+                   COALESCE(SUM(${stockWorth('sb', 'p')}), 0)::numeric(14,2) AS cost_valuation,
+                   COALESCE(SUM((sb.quantity + sb.in_transit_quantity) * COALESCE(p.selling_price, 0)), 0)::numeric(14,2) AS retail_valuation
+            FROM warehouses w
+            LEFT JOIN stock_balances sb ON sb.warehouse_id = w.id AND sb.organization_id = w.organization_id
+            LEFT JOIN products p ON p.id = sb.product_id
+            WHERE w.organization_id = ${organizationId}
+            GROUP BY w.id, w.name, w.code, w.is_active
+            HAVING w.is_active OR COALESCE(SUM(${stockWorth('sb', 'p')}), 0) <> 0
+            ORDER BY w.name`,
+      ),
+    );
   }
 
+  /**
+   * Did not sell: in stock for longer than the chosen days, and nothing sold in them.
+   * Sold slowly: at this speed the stock lasts more than twice as long as the chosen days.
+   */
   async deadAndSlowMovingReport(organizationId: string, days = 60) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() - days);
-      const cutoffDate = cutoff.toISOString().slice(0, 10);
-
-      const rows = await tx.execute(sql`
-        WITH sb_agg AS (
-          SELECT product_id,
-                 COALESCE(SUM(quantity), 0) AS qty,
-                 COALESCE(SUM(GREATEST(quantity, 0) * CASE WHEN avg_cost > 0 THEN avg_cost ELSE 0 END), 0) AS val
-          FROM stock_balances
-          WHERE organization_id = ${organizationId}
-          GROUP BY product_id
-        ),
-        sold_agg AS (
-          SELECT sii.product_id,
-                 COALESCE(SUM(sii.quantity), 0) AS sold_qty,
-                 MAX(si.invoice_date) AS last_sold_date
-          FROM sales_invoice_items sii
-          INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-          WHERE sii.organization_id = ${organizationId}
-            AND si.status IN ('finalized', 'partially_paid', 'paid')
-            AND si.invoice_date >= ${cutoffDate}
-          GROUP BY sii.product_id
-        )
-        SELECT p.id, p.name, p.sku,
-               COALESCE(sb_agg.qty, 0)::numeric(14,2) AS current_stock,
-               ROUND((CASE WHEN COALESCE(sb_agg.val, 0) > 0 THEN sb_agg.val ELSE COALESCE(sb_agg.qty, 0) * p.purchase_price END)::numeric, 2) AS stock_value,
-               COALESCE(sold_agg.sold_qty, 0)::numeric(14,2) AS sold_last_n_days,
-               sold_agg.last_sold_date
-        FROM products p
-        LEFT JOIN sb_agg ON sb_agg.product_id = p.id
-        LEFT JOIN sold_agg ON sold_agg.product_id = p.id
-        WHERE p.organization_id = ${organizationId}
-          AND p.deleted_at IS NULL
-          AND p.status = 'active'
-          AND COALESCE(sb_agg.qty, 0) > 0
-        ORDER BY COALESCE(sold_agg.sold_qty, 0) ASC, stock_value DESC
-      `);
-
-      const all = rows.rows as Array<{ sold_last_n_days: string; [k: string]: unknown }>;
-      const deadStock = all.filter((r) => Number(r.sold_last_n_days) === 0);
-      const slowMoving = all.slice(0, 25);
-
+      const cutoffDate = isoDaysAfter(-days);
+      const rows = await all(
+        tx,
+        sql`SELECT p.id, p.name, p.sku, ${UNIT},
+                   s.qty AS current_stock, s.worth::numeric(14,2) AS stock_value,
+                   COALESCE(l.sold, 0)::numeric(14,3) AS sold_last_n_days, l.last_sold_date::text AS last_sold_date
+            FROM products p
+            INNER JOIN (
+              SELECT sb.product_id, SUM(sb.quantity) AS qty, SUM(${stockWorth('sb', 'x')}) AS worth
+              FROM stock_balances sb INNER JOIN products x ON x.id = sb.product_id
+              WHERE sb.organization_id = ${organizationId}
+              GROUP BY sb.product_id HAVING SUM(sb.quantity) > 0
+            ) s ON s.product_id = p.id
+            INNER JOIN (
+              SELECT m.product_id, MIN(${indianDay('m.created_at')}) AS first_day
+              FROM stock_movements m WHERE m.organization_id = ${organizationId} GROUP BY m.product_id
+            ) m ON m.product_id = p.id
+            LEFT JOIN (
+              SELECT x.product_id, SUM(x.quantity) FILTER (WHERE x.day >= ${cutoffDate}) AS sold,
+                     MAX(x.day) FILTER (WHERE x.quantity > 0) AS last_sold_date
+              FROM ${salesLines(organizationId)} x GROUP BY x.product_id
+            ) l ON l.product_id = p.id
+            ${UNIT_JOIN}
+            WHERE p.organization_id = ${organizationId} AND p.deleted_at IS NULL AND NOT p.is_service
+              AND m.first_day < ${cutoffDate}
+            ORDER BY s.worth DESC, p.name`,
+      );
+      const sold = (r: Row) => Number(r.sold_last_n_days);
       return {
         windowDays: days,
         cutoffDate,
-        deadStock,
-        slowMoving,
+        deadStock: rows.filter((r) => sold(r) <= 0),
+        slowMoving: rows
+          .filter((r) => sold(r) > 0 && Number(r.current_stock) > 2 * sold(r))
+          .sort((a, b) => sold(a) / Number(a.current_stock) - sold(b) / Number(b.current_stock)),
       };
     });
   }
 
   async nearExpiryReport(organizationId: string, days = 45) {
-    return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const today = todayIsoDate();
-      const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() + days);
-      const cutoffStr = cutoff.toISOString().slice(0, 10);
-
-      const rows = await tx
-        .select({
-          batchId: productBatches.id,
-          batchNumber: productBatches.batchNumber,
-          expiryDate: productBatches.expiryDate,
-          quantityAvailable: productBatches.quantityAvailable,
-          costPrice: productBatches.costPrice,
-          stockValue: sql<string>`ROUND((${productBatches.quantityAvailable} * ${productBatches.costPrice})::numeric, 2)`,
-          productId: products.id,
-          productName: products.name,
-          sku: products.sku,
-          warehouseName: warehouses.name,
-          isExpired: sql<boolean>`${productBatches.expiryDate} < ${today}`,
-        })
-        .from(productBatches)
-        .innerJoin(products, eq(products.id, productBatches.productId))
-        .innerJoin(warehouses, eq(warehouses.id, productBatches.warehouseId))
-        .where(
-          and(
-            eq(productBatches.organizationId, organizationId),
-            sql`${productBatches.quantityAvailable} > 0`,
-            sql`${productBatches.expiryDate} IS NOT NULL AND ${productBatches.expiryDate} <= ${cutoffStr}`,
-          ),
-        )
-        .orderBy(asc(productBatches.expiryDate));
-
-      return rows;
-    });
+    return this.dbProvider.withTenant(organizationId, async (tx) =>
+      all(
+        tx,
+        sql`SELECT b.id AS "batchId", b.batch_number AS "batchNumber", b.expiry_date::text AS "expiryDate",
+                   b.quantity_available AS "quantityAvailable",
+                   (b.quantity_available * b.cost_price)::numeric(14,2) AS "stockValue",
+                   p.id AS "productId", p.name AS "productName", p.sku, ${UNIT}, w.name AS "warehouseName",
+                   b.expiry_date < ${todayIsoDate()} AS "isExpired"
+            FROM product_batches b
+            INNER JOIN products p ON p.id = b.product_id
+            INNER JOIN warehouses w ON w.id = b.warehouse_id
+            ${UNIT_JOIN}
+            WHERE b.organization_id = ${organizationId} AND p.track_batches
+              AND b.quantity_available > 0 AND b.expiry_date <= ${isoDaysAfter(days)}
+            ORDER BY b.expiry_date, p.name`,
+      ),
+    );
   }
 
-  async taxSummaryReport(
-    organizationId: string,
-    query: { fromDate?: string; toDate?: string },
-  ) {
+  async taxSummaryReport(organizationId: string, query: { fromDate?: string; toDate?: string }) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const today = todayIsoDate();
-      const fromDate = query.fromDate || `${today.slice(0, 7)}-01`;
-      const toDate = query.toDate || today;
+      const dateRange = monthOr(query);
+      const span = period(dateRange);
 
-      const salesSummaryRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS taxable_sales,
-          COALESCE(SUM(cgst_amount), 0)::numeric(14,2) AS cgst_output,
-          COALESCE(SUM(sgst_amount), 0)::numeric(14,2) AS sgst_output,
-          COALESCE(SUM(igst_amount), 0)::numeric(14,2) AS igst_output,
-          COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS total_output_tax,
-          COALESCE(SUM(grand_total), 0)::numeric(14,2) AS total_invoiced
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-      `);
+      const s = await one(
+        tx,
+        sql`SELECT COALESCE(SUM(f.taxable), 0)::numeric(14,2) AS taxable,
+                   COALESCE(SUM(f.cgst), 0)::numeric(14,2) AS cgst,
+                   COALESCE(SUM(f.sgst), 0)::numeric(14,2) AS sgst,
+                   COALESCE(SUM(f.igst), 0)::numeric(14,2) AS igst,
+                   COALESCE(SUM(f.tax), 0)::numeric(14,2) AS tax,
+                   COALESCE(-SUM(f.tax) FILTER (WHERE f.bills = 0), 0)::numeric(14,2) AS returned
+            FROM ${salesFlow(organizationId, span)} f`,
+      );
+      const b = await one(
+        tx,
+        sql`SELECT COALESCE(SUM(f.taxable), 0)::numeric(14,2) AS taxable,
+                   COALESCE(SUM(f.claimable), 0)::numeric(14,2) AS claimable,
+                   COALESCE(SUM(f.tax - f.claimable), 0)::numeric(14,2) AS lost
+            FROM ${purchaseFlow(organizationId, span)} f`,
+      );
+      const e = await one(
+        tx,
+        sql`SELECT COALESCE(SUM(f.claimable), 0)::numeric(14,2) AS claimable
+            FROM ${expenseFlow(organizationId, span)} f`,
+      );
+      const sums = sql.raw(
+        ['taxable', 'cgst', 'sgst', 'igst', 'tax']
+          .map((c) => `SUM(l.${c})::numeric(14,2) AS ${c === 'tax' ? 'total_tax' : `${c}_amount`}`)
+          .join(', '),
+      );
+      const byRate = await all(
+        tx,
+        sql`SELECT l.tax_rate::numeric(7,2) AS tax_rate, l.is_tax_exempt, ${sums}
+            FROM ${salesLines(organizationId, span)} l
+            GROUP BY l.tax_rate, l.is_tax_exempt ORDER BY l.tax_rate`,
+      );
+      const byHsn = await all(
+        tx,
+        sql`SELECT COALESCE(NULLIF(l.hsn, ''), 'None') AS hsn, l.tax_rate::numeric(7,2) AS tax_rate,
+                   u.short_name AS unit, SUM(l.quantity)::numeric(14,3) AS quantity, ${sums}
+            FROM ${salesLines(organizationId, span)} l
+            INNER JOIN products p ON p.id = l.product_id
+            INNER JOIN units u ON u.id = p.unit_id
+            GROUP BY 1, l.tax_rate, u.short_name ORDER BY 1, l.tax_rate`,
+      );
 
-      const exemptRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(sii.taxable_amount), 0)::numeric(14,2) AS exempt_sales
-        FROM sales_invoice_items sii
-        INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-        WHERE sii.organization_id = ${organizationId}
-          AND si.deleted_at IS NULL
-          AND si.doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND si.status IN ('finalized', 'partially_paid', 'paid')
-          AND si.invoice_date >= ${fromDate}
-          AND si.invoice_date <= ${toDate}
-          AND (sii.is_tax_exempt = true OR sii.tax_rate = 0)
-      `);
-
-      const creditNoteTaxRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS reversed_output_tax,
-               COALESCE(SUM(total_amount), 0)::numeric(14,2) AS total_sales_returns
-        FROM sales_returns
-        WHERE organization_id = ${organizationId}
-          AND status = 'completed'
-          AND return_date >= ${fromDate}
-          AND return_date <= ${toDate}
-      `);
-
-      const purchaseTaxRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS total_input_tax,
-               COALESCE(SUM(subtotal - discount_amount), 0)::numeric(14,2) AS taxable_purchases
-        FROM purchases
-        WHERE organization_id = ${organizationId}
-          AND status IN ('received', 'partially_paid', 'paid')
-          AND purchase_date >= ${fromDate}
-          AND purchase_date <= ${toDate}
-      `);
-
-      const debitNoteTaxRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS reversed_input_tax
-        FROM purchase_returns
-        WHERE organization_id = ${organizationId}
-          AND status = 'completed'
-          AND return_date >= ${fromDate}
-          AND return_date <= ${toDate}
-      `);
-
-      const slabRes = await tx.execute(sql`
-        SELECT sii.tax_rate::numeric(7,2) AS tax_rate,
-               sii.is_tax_exempt,
-               COALESCE(SUM(sii.taxable_amount), 0)::numeric(14,2) AS taxable_amount,
-               COALESCE(SUM(sii.cgst_amount), 0)::numeric(14,2) AS cgst_amount,
-               COALESCE(SUM(sii.sgst_amount), 0)::numeric(14,2) AS sgst_amount,
-               COALESCE(SUM(sii.igst_amount), 0)::numeric(14,2) AS igst_amount,
-               COALESCE(SUM(sii.tax_amount), 0)::numeric(14,2) AS total_tax
-        FROM sales_invoice_items sii
-        INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-        WHERE sii.organization_id = ${organizationId}
-          AND si.deleted_at IS NULL
-          AND si.doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND si.status IN ('finalized', 'partially_paid', 'paid')
-          AND si.invoice_date >= ${fromDate}
-          AND si.invoice_date <= ${toDate}
-        GROUP BY sii.tax_rate, sii.is_tax_exempt
-        ORDER BY sii.tax_rate ASC
-      `);
-
-      const s = salesSummaryRes.rows[0] as Record<string, string>;
-      const cn = creditNoteTaxRes.rows[0] as Record<string, string>;
-      const pu = purchaseTaxRes.rows[0] as Record<string, string>;
-      const dn = debitNoteTaxRes.rows[0] as Record<string, string>;
-      const ex = exemptRes.rows[0] as Record<string, string>;
-
-      const netOutputTax = dec(s.total_output_tax).minus(dec(cn.reversed_output_tax));
-      const netInputTax = dec(pu.total_input_tax).minus(dec(dn.reversed_input_tax));
-      const netGstPayable = netOutputTax.minus(netInputTax);
-
+      const claimable = dec(b.claimable ?? 0).plus(dec(e.claimable ?? 0));
+      const exempt = byRate
+        .filter((r) => Number(r.tax_rate) === 0)
+        .reduce((sum, r) => sum.plus(dec(r.taxable_amount ?? 0)), dec(0));
       return {
-        dateRange: { fromDate, toDate },
+        dateRange,
         summary: {
-          taxableSales: s.taxable_sales,
-          exemptSales: ex.exempt_sales,
-          cgstOutput: s.cgst_output,
-          sgstOutput: s.sgst_output,
-          igstOutput: s.igst_output,
-          grossOutputTax: s.total_output_tax,
-          creditNoteTaxReversed: cn.reversed_output_tax,
-          netOutputTax: round2(netOutputTax),
-          taxablePurchases: pu.taxable_purchases,
-          grossInputTax: pu.total_input_tax,
-          debitNoteTaxReversed: dn.reversed_input_tax,
-          netInputTax: round2(netInputTax),
-          estimatedNetGstLiability: round2(netGstPayable),
+          taxableSales: s.taxable,
+          exemptSales: round2(exempt),
+          cgstOutput: s.cgst,
+          sgstOutput: s.sgst,
+          igstOutput: s.igst,
+          netOutputTax: s.tax,
+          creditNoteTaxReversed: s.returned,
+          taxablePurchases: b.taxable,
+          netInputTax: round2(claimable),
+          expenseInputTax: e.claimable,
+          notClaimable: b.lost,
+          estimatedNetGstLiability: round2(dec(s.tax ?? 0).minus(claimable)),
         },
-        byRate: slabRes.rows,
+        byRate,
+        byHsn,
       };
     });
   }
 
-  async profitLossReport(
-    organizationId: string,
-    query: { fromDate?: string; toDate?: string },
-  ) {
+  async profitLossReport(organizationId: string, query: { fromDate?: string; toDate?: string }) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const today = todayIsoDate();
-      const fromDate = query.fromDate || `${today.slice(0, 7)}-01`;
-      const toDate = query.toDate || today;
+      const dateRange = monthOr(query);
+      const span = period(dateRange);
 
-      const salesRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(grand_total), 0)::numeric(14,2) AS gross_sales_incl_tax,
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS net_sales_excl_tax,
-          COALESCE(SUM(tax_amount), 0)::numeric(14,2) AS output_tax,
-          COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs,
-          COALESCE(SUM(paid_amount), 0)::numeric(14,2) AS invoice_collections
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-      `);
+      const s = await one(
+        tx,
+        sql`SELECT COALESCE(SUM(f.gross), 0)::numeric(14,2) AS gross, COALESCE(SUM(f.net), 0)::numeric(14,2) AS net,
+                   COALESCE(SUM(f.cost), 0)::numeric(14,2) AS cost,
+                   COALESCE(-SUM(f.net) FILTER (WHERE f.bills = 0), 0)::numeric(14,2) AS returned
+            FROM ${salesFlow(organizationId, span)} f`,
+      );
+      const categories = await all(
+        tx,
+        sql`SELECT ec.name AS "categoryName", SUM(f.net)::numeric(14,2) AS total,
+                   COALESCE(SUM(f.net) FILTER (WHERE f.paid_on <= ${dateRange.toDate}), 0)::numeric(14,2) AS paid
+            FROM ${expenseFlow(organizationId, span)} f
+            INNER JOIN expense_categories ec ON ec.id = f.category_id
+            GROUP BY ec.name ORDER BY SUM(f.net) DESC`,
+      );
+      // Journal vouchers on an income or expense head, such as depreciation or interest.
+      const vouchers = await all(
+        tx,
+        sql`SELECT a.code, a.name, a.account_group, SUM(l.debit_amount - l.credit_amount)::numeric(14,2) AS cost
+            FROM journal_voucher_lines l
+            INNER JOIN journal_vouchers v ON v.id = l.voucher_id
+            INNER JOIN accounts a ON a.id = l.account_id
+            WHERE l.organization_id = ${organizationId} AND v.deleted_at IS NULL AND v.status = 'posted'
+              AND a.account_group IN ('income', 'expenses')
+              AND v.voucher_date BETWEEN ${dateRange.fromDate} AND ${dateRange.toDate}
+            GROUP BY a.code, a.name, a.account_group HAVING SUM(l.debit_amount - l.credit_amount) <> 0
+            ORDER BY a.code`,
+      );
+      const cash = await one(
+        tx,
+        sql`SELECT COALESCE(SUM(CASE WHEN direction = 'incoming' THEN amount ELSE -amount END) FILTER (WHERE party_type = 'customer'), 0)::numeric(14,2) AS received,
+                   COALESCE(SUM(CASE WHEN direction = 'outgoing' THEN amount ELSE -amount END) FILTER (WHERE party_type = 'supplier'), 0)::numeric(14,2) AS paid
+            FROM payments
+            WHERE organization_id = ${organizationId} AND deleted_at IS NULL
+              AND payment_date BETWEEN ${dateRange.fromDate} AND ${dateRange.toDate}`,
+      );
 
-      const returnsRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(subtotal), 0)::numeric(14,2) AS returns_excl_tax
-        FROM sales_returns
-        WHERE organization_id = ${organizationId}
-          AND status = 'completed'
-          AND return_date >= ${fromDate}
-          AND return_date <= ${toDate}
-      `);
+      const voucher = (code: string) => dec(vouchers.find((v) => v.code === code)?.cost ?? 0);
+      const sum = (rows: Row[], key: string) =>
+        rows.reduce((total, r) => total.plus(dec(r[key] ?? 0)), dec(0));
+      const others = vouchers.filter((v) => v.code !== '4000' && v.code !== '5000');
+      const income = others.filter((v) => v.account_group === 'income');
+      const costs = others.filter((v) => v.account_group === 'expenses');
 
-      const expRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS expenses_total,
-               COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0)::numeric(14,2) AS expenses_paid
-        FROM expenses
-        WHERE organization_id = ${organizationId}
-          AND status != 'cancelled'
-          AND expense_date >= ${fromDate}
-          AND expense_date <= ${toDate}
-      `);
-
-      const expCatRes = await tx
-        .select({
-          categoryName: expenseCategories.name,
-          total: sql<string>`COALESCE(SUM(${expenses.amount}), 0)::numeric(14,2)`,
-        })
-        .from(expenses)
-        .innerJoin(expenseCategories, eq(expenseCategories.id, expenses.categoryId))
-        .where(
-          and(
-            eq(expenses.organizationId, organizationId),
-            sql`${expenses.status} != 'cancelled'`,
-            sql`${expenses.expenseDate} >= ${fromDate}`,
-            sql`${expenses.expenseDate} <= ${toDate}`,
-          ),
-        )
-        .groupBy(expenseCategories.name)
-        .orderBy(desc(sql`SUM(${expenses.amount})`));
-
-      const cashRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(CASE WHEN direction = 'incoming' THEN amount ELSE 0 END), 0)::numeric(14,2) AS cash_received,
-          COALESCE(SUM(CASE WHEN direction = 'outgoing' THEN amount ELSE 0 END), 0)::numeric(14,2) AS cash_paid_suppliers
-        FROM payments
-        WHERE organization_id = ${organizationId}
-          AND payment_date >= ${fromDate}
-          AND payment_date <= ${toDate}
-      `);
-
-      const s = salesRes.rows[0] as Record<string, string>;
-      const r = returnsRes.rows[0] as Record<string, string>;
-      const e = expRes.rows[0] as Record<string, string>;
-      const c = cashRes.rows[0] as Record<string, string>;
-
-      const netRevenueAfterReturns = dec(s.net_sales_excl_tax).minus(dec(r.returns_excl_tax));
-      const grossProfit = netRevenueAfterReturns.minus(dec(s.cogs));
-      const estimatedNetOperatingResult = grossProfit.minus(dec(e.expenses_total));
-
+      const sales = dec(s.net ?? 0).minus(voucher('4000'));
+      const goods = dec(s.cost ?? 0).plus(voucher('5000'));
+      const grossProfit = sales.minus(goods);
+      const expenses = sum(categories, 'total').plus(sum(costs, 'cost'));
+      const otherIncome = sum(income, 'cost').negated();
       return {
-        dateRange: { fromDate, toDate },
+        dateRange,
         summary: {
-          grossSalesInclTax: s.gross_sales_incl_tax,
-          netSalesExclTax: s.net_sales_excl_tax,
-          salesReturnsExclTax: r.returns_excl_tax,
-          netRevenueAfterReturns: round2(netRevenueAfterReturns),
-          costOfGoodsSold: s.cogs,
+          grossSalesInclTax: s.gross,
+          salesReturnsExclTax: s.returned,
+          netRevenueAfterReturns: round2(sales),
+          costOfGoodsSold: round2(goods),
           grossProfit: round2(grossProfit),
-          operatingExpenses: e.expenses_total,
-          estimatedNetOperatingResult: round2(estimatedNetOperatingResult),
-          cashReceived: c.cash_received,
-          cashPaidSuppliers: c.cash_paid_suppliers,
-          expensesPaid: e.expenses_paid,
-          outputTaxCollected: s.output_tax,
-          disclaimer:
-            'Estimated operating result = Net revenue (excl. tax & returns) minus COGS (weighted avg cost snapshot) minus recorded operating expenses.',
+          operatingExpenses: round2(expenses),
+          otherIncome: round2(otherIncome),
+          estimatedNetOperatingResult: round2(grossProfit.minus(expenses).plus(otherIncome)),
+          cashReceived: cash.received,
+          cashPaidSuppliers: cash.paid,
+          expensesPaid: round2(sum(categories, 'paid')),
         },
-        expenseBreakdown: expCatRes,
+        expenseBreakdown: [
+          ...categories,
+          ...costs.map((v) => ({ categoryName: `${v.name} (journal)`, total: v.cost })),
+        ],
       };
     });
   }
 
   async customerOutstandingReport(organizationId: string, f: ReportFilter) {
-    return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(customers.organizationId, organizationId), isNull(customers.deletedAt)];
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(or(ilike(customers.name, pattern), ilike(customers.phone, pattern))!);
-      }
-      const whereClause = and(...conditions);
-
-      const [{ count }] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(customers)
-        .where(whereClause);
-
-      const q = tx
-        .select({
-          id: customers.id,
-          name: customers.name,
-          phone: customers.phone,
-          email: customers.email,
-          creditLimit: customers.creditLimit,
-          openingBalance: customers.openingBalance,
-          invoicedTotal: sql<string>`COALESCE((SELECT SUM(si.grand_total) FROM sales_invoices si WHERE si.customer_id = ${customers.id} AND si.organization_id = ${organizationId} AND si.status IN ('finalized','partially_paid','paid')), 0)::numeric(14,2)`,
-          paidTotal: sql<string>`COALESCE((SELECT SUM(si.paid_amount) FROM sales_invoices si WHERE si.customer_id = ${customers.id} AND si.organization_id = ${organizationId} AND si.status IN ('finalized','partially_paid','paid')), 0)::numeric(14,2)`,
-          invoiceDue: sql<string>`COALESCE((SELECT SUM(si.balance_due) FROM sales_invoices si WHERE si.customer_id = ${customers.id} AND si.organization_id = ${organizationId} AND si.status IN ('finalized','partially_paid')), 0)::numeric(14,2)`,
-        })
-        .from(customers)
-        .where(whereClause)
-        .orderBy(asc(customers.name));
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
-      const enriched = rows.map((r) => ({
-        ...r,
-        totalOutstanding: round2(dec(r.openingBalance).plus(dec(r.invoiceDue))),
-      }));
-
-      return buildPaginatedResult(enriched, count, f.page, f.limit);
-    });
+    return this.partyReport(organizationId, f, 'customers');
   }
 
   async supplierOutstandingReport(organizationId: string, f: ReportFilter) {
+    return this.partyReport(organizationId, f, 'suppliers');
+  }
+
+  private async partyReport(organizationId: string, f: ReportFilter, side: 'customers' | 'suppliers') {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(suppliers.organizationId, organizationId), isNull(suppliers.deletedAt)];
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(or(ilike(suppliers.name, pattern), ilike(suppliers.phone, pattern))!);
-      }
-      const whereClause = and(...conditions);
-
-      const [{ count }] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(suppliers)
-        .where(whereClause);
-
-      const q = tx
-        .select({
-          id: suppliers.id,
-          name: suppliers.name,
-          phone: suppliers.phone,
-          email: suppliers.email,
-          openingBalance: suppliers.openingBalance,
-          purchasedTotal: sql<string>`COALESCE((SELECT SUM(p.grand_total) FROM purchases p WHERE p.supplier_id = ${suppliers.id} AND p.organization_id = ${organizationId} AND p.status IN ('received','partially_paid','paid')), 0)::numeric(14,2)`,
-          paidTotal: sql<string>`COALESCE((SELECT SUM(p.paid_amount) FROM purchases p WHERE p.supplier_id = ${suppliers.id} AND p.organization_id = ${organizationId} AND p.status IN ('received','partially_paid','paid')), 0)::numeric(14,2)`,
-          purchaseDue: sql<string>`COALESCE((SELECT SUM(p.balance_due) FROM purchases p WHERE p.supplier_id = ${suppliers.id} AND p.organization_id = ${organizationId} AND p.status IN ('received','partially_paid')), 0)::numeric(14,2)`,
-        })
-        .from(suppliers)
-        .where(whereClause)
-        .orderBy(asc(suppliers.name));
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
-      const enriched = rows.map((r) => ({
-        ...r,
-        totalOutstanding: round2(dec(r.openingBalance).plus(dec(r.purchaseDue))),
-      }));
-
-      return buildPaginatedResult(enriched, count, f.page, f.limit);
+      const table = sql.raw(side);
+      const balance =
+        side === 'customers' ? customerBalance(organizationId) : supplierBalance(organizationId);
+      const rows = await all(
+        tx,
+        sql`SELECT * , COUNT(*) OVER ()::int AS count FROM (
+              SELECT ${table}.id, ${table}.name, ${table}.phone, ${table}.email,
+                     ${table}.opening_balance AS "openingBalance", ${balance} AS "totalOutstanding"
+              FROM ${table}
+              WHERE ${table}.organization_id = ${organizationId}
+                ${matches(f, `${side}.name`, `${side}.phone`)}
+            ) t
+            WHERE t."totalOutstanding" <> 0
+            ORDER BY t."totalOutstanding" DESC, t.name ${onePage(f)}`,
+      );
+      return buildPaginatedResult(rows, Number(rows[0]?.count ?? 0), f.page, f.limit);
     });
   }
 
   async paymentReport(organizationId: string, f: ReportFilter) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(payments.organizationId, organizationId)];
-      if (f.fromDate) conditions.push(sql`${payments.paymentDate} >= ${f.fromDate}`);
-      if (f.toDate) conditions.push(sql`${payments.paymentDate} <= ${f.toDate}`);
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(
-          or(
-            ilike(payments.paymentNumber, pattern),
-            ilike(payments.referenceNumber, pattern),
-            ilike(customers.name, pattern),
-            ilike(suppliers.name, pattern),
-          )!,
-        );
-      }
-
-      const whereClause = and(...conditions);
-
-      const [totals] = await tx
-        .select({
-          count: sql<number>`count(*)::int`,
-          incomingTotal: sql<string>`COALESCE(SUM(CASE WHEN ${payments.direction} = 'incoming' THEN ${payments.amount} ELSE 0 END), 0)::numeric(14,2)`,
-          outgoingTotal: sql<string>`COALESCE(SUM(CASE WHEN ${payments.direction} = 'outgoing' THEN ${payments.amount} ELSE 0 END), 0)::numeric(14,2)`,
-        })
-        .from(payments)
-        .leftJoin(customers, eq(customers.id, payments.customerId))
-        .leftJoin(suppliers, eq(suppliers.id, payments.supplierId))
-        .where(whereClause);
-
-      const q = tx
-        .select({
-          id: payments.id,
-          paymentNumber: payments.paymentNumber,
-          direction: payments.direction,
-          partyType: payments.partyType,
-          partyName: sql<string>`COALESCE(${customers.name}, ${suppliers.name}, 'Walk-in')`,
-          paymentDate: payments.paymentDate,
-          amount: payments.amount,
-          paymentMethod: payments.paymentMethod,
-          referenceNumber: payments.referenceNumber,
-          notes: payments.notes,
-        })
-        .from(payments)
-        .leftJoin(customers, eq(customers.id, payments.customerId))
-        .leftJoin(suppliers, eq(suppliers.id, payments.supplierId))
-        .where(whereClause)
-        .orderBy(desc(payments.paymentDate), desc(payments.createdAt));
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
+      const from = sql`
+        FROM payments pay
+        LEFT JOIN customers c ON c.id = pay.customer_id
+        LEFT JOIN suppliers s ON s.id = pay.supplier_id
+        LEFT JOIN bank_accounts ba ON ba.id = pay.bank_account_id
+        WHERE pay.organization_id = ${organizationId} AND pay.deleted_at IS NULL
+          ${between(sql`pay.payment_date`, f)}
+          ${matches(f, 'pay.payment_number', 'pay.reference_number', 'c.name', 's.name')}`;
+      const totals = await one(
+        tx,
+        sql`SELECT COUNT(*)::int AS count,
+                   COALESCE(SUM(pay.amount) FILTER (WHERE pay.direction = 'incoming'), 0)::numeric(14,2) AS "incomingTotal",
+                   COALESCE(SUM(pay.amount) FILTER (WHERE pay.direction = 'outgoing'), 0)::numeric(14,2) AS "outgoingTotal"
+            ${from}`,
+      );
+      const rows = await all(
+        tx,
+        sql`SELECT pay.id, pay.payment_number AS "paymentNumber", pay.payment_date::text AS "paymentDate",
+                   pay.direction, pay.party_type AS "partyType",
+                   COALESCE(c.name, s.name, 'Walk-in customer') AS "partyName",
+                   pay.payment_method AS "paymentMethod", ba.account_name AS "accountName", pay.amount,
+                   pay.reference_number AS "referenceNumber", pay.notes
+            ${from} ORDER BY pay.payment_date DESC, pay.created_at DESC ${onePage(f)}`,
+      );
       return {
-        ...buildPaginatedResult(rows, totals.count, f.page, f.limit),
+        ...buildPaginatedResult(rows, Number(totals.count), f.page, f.limit),
         summary: totals,
       };
     });
@@ -835,59 +562,27 @@ export class ReportsService {
 
   async stockMovementsReport(organizationId: string, f: ReportFilter) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const conditions = [eq(stockMovements.organizationId, organizationId)];
-      if (f.fromDate) conditions.push(sql`${stockMovements.createdAt}::date >= ${f.fromDate}`);
-      if (f.toDate) conditions.push(sql`${stockMovements.createdAt}::date <= ${f.toDate}`);
-      if (f.warehouseId) conditions.push(eq(stockMovements.warehouseId, f.warehouseId));
-      if (f.search) {
-        const pattern = `%${f.search}%`;
-        conditions.push(
-          or(
-            ilike(products.name, pattern),
-            ilike(products.sku, pattern),
-            ilike(stockMovements.referenceNumber, pattern),
-          )!,
-        );
-      }
-
-      const whereClause = and(...conditions);
-
-      const [{ count }] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(stockMovements)
-        .innerJoin(products, eq(products.id, stockMovements.productId))
-        .where(whereClause);
-
-      const q = tx
-        .select({
-          id: stockMovements.id,
-          productName: products.name,
-          sku: products.sku,
-          warehouseName: warehouses.name,
-          movementType: stockMovements.movementType,
-          quantityChange: stockMovements.quantityChange,
-          previousBalance: stockMovements.previousBalance,
-          newBalance: stockMovements.newBalance,
-          unitCostSnapshot: stockMovements.unitCostSnapshot,
-          referenceNumber: stockMovements.referenceNumber,
-          remarks: stockMovements.remarks,
-          createdByName: users.fullName,
-          createdAt: stockMovements.createdAt,
-        })
-        .from(stockMovements)
-        .innerJoin(products, eq(products.id, stockMovements.productId))
-        .innerJoin(warehouses, eq(warehouses.id, stockMovements.warehouseId))
-        .innerJoin(users, eq(users.id, stockMovements.createdBy))
-        .where(whereClause)
-        .orderBy(desc(stockMovements.createdAt));
-
-      const rows = f.exportAll
-        ? await q
-        : await q.limit(f.limit).offset((f.page - 1) * f.limit);
-
-      return buildPaginatedResult(rows, count, f.page, f.limit);
+      const from = sql`
+        FROM stock_movements m
+        INNER JOIN products p ON p.id = m.product_id
+        INNER JOIN warehouses w ON w.id = m.warehouse_id
+        INNER JOIN users who ON who.id = m.created_by
+        ${UNIT_JOIN}
+        WHERE m.organization_id = ${organizationId}
+          ${between(indianDay('m.created_at'), f)}
+          ${f.warehouseId ? sql`AND m.warehouse_id = ${f.warehouseId}` : sql``}
+          ${matches(f, 'p.name', 'p.sku', 'm.reference_number')}`;
+      const { count } = await one(tx, sql`SELECT COUNT(*)::int AS count ${from}`);
+      const rows = await all(
+        tx,
+        sql`SELECT m.id, m.created_at AS "createdAt", ${indianDay('m.created_at')}::text AS day,
+                   p.name AS "productName", p.sku, ${UNIT}, w.name AS "warehouseName",
+                   m.movement_type AS "movementType", m.quantity_change AS "quantityChange",
+                   m.new_balance AS "newBalance", m.reference_number AS "referenceNumber", m.remarks,
+                   who.full_name AS "createdByName"
+            ${from} ORDER BY m.created_at DESC ${onePage(f)}`,
+      );
+      return buildPaginatedResult(rows, Number(count), f.page, f.limit);
     });
   }
 }
-
-export { salesReturns, purchaseReturns };

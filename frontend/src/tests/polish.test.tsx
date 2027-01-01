@@ -1,16 +1,14 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Faq } from '../components/public/landing/Faq';
-import { FeatureTabs } from '../components/public/landing/FeatureTabs';
-import { HeroCopy } from '../components/public/landing/HeroCopy';
-import { HeroShowcase } from '../components/public/landing/HeroShowcase';
-import { HowItWorks } from '../components/public/landing/HowItWorks';
 import { ProfileMenu } from '../components/layout/ProfileMenu';
-import { NAV_GROUPS } from '../config/appNavigation';
+import { BillBook } from '../components/public/BillBook';
+import { RoleView } from '../components/public/RoleView';
+import { WORK_AREAS } from '../config/appNavigation';
 import { AuthProvider } from '../providers/AuthProvider';
+import { ThemeProvider } from '../providers/ThemeProvider';
 import { ToastProvider } from '../providers/ToastProvider';
 import { apiClient } from '../services/apiClient';
 import { getInitials } from '../utils/format';
@@ -32,12 +30,12 @@ const profile = {
 };
 
 describe('Navigation icons', () => {
-  it('gives every item an icon, with no repeats inside a group', () => {
-    for (const group of NAV_GROUPS) {
-      expect(group.icon, group.label).toBeTruthy();
-      const icons = (group.children ?? []).map((c) => c.icon);
-      expect(icons.every(Boolean), group.label).toBe(true);
-      expect(new Set(icons).size, group.label).toBe(icons.length);
+  it('gives every page an icon, with no repeats inside an area', () => {
+    for (const area of WORK_AREAS) {
+      expect(area.icon, area.label).toBeTruthy();
+      const icons = area.links.map((l) => l.icon);
+      expect(icons.every(Boolean), area.label).toBe(true);
+      expect(new Set(icons).size, area.label).toBe(icons.length);
     }
   });
 });
@@ -74,7 +72,9 @@ describe('Profile menu', () => {
         <MemoryRouter>
           <ToastProvider>
             <AuthProvider>
-              <ProfileMenu onLogout={onLogout} />
+              <ThemeProvider>
+                <ProfileMenu onLogout={onLogout} />
+              </ThemeProvider>
             </AuthProvider>
           </ToastProvider>
         </MemoryRouter>
@@ -87,24 +87,24 @@ describe('Profile menu', () => {
     const menu = screen.getByRole('menu', { name: 'Profile' });
     expect(menu).toHaveTextContent('Business Owner');
     expect(menu).toHaveTextContent('+91 98765 43210');
-    expect(within(menu).getByRole('menuitem', { name: 'Business Settings' })).toHaveAttribute('href', '/settings/profile');
+    expect(within(menu).getByRole('menuitem', { name: 'Business settings' })).toHaveAttribute('href', '/settings/profile');
 
-    await user.click(within(menu).getByRole('menuitem', { name: 'Edit Profile' }));
-    const name = await screen.findByLabelText(/Full Name/);
+    await user.click(within(menu).getByRole('menuitem', { name: 'Edit profile' }));
+    const name = await screen.findByLabelText(/Full name/);
     fireEvent.change(name, { target: { value: 'Meera Shah' } });
     fireEvent.change(screen.getByLabelText(/Designation/), { target: { value: 'Partner' } });
-    await user.click(screen.getByRole('button', { name: 'Save Profile' }));
+    await user.click(screen.getByRole('button', { name: 'Save profile' }));
 
-    await waitFor(() => expect(button).toHaveTextContent('Meera Shah'));
-    expect(button).toHaveTextContent('Partner');
-    expect(button).toHaveTextContent('MS');
+    await waitFor(() => expect(button).toHaveTextContent('MS'));
     expect(apiClient.patch).toHaveBeenCalledWith(
       '/auth/profile',
       expect.objectContaining({ fullName: 'Meera Shah', designation: 'Partner' }),
     );
 
     await user.click(button);
-    await user.click(screen.getByRole('menuitem', { name: 'Log Out' }));
+    expect(screen.getByRole('menu', { name: 'Profile' })).toHaveTextContent('Meera Shah');
+    expect(screen.getByRole('menu', { name: 'Profile' })).toHaveTextContent('Partner');
+    await user.click(screen.getByRole('menuitem', { name: 'Log out' }));
     expect(onLogout).toHaveBeenCalledOnce();
   });
 
@@ -116,78 +116,27 @@ describe('Profile menu', () => {
 });
 
 describe('Landing page', () => {
-  it('shares one bill between the hero tabs', () => {
-    render(<HeroShowcase />);
-    const bill = screen.getByRole('tabpanel');
-    expect(bill).toHaveTextContent('₹21,240.00');
-    fireEvent.click(within(bill).getByRole('button', { name: 'Increase quantity' }));
-    expect(bill).toHaveTextContent('₹24,780.00');
-    fireEvent.click(screen.getByRole('tab', { name: 'Live Stock' }));
-    expect(screen.getByRole('tabpanel')).toHaveTextContent('120 PCS');
-    fireEvent.click(screen.getByRole('tab', { name: 'Create Bill' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Finalize bill' }));
-    fireEvent.click(screen.getByRole('tab', { name: 'Live Stock' }));
-    expect(screen.getByRole('tabpanel')).toHaveTextContent('92 PCS');
-    fireEvent.click(screen.getByRole('tab', { name: 'WhatsApp Share' }));
-    expect(screen.getByRole('tabpanel')).toHaveTextContent('Amount: ₹24,780.00');
+  it('fills in stock, dues and GST from the bill in the hero', () => {
+    const { container } = render(<BillBook />);
+    expect(container).toHaveTextContent('Total₹7,339.60');
+    expect(container).toHaveTextContent('Owes now₹11,539.60');
+    expect(container).toHaveTextContent('Collected so far₹19,359.60');
+    expect(container).toHaveTextContent('Nothing yet');
+    fireEvent.click(screen.getByRole('button', { name: 'One more White paint, 10 litre' }));
+    expect(container).toHaveTextContent('Total₹9,522.60');
+    expect(container).toHaveTextContent('Owes now₹13,722.60');
+    expect(container).toHaveTextContent('Collected so far₹19,692.60');
+    expect(container).toHaveTextContent('6 left');
+    expect(container).toHaveTextContent('reorder at 6');
   });
 
-  it('cycles the hero phrase, and holds it while hovered or focused', () => {
-    vi.useFakeTimers();
-    try {
-      const { container } = render(
-        <MemoryRouter>
-          <HeroCopy />
-        </MemoryRouter>,
-      );
-      const phrase = () => container.querySelector('[data-state="active"]')?.textContent;
-      const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
-      expect(phrase()).toBe('GST Billing in 15 Seconds');
-      wait(3300);
-      expect(phrase()).toBe('Multi-Godown Stock Control');
-      fireEvent.mouseEnter(container.firstElementChild!);
-      wait(10_000);
-      expect(phrase()).toBe('Multi-Godown Stock Control');
-      fireEvent.mouseLeave(container.firstElementChild!);
-      wait(3300);
-      expect(phrase()).toBe('Instant WhatsApp PDF Sharing');
-      fireEvent.focus(screen.getByRole('link', { name: /Mobile OTP/ }));
-      wait(10_000);
-      expect(phrase()).toBe('Instant WhatsApp PDF Sharing');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('moves between feature tabs with the arrow keys and works out IGST', () => {
-    render(<FeatureTabs />);
-    fireEvent.keyDown(screen.getByRole('tab', { name: 'Multi-Business Isolation' }), { key: 'ArrowDown' });
-    const godowns = screen.getByRole('tab', { name: 'Multi-Warehouse Stock' });
-    expect(godowns).toHaveAttribute('aria-selected', 'true');
-    expect(godowns).toHaveFocus();
-    fireEvent.click(screen.getByRole('tab', { name: 'Fast GST Billing' }));
-    expect(screen.getByRole('tabpanel')).toHaveTextContent('CGST (9%)');
-    fireEvent.click(screen.getByRole('button', { name: 'Karnataka' }));
-    expect(screen.getByRole('tabpanel')).toHaveTextContent('IGST (18%)₹1,800.00');
-  });
-
-  it('advances the steps by itself until one is picked', () => {
-    render(<HowItWorks />);
-    const steps = screen.getAllByRole('button');
-    fireEvent.animationEnd(screen.getByTestId('step-progress-1'));
-    expect(steps[1]).toHaveAttribute('aria-current', 'step');
-    expect(screen.getByTestId('step-progress-2')).toHaveAttribute('data-state', 'running');
-    fireEvent.click(steps[2]);
-    expect(steps[2]).toHaveAttribute('aria-current', 'step');
-    expect(screen.getByTestId('step-progress-3')).toHaveAttribute('data-state', 'held');
-  });
-
-  it('opens one question at a time', () => {
-    render(<Faq />);
-    const [first, second] = screen.getAllByRole('button');
-    expect(first).toHaveAttribute('aria-expanded', 'true');
-    fireEvent.click(second);
-    expect(first).toHaveAttribute('aria-expanded', 'false');
-    expect(second).toHaveAttribute('aria-expanded', 'true');
+  it('shows the menu each job gets', () => {
+    render(<RoleView />);
+    const job = (name: string) => within(screen.getByRole('radiogroup', { name: 'Job' })).getByRole('radio', { name });
+    expect(job('Cashier')).toBeChecked();
+    expect(screen.getByRole('heading', { name: 'Sell' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Setup' })).not.toBeInTheDocument();
+    fireEvent.click(job('Owner'));
+    expect(screen.getByRole('heading', { name: 'Setup' })).toBeInTheDocument();
   });
 });

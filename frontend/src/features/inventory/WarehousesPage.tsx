@@ -1,19 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Archive, Edit2, Eye, Plus, Warehouse as WarehouseIcon } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader, Sheet, StatusBadge } from '../../components/ui/Card';
+import { DataTable, OpenRow, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
+import { ConfirmDialog } from '../../components/ui/Modal';
+import { Select } from '../../components/ui/Select';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
 import { Textarea } from '../../components/ui/Textarea';
+import { useCanSeeCosts } from '../../hooks/useCanSeeCosts';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData } from '../../types/api';
 import { formatCurrency } from '../../utils/format';
+import { stockText } from '../../utils/stockUnits';
 
 interface WarehouseRow {
   id: string;
@@ -67,6 +71,8 @@ interface WarehouseStockRow {
   sku: string;
   variantName: string | null;
   unitShortName: string;
+  looseUnitShortName: string | null;
+  piecesPerUnit: number | null;
   quantity: string;
   inTransitQuantity: string;
   avgCost: string;
@@ -82,12 +88,20 @@ const emptyForm = {
   isDefault: false,
 };
 
+/** What a business may do with a warehouse that another business shares with it. */
+const ACCESS = {
+  read_write: 'Full use',
+  sell_only: 'Selling only',
+  read_only: 'Looking only',
+};
+
 export function WarehousesPage() {
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const canCreate = hasPermission('warehouses:create');
   const canManage = hasPermission('warehouses:edit');
+  const canSeeCosts = useCanSeeCosts();
   const currency = activeOrg?.currency || 'INR';
 
   const [includeInactive, setIncludeInactive] = useState(false);
@@ -95,6 +109,7 @@ export function WarehousesPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
 
+  const [archiving, setArchiving] = useState<WarehouseRow | null>(null);
   const [stockModalWh, setStockModalWh] = useState<WarehouseRow | null>(null);
   const [stockSearch, setStockSearch] = useState('');
   const [stockPage, setStockPage] = useState(1);
@@ -124,10 +139,10 @@ export function WarehousesPage() {
       }),
     onSuccess: () => {
       syncEntity(qc, 'inventories', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Business inventory link updated');
+      showToast('success', 'Sharing saved');
     },
     onError: (err) => {
-      showToast('error', 'Link update failed', apiErrorMessage(err));
+      showToast('error', 'The sharing was not changed', apiErrorMessage(err));
     },
   });
 
@@ -136,10 +151,10 @@ export function WarehousesPage() {
       apiClient.delete(`/warehouses/${payload.warehouseId}/links/${payload.targetBusinessId}`),
     onSuccess: () => {
       syncEntity(qc, 'inventories', { businessId: activeOrg?.organizationId });
-      showToast('success', 'Inventory unlinked from business');
+      showToast('success', 'Sharing stopped');
     },
     onError: (err) => {
-      showToast('error', 'Cannot unlink inventory', apiErrorMessage(err));
+      showToast('error', 'The sharing was not changed', apiErrorMessage(err));
     },
   });
 
@@ -172,10 +187,10 @@ export function WarehousesPage() {
       setFormOpen(false);
       setEditingId(null);
       setForm(emptyForm);
-      showToast('success', editingId ? 'Warehouse updated' : 'Warehouse created');
+      showToast('success', 'Warehouse saved');
     },
     onError: (err) => {
-      showToast('error', 'Save failed', apiErrorMessage(err));
+      showToast('error', 'The warehouse was not saved', apiErrorMessage(err));
     },
   });
 
@@ -184,11 +199,24 @@ export function WarehousesPage() {
     onSuccess: () => {
       syncEntity(qc, 'warehouses', { businessId: activeOrg?.organizationId });
       showToast('success', 'Warehouse archived');
+      setArchiving(null);
     },
     onError: (err) => {
-      showToast('error', 'Cannot archive', apiErrorMessage(err));
+      setArchiving(null);
+      showToast('error', 'The warehouse was not archived', apiErrorMessage(err));
     },
   });
+
+  const restoreMutation = useMutation({
+    mutationFn: (id: string) => apiClient.put(`/warehouses/${id}`, { isActive: true }),
+    onSuccess: () => {
+      syncEntity(qc, 'warehouses', { businessId: activeOrg?.organizationId });
+      showToast('success', 'The warehouse is back');
+    },
+    onError: (err) => showToast('error', 'The warehouse was not brought back', apiErrorMessage(err)),
+  });
+
+  const editingIsMain = Boolean(editingId && whQ.data?.find((w) => w.id === editingId)?.isDefault);
 
   const openCreate = () => {
     setEditingId(null);
@@ -214,260 +242,271 @@ export function WarehousesPage() {
       key: 'name',
       header: 'Warehouse',
       render: (w) => (
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-medium text-ink">{w.name}</span>
-            {w.isDefault && <Badge variant="info">Default</Badge>}
-            {w.isShared && <Badge variant="neutral">Shared from {w.ownerBusinessName}</Badge>}
-            {!w.isActive && <Badge variant="neutral">Archived</Badge>}
-          </div>
-          <p className="text-xs text-ink-muted font-mono">
-            {w.code}
-            {w.accessMode && w.accessMode !== 'read_write' ? ` | ${w.accessMode.replace('_', ' ')}` : ''}
-          </p>
-        </div>
+        <>
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <OpenRow
+              onClick={() => {
+                setStockModalWh(w);
+                setStockPage(1);
+                setStockSearch('');
+              }}
+            >
+              {w.name}
+            </OpenRow>
+            {w.isDefault && <Badge variant="info">Main</Badge>}
+            {!w.isActive && <StatusBadge status="archived" />}
+          </span>
+          <span className="block text-ink-secondary">
+            {w.isShared
+              ? `Shared by ${w.ownerBusinessName}, ${ACCESS[w.accessMode ?? 'read_write'].toLowerCase()}`
+              : w.code}
+          </span>
+        </>
       ),
     },
     {
       key: 'contact',
       header: 'Contact',
       render: (w) => (
-        <div className="text-xs">
-          <p className="text-ink">{w.contactPerson || '-'}</p>
-          <p className="text-ink-muted">{w.contactNumber || w.address || '-'}</p>
-        </div>
+        <>
+          {w.contactPerson || w.contactNumber || '-'}
+          <span className="block whitespace-normal text-ink-secondary">
+            {(w.contactPerson && w.contactNumber) || w.address}
+          </span>
+        </>
       ),
     },
-    { key: 'skuCount', header: 'SKUs', align: 'right', render: (w) => String(w.skuCount) },
-    { key: 'totalUnits', header: 'On Hand', align: 'right', render: (w) => Number(w.totalUnits).toFixed(2) },
-    { key: 'totalInTransit', header: 'In Transit', align: 'right', render: (w) => Number(w.totalInTransit).toFixed(2) },
-    {
-      key: 'totalValuation',
-      header: 'Cost Valuation',
-      align: 'right',
-      render: (w) => <span className="font-semibold text-ink">{formatCurrency(w.totalValuation, currency)}</span>,
-    },
+    { key: 'skuCount', header: 'Products', align: 'right', render: (w) => w.skuCount },
+    ...(canSeeCosts
+      ? [
+          {
+            key: 'totalValuation',
+            header: 'Value',
+            align: 'right' as const,
+            render: (w: WarehouseRow) => (
+              <span className="font-semibold">{formatCurrency(w.totalValuation, currency)}</span>
+            ),
+          },
+        ]
+      : []),
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
-      render: (w) => (
-        <div className="flex justify-end gap-1.5">
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setStockModalWh(w);
-              setStockPage(1);
-              setStockSearch('');
-            }}
-          >
-            <Eye className="w-3.5 h-3.5 mr-1" />
-            Stock
-          </Button>
-          {canManage && (
-            <>
+      render: (w) =>
+        canManage &&
+        !w.isShared && (
+          <RowActions>
+            {w.isActive ? (
               <Button size="sm" variant="ghost" onClick={() => openEdit(w)}>
-                <Edit2 className="w-3.5 h-3.5" />
+                Edit
               </Button>
-              {w.isActive && !w.isDefault && hasPermission('warehouses:delete') && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => archiveMutation.mutate(w.id)}
-                  disabled={archiveMutation.isPending}
-                >
-                  <Archive className="w-3.5 h-3.5 text-status-danger" />
-                </Button>
-              )}
-            </>
-          )}
-        </div>
-      ),
+            ) : (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => restoreMutation.mutate(w.id)}
+                disabled={restoreMutation.isPending}
+              >
+                Bring back
+              </Button>
+            )}
+            {w.isActive && !w.isDefault && hasPermission('warehouses:delete') && (
+              <Button size="sm" variant="ghost" onClick={() => setArchiving(w)}>
+                Archive
+              </Button>
+            )}
+          </RowActions>
+        ),
     },
   ];
 
   const stockColumns: ColumnDef<WarehouseStockRow>[] = [
-    { key: 'sku', header: 'SKU', render: (s) => <span className="font-mono text-xs">{s.sku}</span> },
     {
       key: 'productName',
       header: 'Product',
       render: (s) => (
-        <div>
-          <span className="font-medium text-ink">{s.productName}</span>
-          {s.variantName && <p className="text-xs text-ink-muted">Variant: {s.variantName}</p>}
-        </div>
+        <>
+          <span className="font-semibold">{s.productName}</span>
+          <span className="block text-ink-secondary">{[s.variantName, s.sku].filter(Boolean).join(', ')}</span>
+        </>
       ),
     },
-    { key: 'quantity', header: 'On Hand', align: 'right', render: (s) => `${s.quantity} ${s.unitShortName}` },
-    { key: 'inTransitQuantity', header: 'In Transit', align: 'right', render: (s) => s.inTransitQuantity },
-    { key: 'avgCost', header: 'Avg Cost', align: 'right', render: (s) => formatCurrency(s.avgCost, currency) },
-    { key: 'valuation', header: 'Valuation', align: 'right', render: (s) => <span className="font-semibold">{formatCurrency(s.valuation, currency)}</span> },
+    {
+      key: 'quantity',
+      header: 'In stock',
+      align: 'right',
+      render: (s) => (
+        <span className="font-semibold">
+          {stockText(s.quantity, s)}
+        </span>
+      ),
+    },
+    { key: 'inTransitQuantity', header: 'On the way', align: 'right', render: (s) => stockText(s.inTransitQuantity, s) },
+    ...(canSeeCosts
+      ? [
+          {
+            key: 'avgCost',
+            header: 'Average cost',
+            align: 'right' as const,
+            render: (s: WarehouseStockRow) => formatCurrency(s.avgCost, currency),
+          },
+          {
+            key: 'valuation',
+            header: 'Value',
+            align: 'right' as const,
+            render: (s: WarehouseStockRow) => formatCurrency(s.valuation, currency),
+          },
+        ]
+      : []),
   ];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Warehouses & Stock Locations"
-        subtitle="Manage branches, godowns, default stock location, and warehouse-wise valuation"
+        title="Warehouses"
+        subtitle="The shops, godowns and stores where you keep stock, and what each one holds."
         actions={
-          <div className="flex items-center gap-3">
-            <label className="flex items-center gap-1.5 text-xs text-ink-secondary cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeInactive}
-                onChange={(e) => setIncludeInactive(e.target.checked)}
-              />
-              Show Archived
-            </label>
-            {canCreate && (
-              <Button onClick={openCreate}>
-                <Plus className="w-4 h-4 mr-1.5" />
-                Add Warehouse
-              </Button>
-            )}
-          </div>
+          canCreate && (
+            <Button onClick={openCreate}>
+              <Plus className="h-4 w-4" />
+              New warehouse
+            </Button>
+          )
         }
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={whQ.data ?? []}
-          rowKey={(w) => w.id}
-          isLoading={whQ.isLoading}
-          emptyTitle="No warehouses configured"
-          emptyMessage="Create your primary branch or warehouse to start multi-location inventory tracking."
-        />
-      </Card>
+      <DataTable
+        columns={columns}
+        data={whQ.data ?? []}
+        rowKey={(w) => w.id}
+        isLoading={whQ.isLoading}
+        error={whQ.isError ? apiErrorMessage(whQ.error) : null}
+        emptyTitle="No warehouses yet"
+        emptyMessage="Add the shop or godown where you keep your stock."
+        filters={
+          <label className="h-10 flex items-center gap-2 text-sm text-ink cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeInactive}
+              onChange={(e) => setIncludeInactive(e.target.checked)}
+            />
+            Show archived ones too
+          </label>
+        }
+      />
 
       {activeOrg?.isOwner && canManage && ownerPoolQ.data && ownerPoolQ.data.inventories.length > 0 && (
-        <Card className="p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-line pb-3">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">
-                Multi-Business Inventory Linking
-              </h2>
-              <p className="text-xs text-ink-secondary mt-0.5">
-                Link any inventory warehouse across your businesses so multiple companies can draw and sell from the same stock pool atomically.
-              </p>
-            </div>
-            <span className="text-xs font-mono text-ink-muted">
-              {ownerPoolQ.data.businesses.length} Businesses | {ownerPoolQ.data.inventories.length} Inventories
-            </span>
-          </div>
-
-          <div className="overflow-x-auto border border-line rounded-md">
-            <table className="w-full text-xs text-left border-collapse">
-              <thead className="bg-surface-subtle border-b border-line text-ink-secondary uppercase">
-                <tr>
-                  <th className="px-3 py-2.5 font-semibold min-w-[200px]">Inventory / Warehouse</th>
-                  {ownerPoolQ.data.businesses.map((biz) => (
-                    <th key={biz.id} className="px-3 py-2.5 font-semibold min-w-[160px]">
-                      <div className="truncate">{biz.name}</div>
-                      <div className="text-[10px] font-normal text-ink-muted lowercase">
-                        {biz.businessType}
-                      </div>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {ownerPoolQ.data.inventories.map((inv) => (
-                  <tr key={inv.id} className="hover:bg-surface-subtle/40">
-                    <td className="px-3 py-3 align-top">
-                      <div className="font-medium text-ink">{inv.name}</div>
-                      <div className="text-[11px] font-mono text-ink-muted">
-                        {inv.code} | Owned by {inv.ownerBusinessName}
-                      </div>
-                    </td>
-                    {ownerPoolQ.data.businesses.map((biz) => {
-                      const link = inv.links.find((l) => l.businessId === biz.id);
-                      return (
-                        <td key={biz.id} className="px-3 py-3 align-top">
-                          <div className="space-y-1.5">
-                            <label className="inline-flex items-center gap-2 cursor-pointer text-ink font-medium">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(link)}
-                                disabled={linkMutation.isPending || unlinkMutation.isPending}
-                                onChange={(e) => {
-                                  if (e.target.checked) {
-                                    linkMutation.mutate({
-                                      warehouseId: inv.id,
-                                      targetBusinessId: biz.id,
-                                      isDefault: false,
-                                      accessMode: 'read_write',
-                                    });
-                                  } else {
-                                    unlinkMutation.mutate({
-                                      warehouseId: inv.id,
-                                      targetBusinessId: biz.id,
-                                    });
-                                  }
-                                }}
-                              />
-                              <span>{link ? 'Linked' : 'Link'}</span>
-                            </label>
-                            {link && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <select
-                                  aria-label={`Access mode for ${inv.name} in ${biz.name}`}
-                                  value={link.accessMode}
-                                  disabled={linkMutation.isPending}
-                                  onChange={(e) =>
-                                    linkMutation.mutate({
-                                      warehouseId: inv.id,
-                                      targetBusinessId: biz.id,
-                                      isDefault: link.isDefault,
-                                      accessMode: e.target.value as 'read_write' | 'sell_only' | 'read_only',
-                                    })
-                                  }
-                                  className="h-7 px-1.5 rounded border border-line bg-surface text-[11px] text-ink"
-                                >
-                                  <option value="read_write">Read &amp; Write</option>
-                                  <option value="sell_only">Sell Only</option>
-                                  <option value="read_only">Read Only</option>
-                                </select>
-                                {link.isDefault ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-brand-light text-brand font-medium text-[10px]">
-                                    Default
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={linkMutation.isPending}
-                                    onClick={() =>
-                                      linkMutation.mutate({
-                                        warehouseId: inv.id,
-                                        targetBusinessId: biz.id,
-                                        isDefault: true,
-                                        accessMode: link.accessMode,
-                                      })
-                                    }
-                                    className="text-[10px] text-brand hover:underline"
-                                  >
-                                    Make default
-                                  </button>
-                                )}
-                              </div>
+        <Sheet title="Share stock between your businesses">
+          <p className="px-4 pt-3 text-sm text-ink-secondary max-w-[70ch]">
+            Tick a business to let it use a warehouse. Every business you tick sells from the same stock.
+          </p>
+          <ul className="divide-y divide-line">
+            {ownerPoolQ.data.inventories.map((inv) => (
+              <li key={inv.id} className="px-4 py-4 grid gap-3 lg:grid-cols-[14rem_minmax(0,1fr)]">
+                <div>
+                  <p className="font-semibold text-ink">{inv.name}</p>
+                  <p className="text-sm text-ink-secondary">Belongs to {inv.ownerBusinessName}</p>
+                </div>
+                <ul className="space-y-2">
+                  {ownerPoolQ.data.businesses.map((biz) => {
+                    const link = inv.links.find((l) => l.businessId === biz.id);
+                    const owns = biz.id === inv.organizationId;
+                    return (
+                      <li key={biz.id} className="min-h-10 flex flex-wrap items-center gap-x-4 gap-y-2">
+                        <label className="w-full sm:w-64 flex items-center gap-2 text-sm font-medium text-ink cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(link)}
+                            disabled={owns || linkMutation.isPending || unlinkMutation.isPending}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                linkMutation.mutate({
+                                  warehouseId: inv.id,
+                                  targetBusinessId: biz.id,
+                                  isDefault: false,
+                                  accessMode: 'read_write',
+                                });
+                              } else {
+                                unlinkMutation.mutate({
+                                  warehouseId: inv.id,
+                                  targetBusinessId: biz.id,
+                                });
+                              }
+                            }}
+                          />
+                          {biz.name}
+                        </label>
+                        {link && (
+                          <>
+                            {owns ? (
+                              <span className="w-40 text-sm text-ink-secondary">Owner, full use</span>
+                            ) : (
+                            <div className="w-40">
+                              <Select
+                                size="sm"
+                                searchable={false}
+                                aria-label={`What ${biz.name} can do with ${inv.name}`}
+                                value={link.accessMode}
+                                disabled={linkMutation.isPending}
+                                onChange={(e) =>
+                                  linkMutation.mutate({
+                                    warehouseId: inv.id,
+                                    targetBusinessId: biz.id,
+                                    isDefault: link.isDefault,
+                                    accessMode: e.target.value as 'read_write' | 'sell_only' | 'read_only',
+                                  })
+                                }
+                              >
+                                {Object.entries(ACCESS).map(([mode, label]) => (
+                                  <option key={mode} value={mode}>
+                                    {label}
+                                  </option>
+                                ))}
+                              </Select>
+                            </div>
                             )}
-                          </div>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+                            {link.isDefault ? (
+                              <Badge variant="info">Main</Badge>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={linkMutation.isPending}
+                                onClick={() =>
+                                  linkMutation.mutate({
+                                    warehouseId: inv.id,
+                                    targetBusinessId: biz.id,
+                                    isDefault: true,
+                                    accessMode: link.accessMode,
+                                  })
+                                }
+                              >
+                                Make it the main one
+                              </Button>
+                            )}
+                          </>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </Sheet>
       )}
 
-      <Modal
+      <Slip
         open={formOpen}
         onClose={() => setFormOpen(false)}
-        title={editingId ? 'Edit Warehouse' : 'Create Warehouse'}
+        title={editingId ? 'Edit warehouse' : 'New warehouse'}
+        hint="A shop, a godown, or any place where you keep stock."
+        facts={[
+          { label: 'Name', value: form.name },
+          { label: 'Short code', value: form.code },
+          { label: 'Contact person', value: form.contactPerson },
+        ]}
       >
         <form
           className="space-y-4"
@@ -478,86 +517,101 @@ export function WarehousesPage() {
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Input
-              label="Warehouse Name"
+              label="Name"
               required
               value={form.name}
               onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
             />
             <Input
-              label="Code"
+              label="Short code"
               required
-              placeholder="e.g. MAIN, MUM-01"
+              placeholder="GODOWN-2"
               value={form.code}
               onChange={(e) => setForm((p) => ({ ...p, code: e.target.value.toUpperCase() }))}
             />
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Input
-              label="Contact Person"
+              label="Contact person (optional)"
               value={form.contactPerson}
               onChange={(e) => setForm((p) => ({ ...p, contactPerson: e.target.value }))}
             />
             <Input
-              label="Phone"
+              label="Phone (optional)"
               value={form.phone}
               onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))}
             />
           </div>
           <Textarea
-            label="Address"
+            label="Address (optional)"
             rows={2}
             value={form.address}
             onChange={(e) => setForm((p) => ({ ...p, address: e.target.value }))}
           />
-          <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.isDefault}
-              onChange={(e) => setForm((p) => ({ ...p, isDefault: e.target.checked }))}
-            />
-            Set as organization default warehouse
-          </label>
-          <div className="flex justify-end gap-2 pt-2">
+          {editingIsMain ? (
+            <p className="text-sm text-ink-secondary">
+              This is your main warehouse. To change that, make another one the main warehouse.
+            </p>
+          ) : (
+            <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.isDefault}
+                onChange={(e) => setForm((p) => ({ ...p, isDefault: e.target.checked }))}
+              />
+              Use this as the main warehouse
+            </label>
+          )}
+          <SlipFooter>
             <Button type="button" variant="secondary" onClick={() => setFormOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" isLoading={saveMutation.isPending}>
-              {editingId ? 'Update Warehouse' : 'Create Warehouse'}
+              Save warehouse
             </Button>
-          </div>
+          </SlipFooter>
         </form>
-      </Modal>
+      </Slip>
 
-      <Modal
+      <ConfirmDialog
+        open={Boolean(archiving)}
+        onClose={() => setArchiving(null)}
+        onConfirm={() => archiving && archiveMutation.mutate(archiving.id)}
+        title="Archive this warehouse?"
+        message={`${archiving?.name} will no longer be offered on new bills. It must be empty first, so move out any stock it still holds.`}
+        confirmLabel="Archive"
+        isLoading={archiveMutation.isPending}
+      />
+
+      <Slip
         open={Boolean(stockModalWh)}
         onClose={() => setStockModalWh(null)}
-        title={stockModalWh ? `${stockModalWh.name} - Warehouse Stock` : 'Warehouse Stock'}
-        maxWidth="max-w-5xl"
+        title={stockModalWh ? `Stock in ${stockModalWh.name}` : 'Stock'}
+        reading
+        width="full"
+        facts={[
+          { label: 'Products', value: stockModalWh?.skuCount },
+          ...(canSeeCosts ? [{ label: 'Value', value: formatCurrency(stockModalWh?.totalValuation, currency) }] : []),
+        ]}
       >
-        <div className="space-y-3">
-          <div className="flex items-center gap-2 text-xs text-ink-secondary">
-            <WarehouseIcon className="w-4 h-4 text-brand" />
-            <span>
-              Total On-Hand: <strong className="text-ink">{stockModalWh?.totalUnits}</strong> units • Valuation:{' '}
-              <strong className="text-ink">{formatCurrency(stockModalWh?.totalValuation ?? 0, currency)}</strong>
-            </span>
-          </div>
-          <DataTable
-            columns={stockColumns}
-            data={stockQ.data?.stock.items ?? []}
-            rowKey={(r) => r.id}
-            isLoading={stockQ.isLoading}
-            search={stockSearch}
-            onSearchChange={(v) => {
-              setStockSearch(v);
-              setStockPage(1);
-            }}
-            searchPlaceholder="Filter product or SKU..."
-            pagination={stockQ.data?.stock.pagination}
-            onPageChange={setStockPage}
-          />
-        </div>
-      </Modal>
+        <DataTable
+          columns={stockColumns}
+          data={stockQ.data?.stock.items ?? []}
+          rowKey={(r) => r.id}
+          isLoading={stockQ.isLoading}
+          error={stockQ.isError ? apiErrorMessage(stockQ.error) : null}
+          search={stockSearch}
+          onSearchChange={(v) => {
+            setStockSearch(v);
+            setStockPage(1);
+          }}
+          searchPlaceholder="Search name or item code"
+          emptyTitle="No stock here"
+          emptyMessage="Bring some in with a purchase or a transfer."
+          pagination={stockQ.data?.stock.pagination}
+          onPageChange={setStockPage}
+        />
+      </Slip>
     </div>
   );
 }

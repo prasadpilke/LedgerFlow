@@ -1,3 +1,5 @@
+/** What the app expects from login, database, files and messages. Tests swap in their own versions of these. */
+
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type * as schema from '../database/schema.js';
 

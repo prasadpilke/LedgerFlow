@@ -20,6 +20,7 @@ function suggestShortCode(name: string): string {
   return clean.slice(0, 4);
 }
 
+/** Adds a unit. */
 export function QuickAddUnitModal({
   open,
   onClose,
@@ -47,17 +48,17 @@ export function QuickAddUnitModal({
       }),
     onSuccess: (created) => {
       invalidateEntityQueries(qc, 'units');
-      showToast('success', 'Unit created');
+      showToast('success', 'Unit saved');
       onCreated?.(created);
       onClose();
     },
     onError: (err) => {
-      showToast('error', 'Failed to create unit', apiErrorMessage(err));
+      showToast('error', 'The unit was not saved', apiErrorMessage(err));
     },
   });
 
   return (
-    <Modal open={open} onClose={onClose} title="Add New Unit" maxWidth="max-w-md">
+    <Modal open={open} onClose={onClose} title="New unit" maxWidth="max-w-md">
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -68,9 +69,9 @@ export function QuickAddUnitModal({
         }}
       >
         <Input
-          label="Unit Name"
+          label="Unit name"
           required
-          placeholder="e.g. Carton"
+          placeholder="Carton"
           value={name}
           onChange={(e) => {
             const v = e.target.value;
@@ -82,9 +83,9 @@ export function QuickAddUnitModal({
           autoFocus
         />
         <Input
-          label="Short Code"
+          label="Short form, as printed on bills"
           required
-          placeholder="e.g. CTN"
+          placeholder="CTN"
           value={shortName}
           onChange={(e) => {
             setShortEdited(true);
@@ -100,7 +101,7 @@ export function QuickAddUnitModal({
             isLoading={saveMutation.isPending}
             disabled={!name.trim() || !shortName.trim()}
           >
-            Create Unit
+            Save unit
           </Button>
         </div>
       </form>

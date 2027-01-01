@@ -15,9 +15,10 @@ const schema = z
   })
   .refine((d) => d.newPassword === d.confirmPassword, {
     path: ['confirmPassword'],
-    message: 'Passwords do not match',
+    message: 'The two passwords are different',
   });
 
+/** Sets a new password from the link in the email. */
 export function ResetPasswordPage() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
@@ -38,8 +39,8 @@ export function ResetPasswordPage() {
         accessToken,
         newPassword: values.newPassword,
       });
-      showToast('success', 'Password updated', 'Sign in with your new password.');
-      navigate('/login');
+      showToast('success', 'Password saved', 'Log in with your new password.');
+      navigate('/login/email');
     } catch (err) {
       setError('root', {
         message: apiErrorMessage(err) ?? 'Unable to reset password',
@@ -48,33 +49,33 @@ export function ResetPasswordPage() {
   };
 
   return (
-    <AuthLayout title="Set a new password" subtitle="Choose a strong password for your account">
+    <AuthLayout title="Set a new password" subtitle="Use at least 8 characters">
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
         {errors.root?.message && (
-          <div className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-xs text-status-errorText">
+          <div className="p-3 rounded-md bg-status-errorBg border border-status-errorBorder text-sm text-status-errorText">
             {errors.root.message}
           </div>
         )}
         <Input
-          label="New Password"
+          label="New password"
           type="password"
           required
           error={errors.newPassword?.message}
           {...register('newPassword')}
         />
         <Input
-          label="Confirm Password"
+          label="Type it again"
           type="password"
           required
           error={errors.confirmPassword?.message}
           {...register('confirmPassword')}
         />
         <Button type="submit" className="w-full" isLoading={isSubmitting}>
-          Update Password
+          Save password
         </Button>
-        <p className="text-center text-xs text-ink-secondary">
-          <Link to="/login" className="font-medium text-brand hover:underline">
-            Back to Sign In
+        <p className="text-center text-sm">
+          <Link to="/login/email" className="font-medium text-brand hover:underline">
+            Back to login
           </Link>
         </p>
       </form>

@@ -4,14 +4,15 @@ import {
   membershipRoles,
   organizationMemberships,
   organizations,
+  partnerInquiries,
   products,
   roles,
   salesInvoices,
   users,
 } from '../../database/schema.js';
-import type { DatabaseProvider } from '../../providers/interfaces.js';
+import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { NotFoundError } from '../../utils/errors.js';
-import { todayIsoDate } from '../../utils/money.js';
+import { isoDaysAfter, todayIsoDate } from '../../utils/money.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
 
 export type AdminOwnerStatusFilter = 'all' | 'active' | 'suspended' | 'pending_verification';
@@ -29,6 +30,13 @@ function deriveAccountStatus(
   return 'active';
 }
 
+/** First day of the Indian financial year that is running now. */
+function financialYearStart(): string {
+  const [year, month] = todayIsoDate().split('-').map(Number);
+  return `${month >= 4 ? year : year - 1}-04-01`;
+}
+
+/** What the Super Admin sees. Totals per business only, never its bills, items or customers. */
 export class AdminService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -42,11 +50,41 @@ export class AdminService {
         .select({ count: sql<number>`count(*)::int` })
         .from(products)
         .where(and(eq(products.organizationId, organizationId), isNull(products.deletedAt)));
+      const money = await this.getSalesAndProfit(tx, organizationId, financialYearStart());
       return {
         totalInvoicesCount: invCount?.count ?? 0,
         totalProductsCount: prodCount?.count ?? 0,
+        salesThisYear: money.revenue,
+        profitThisYear: money.netProfit,
       };
     });
+  }
+
+  /** Sales before GST, and what is left of them after the cost of the goods and the expenses. */
+  private async getSalesAndProfit(tx: AppDb, organizationId: string, fromDate: string | null) {
+    const sales = await tx.execute(sql`
+      SELECT
+        COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS revenue,
+        COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs
+      FROM sales_invoices
+      WHERE organization_id = ${organizationId}
+        AND deleted_at IS NULL
+        AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
+        AND status IN ('finalized', 'partially_paid', 'paid')
+        ${fromDate ? sql`AND invoice_date >= ${fromDate}` : sql``}
+    `);
+    const spent = await tx.execute(sql`
+      SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS expenses
+      FROM expenses
+      WHERE organization_id = ${organizationId}
+        AND deleted_at IS NULL
+        AND status != 'cancelled'
+        ${fromDate ? sql`AND expense_date >= ${fromDate}` : sql``}
+    `);
+    const { revenue, cogs } = sales.rows[0] as { revenue: string; cogs: string };
+    const { expenses } = spent.rows[0] as { expenses: string };
+    const costs = Number((Number(cogs) + Number(expenses)).toFixed(2));
+    return { revenue: Number(revenue), costs, netProfit: Number((Number(revenue) - costs).toFixed(2)) };
   }
 
   async getOverview() {
@@ -59,7 +97,7 @@ export class AdminService {
         suspendedAccounts: sql<number>`count(*) FILTER (WHERE ${organizations.isActive} = false OR ${users.isActive} = false)::int`,
         pendingVerificationAccounts: sql<number>`count(*) FILTER (WHERE ${organizations.isActive} = true AND ${users.isActive} = true AND ${accountVerified} = false)::int`,
         totalBusinessOwners: sql<number>`count(DISTINCT ${organizations.ownerUserId})::int`,
-        signupsToday: sql<number>`count(*) FILTER (WHERE ${organizations.createdAt} >= date_trunc('day', NOW()))::int`,
+        signupsToday: sql<number>`count(*) FILTER (WHERE (${organizations.createdAt} AT TIME ZONE 'Asia/Kolkata')::date = ${todayIsoDate()}::date)::int`,
         signupsLast7Days: sql<number>`count(*) FILTER (WHERE ${organizations.createdAt} >= NOW() - interval '7 days')::int`,
         signupsLast30Days: sql<number>`count(*) FILTER (WHERE ${organizations.createdAt} >= NOW() - interval '30 days')::int`,
       })
@@ -133,8 +171,13 @@ export class AdminService {
     limit: number;
     search?: string;
     status?: AdminOwnerStatusFilter;
+    joinedInDays?: number;
   }) {
     const conditions = [ne(users.platformRole, 'SUPER_ADMIN')];
+
+    if (query.joinedInDays) {
+      conditions.push(sql`${organizations.createdAt} >= NOW() - ${query.joinedInDays} * interval '1 day'`);
+    }
 
     if (query.search?.trim()) {
       const pattern = `%${query.search.trim()}%`;
@@ -183,7 +226,7 @@ export class AdminService {
         ownerId: users.id,
         ownerName: users.fullName,
         ownerEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
-        ownerPhone: users.phone,
+        ownerPhone: sql<string | null>`COALESCE(${users.mobileNumber}, ${users.phone})`,
         ownerActive: users.isActive,
         emailVerified: accountVerified,
         lastLoginAt: users.lastLoginAt,
@@ -217,8 +260,7 @@ export class AdminService {
           emailVerified: r.emailVerified,
           accountStatus: deriveAccountStatus(r.orgActive, r.ownerActive, r.emailVerified),
           staffCount: staff?.count ?? 0,
-          totalInvoicesCount: aggregates.totalInvoicesCount,
-          totalProductsCount: aggregates.totalProductsCount,
+          ...aggregates,
           createdAt: r.createdAt,
           lastLoginAt: r.lastLoginAt,
         };
@@ -236,6 +278,8 @@ export class AdminService {
         businessType: organizations.businessType,
         email: organizations.email,
         phone: organizations.phone,
+        addressLine1: organizations.addressLine1,
+        pinCode: organizations.pinCode,
         city: organizations.city,
         state: organizations.state,
         country: organizations.country,
@@ -247,7 +291,7 @@ export class AdminService {
         ownerId: users.id,
         ownerName: users.fullName,
         ownerEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
-        ownerPhone: users.phone,
+        ownerPhone: sql<string | null>`COALESCE(${users.mobileNumber}, ${users.phone})`,
         ownerActive: users.isActive,
         emailVerified: accountVerified,
         lastLoginAt: users.lastLoginAt,
@@ -317,7 +361,7 @@ export class AdminService {
         businessType: row.businessType,
         email: row.email,
         phone: row.phone,
-        location: [row.city, row.state, row.country].filter(Boolean).join(', '),
+        location: [row.addressLine1, row.city, row.state, row.pinCode, row.country].filter(Boolean).join(', '),
         gstRegistered: row.gstRegistered,
         gstin: row.gstin,
         currency: row.currency,
@@ -327,8 +371,7 @@ export class AdminService {
       accountStatus: deriveAccountStatus(row.orgActive, row.ownerActive, row.emailVerified),
       aggregates: {
         staffCount: staffList.length,
-        totalInvoicesCount: aggregates.totalInvoicesCount,
-        totalProductsCount: aggregates.totalProductsCount,
+        ...aggregates,
       },
       staff: staffList,
     };
@@ -353,16 +396,18 @@ export class AdminService {
         .set({ emailVerified: true, updatedAt: new Date() })
         .where(eq(users.id, org.ownerUserId));
     } else {
-      const nextActive = action === 'activate';
+      // Only this business is closed. Its owner keeps the login and the other businesses.
       await this.dbProvider.transaction(async (tx) => {
         await tx
           .update(organizations)
-          .set({ isActive: nextActive, updatedAt: new Date() })
+          .set({ isActive: action === 'activate', updatedAt: new Date() })
           .where(eq(organizations.id, organizationId));
-        await tx
-          .update(users)
-          .set({ isActive: nextActive, updatedAt: new Date() })
-          .where(eq(users.id, org.ownerUserId));
+        if (action === 'activate') {
+          await tx
+            .update(users)
+            .set({ isActive: true, updatedAt: new Date() })
+            .where(eq(users.id, org.ownerUserId));
+        }
       });
     }
 
@@ -378,6 +423,40 @@ export class AdminService {
     });
 
     return this.getOwnerDetail(organizationId);
+  }
+
+  /** What people sent through the partner form on the public site, newest first. */
+  async listPartnerInquiries({ page, limit, search }: { page: number; limit: number; search?: string }) {
+    const where = search
+      ? or(
+          ilike(partnerInquiries.fullName, `%${search}%`),
+          ilike(partnerInquiries.companyName, `%${search}%`),
+          ilike(partnerInquiries.email, `%${search}%`),
+          ilike(partnerInquiries.city, `%${search}%`),
+        )
+      : undefined;
+    const [{ count }] = await this.dbProvider.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(partnerInquiries)
+      .where(where);
+    const items = await this.dbProvider.db
+      .select({
+        id: partnerInquiries.id,
+        fullName: partnerInquiries.fullName,
+        companyName: partnerInquiries.companyName,
+        email: partnerInquiries.email,
+        phone: partnerInquiries.phone,
+        city: partnerInquiries.city,
+        partnerType: partnerInquiries.partnerType,
+        message: partnerInquiries.message,
+        createdAt: partnerInquiries.createdAt,
+      })
+      .from(partnerInquiries)
+      .where(where)
+      .orderBy(desc(partnerInquiries.createdAt))
+      .limit(limit)
+      .offset((page - 1) * limit);
+    return buildPaginatedResult(items, count, page, limit);
   }
 
   async getPlatformActivity() {
@@ -402,12 +481,16 @@ export class AdminService {
         eventType: sql<string>`'login'`,
         actorName: users.fullName,
         actorEmail: sql<string>`COALESCE(${users.email}, ${users.mobileNumber})`,
-        organizationName: organizations.name,
+        /** Staff log in for the business they work in. One login is one line, whatever they belong to. */
+        organizationName: sql<string | null>`CASE WHEN ${users.platformRole} = 'SUPER_ADMIN' THEN 'Platform Administration' ELSE (
+          SELECT string_agg(o.name, ', ' ORDER BY o.created_at)
+          FROM organization_memberships m JOIN organizations o ON o.id = m.organization_id
+          WHERE m.user_id = users.id AND m.is_active
+        ) END`,
         timestamp: users.lastLoginAt,
         status: sql<string>`CASE WHEN ${users.isActive} THEN 'active' ELSE 'suspended' END`,
       })
       .from(users)
-      .leftJoin(organizations, eq(organizations.ownerUserId, users.id))
       .where(sql`${users.lastLoginAt} IS NOT NULL`)
       .orderBy(desc(users.lastLoginAt))
       .limit(30);
@@ -420,7 +503,7 @@ export class AdminService {
         eventType: i.eventType,
         actorName: i.actorName,
         actorEmail: i.actorEmail,
-        organizationName: i.organizationName || 'Platform Administration',
+        organizationName: i.organizationName || 'No business yet',
         timestamp: i.timestamp,
         status: i.status,
       }));
@@ -434,20 +517,13 @@ export class AdminService {
    * zero individual invoices, inventory items, or customer/supplier contacts.
    */
   async getProfitShareAnalytics(range: '30d' | '90d' | 'fy' | 'all' = 'fy') {
-    const today = todayIsoDate();
     let fromDate: string | null = null;
     if (range === '30d') {
-      const d = new Date(`${today}T00:00:00Z`);
-      d.setUTCDate(d.getUTCDate() - 29);
-      fromDate = d.toISOString().slice(0, 10);
+      fromDate = isoDaysAfter(-29);
     } else if (range === '90d') {
-      const d = new Date(`${today}T00:00:00Z`);
-      d.setUTCDate(d.getUTCDate() - 89);
-      fromDate = d.toISOString().slice(0, 10);
+      fromDate = isoDaysAfter(-89);
     } else if (range === 'fy') {
-      const yr = Number(today.slice(0, 4));
-      const mo = Number(today.slice(5, 7));
-      fromDate = `${mo >= 4 ? yr : yr - 1}-04-01`;
+      fromDate = financialYearStart();
     }
 
     const orgRows = await this.dbProvider.db
@@ -470,25 +546,7 @@ export class AdminService {
           const salesFilter = fromDate ? sql`AND invoice_date >= ${fromDate}` : sql``;
           const expFilter = fromDate ? sql`AND expense_date >= ${fromDate}` : sql``;
 
-          const sRes = await tx.execute(sql`
-            SELECT
-              COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS revenue,
-              COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs
-            FROM sales_invoices
-            WHERE organization_id = ${org.organizationId}
-              AND deleted_at IS NULL
-              AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-              AND status IN ('finalized', 'partially_paid', 'paid')
-              ${salesFilter}
-          `);
-          const eRes = await tx.execute(sql`
-            SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS expenses
-            FROM expenses
-            WHERE organization_id = ${org.organizationId}
-              AND deleted_at IS NULL
-              AND status != 'cancelled'
-              ${expFilter}
-          `);
+          const money = await this.getSalesAndProfit(tx, org.organizationId, fromDate);
 
           const monthlySRes = await tx.execute(sql`
             SELECT
@@ -515,8 +573,6 @@ export class AdminService {
             GROUP BY TO_CHAR(expense_date, 'YYYY-MM')
           `);
 
-          const sr = sRes.rows[0] as { revenue: string; cogs: string };
-          const er = eRes.rows[0] as { expenses: string };
           const expByM = new Map(monthlyERes.rows.map((r) => [String(r.month), Number(r.expenses)]));
 
           for (const ms of monthlySRes.rows) {
@@ -530,13 +586,9 @@ export class AdminService {
             monthlyMap.set(m, curr);
           }
 
-          const revenue = Number(sr.revenue);
-          const expenses = Number(er.expenses);
-          const cogs = Number(sr.cogs);
-          const netProfit = Number((revenue - cogs - expenses).toFixed(2));
-          const profitMarginPct = revenue > 0 ? Number(((netProfit / revenue) * 100).toFixed(1)) : 0;
-
-          return { revenue, expenses: Number((cogs + expenses).toFixed(2)), netProfit, profitMarginPct };
+          const profitMarginPct =
+            money.revenue > 0 ? Number(((money.netProfit / money.revenue) * 100).toFixed(1)) : 0;
+          return { ...money, profitMarginPct };
         });
 
         return {
@@ -546,7 +598,7 @@ export class AdminService {
           ownerEmail: org.ownerEmail,
           orgActive: org.orgActive,
           totalRevenue: totals.revenue,
-          totalExpenses: totals.expenses,
+          totalExpenses: totals.costs,
           netProfit: totals.netProfit,
           profitMarginPct: totals.profitMarginPct,
         };

@@ -4,13 +4,15 @@ import { z } from 'zod';
 import { ORG_ID_COOKIE } from '../../middleware/authenticate.js';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
-import type { DatabaseProvider, FileStorageProvider } from '../../providers/interfaces.js';
+import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { getCookieBaseOptions } from '../../utils/cookies.js';
-import { validateAndSanitizeImage } from '../../utils/imageValidation.js';
+import { gstinProblem } from '../../utils/gst.js';
+import { isoDate } from '../../utils/inputs.js';
 import { mobileNumberSchema } from '../../utils/mobile.js';
-import { ALL_PERMISSIONS, type PermissionCode } from './constants.js';
+import { BusinessImageService, MAX_BUSINESS_IMAGE_BYTES } from '../businessImages/businessImage.service.js';
+import { ALL_PERMISSIONS, SALES_SERIES, type PermissionCode, type SalesSeries } from './constants.js';
 import {
-  GSTIN_REGEX,
+  lettersSchema,
   onboardingSchema,
   OrganizationService,
   type StaffActor,
@@ -31,24 +33,16 @@ const updateOrgSchema = z
     gstRegistered: z.boolean().optional(),
     gstin: z.string().trim().toUpperCase().nullable().optional().or(z.literal('')),
     currency: z.string().trim().min(3).max(10).optional(),
-    timezone: z.string().trim().max(100).optional(),
-    financialYearStartMonth: z.coerce.number().int().min(1).max(12).optional(),
+    /** A logo is added through its own address and can only be taken off here. */
+    logoUrl: z.null().optional(),
   })
   .superRefine((data, ctx) => {
-    if (data.gstRegistered && data.gstin && !GSTIN_REGEX.test(data.gstin)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['gstin'],
-        message: 'Invalid 15-character GSTIN format',
-      });
-    }
+    const problem = data.gstin && gstinProblem(data.gstin);
+    if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['gstin'], message: problem });
   });
 
 const updateSettingsSchema = z.object({
   allowNegativeStock: z.boolean().optional(),
-  defaultTaxRate: z.coerce.number().min(0).max(100).transform((v) => v.toFixed(4)).optional(),
-  dateFormat: z.string().trim().max(30).optional(),
-  language: z.string().trim().max(20).optional(),
   blockExpiredSales: z.boolean().optional(),
   discountApprovalThreshold: z.coerce
     .number()
@@ -56,7 +50,6 @@ const updateSettingsSchema = z.object({
     .max(100)
     .transform((v) => v.toFixed(2))
     .optional(),
-  valuationMethod: z.enum(['weighted_average']).optional(),
   employeeIdPrefix: z
     .string()
     .trim()
@@ -64,12 +57,9 @@ const updateSettingsSchema = z.object({
     .max(15)
     .regex(/^[A-Za-z0-9_-]+$/, 'Prefix can only contain letters, numbers, - and _')
     .optional(),
-  periodLockDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-  modulePreferences: z.record(z.unknown()).optional(),
-  dashboardPreferences: z.record(z.unknown()).optional(),
-  notificationPreferences: z.record(z.unknown()).optional(),
-  invoicePrefix: z.string().trim().min(1).max(20).optional(),
-  purchasePrefix: z.string().trim().min(1).max(20).optional(),
+  periodLockDate: isoDate.nullable().optional(),
+  invoicePrefix: lettersSchema.optional(),
+  purchasePrefix: lettersSchema.optional(),
   defaultPaymentTerms: z.string().trim().max(100).nullable().optional(),
   defaultNotes: z.string().trim().max(2000).nullable().optional(),
   showBusinessGstin: z.boolean().optional(),
@@ -82,7 +72,13 @@ const updateSettingsSchema = z.object({
   printTemplate: z.enum(['classic', 'compact', 'modern', 'detailed']).optional(),
   paperSize: z.enum(['A4', 'A5', 'thermal_80mm']).optional(),
   visibleFields: z.record(z.boolean()).optional(),
-  seriesConfig: z.record(z.unknown()).optional(),
+  counterPaperSize: z.enum(['A4', 'A5', 'thermal_80mm']).nullable().optional(),
+  seriesConfig: z
+    .record(
+      z.enum(Object.keys(SALES_SERIES) as [SalesSeries, ...SalesSeries[]]),
+      z.object({ prefix: lettersSchema.optional(), fyReset: z.boolean().optional() }),
+    )
+    .optional(),
 });
 
 const updatePreferencesSchema = z.object({
@@ -107,7 +103,7 @@ const updateRolePermsSchema = z.object({
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: MAX_BUSINESS_IMAGE_BYTES },
 });
 
 function staffActor(req: Request): StaffActor {
@@ -118,12 +114,22 @@ function staffActor(req: Request): StaffActor {
   };
 }
 
-export function createOrganizationRouter(
-  dbProvider: DatabaseProvider,
-  storageProvider: FileStorageProvider,
-): Router {
+/** Whoever prints bills needs the bank details on them. Nobody else has to see them. */
+const SEES_BANK_DETAILS: PermissionCode[] = [
+  'settings:view',
+  'invoices:view',
+  'pos:view',
+  'proforma:view',
+  'delivery_challans:view',
+  'quotations:view',
+  'sales_orders:view',
+];
+
+/** Routes of a business: its details, logo, settings, staff and roles. */
+export function createOrganizationRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new OrganizationService(dbProvider);
+  const images = new BusinessImageService(dbProvider);
 
   router.get('/businesses', async (req: Request, res: Response, next) => {
     try {
@@ -153,8 +159,15 @@ export function createOrganizationRouter(
 
   router.get('/current', async (req: Request, res: Response, next) => {
     try {
-      const data = await service.getCurrentOrganization(req.tenant!.organizationId);
-      res.json({ success: true, data });
+      const { organizationId, isOwner, permissions } = req.tenant!;
+      const data = await service.getCurrentOrganization(organizationId);
+      const seesBank = isOwner || SEES_BANK_DETAILS.some((code) => permissions.has(code));
+      res.json({
+        success: true,
+        data: seesBank
+          ? data
+          : { ...data, invoiceSettings: { ...data.invoiceSettings, bankDetails: null } },
+      });
     } catch (err) {
       next(err);
     }
@@ -196,18 +209,18 @@ export function createOrganizationRouter(
           });
           return;
         }
-        const sanitized = validateAndSanitizeImage(req.file.buffer);
-        const uploaded = await storageProvider.upload({
-          bucket: 'organization-assets',
-          path: `${req.tenant!.organizationId}/logos/${sanitized.filename}`,
-          buffer: sanitized.buffer,
-          contentType: sanitized.mimeType,
+        const { organizationId } = req.tenant!;
+        const { userId } = req.auth!;
+        // Kept in the database like signatures, so printed and shared bills never lose it.
+        const uploaded = await images.upload(organizationId, userId, {
+          kind: 'business_logo',
+          name: req.file.originalname,
+          buffer: req.file.buffer,
+          canSetDefault: false,
         });
-        const updated = await service.updateCurrentOrganization(
-          req.tenant!.organizationId,
-          req.auth!.userId,
-          { logoUrl: uploaded.url } as never,
-        );
+        const updated = await service.updateCurrentOrganization(organizationId, userId, {
+          logoUrl: uploaded.url,
+        });
         res.json({ success: true, data: { logoUrl: uploaded.url, organization: updated } });
       } catch (err) {
         next(err);

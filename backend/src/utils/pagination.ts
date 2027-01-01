@@ -1,3 +1,5 @@
+/** Page number and page size for long lists. */
+
 import { z } from 'zod';
 
 export const paginationQuerySchema = z.object({

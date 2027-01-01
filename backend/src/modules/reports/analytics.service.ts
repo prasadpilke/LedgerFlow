@@ -1,6 +1,16 @@
 import { sql } from 'drizzle-orm';
+import {
+  duesTotals,
+  expenseFlow,
+  openSale,
+  purchaseFlow,
+  salesFlow,
+  salesLines,
+  stockWorth,
+} from '../../utils/ledger.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { dec, round2, todayIsoDate } from '../../utils/money.js';
+import { addDays } from '../../utils/dateRules.js';
 
 export type AnalyticsRange = '7d' | '30d' | '90d' | 'fy' | 'custom';
 
@@ -12,12 +22,6 @@ export interface SmartDecision {
   insight: string;
   suggestedAction: string;
   actionRoute: string;
-}
-
-function addDaysIso(isoDate: string, deltaDays: number): string {
-  const d = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + deltaDays);
-  return d.toISOString().slice(0, 10);
 }
 
 function diffDaysInclusive(startIso: string, endIso: string): number {
@@ -46,25 +50,26 @@ function resolveDateWindows(
     fromDate = startDate;
     toDate = endDate;
   } else if (range === '7d') {
-    fromDate = addDaysIso(toDate, -6);
+    fromDate = addDays(toDate, -6);
   } else if (range === '90d') {
-    fromDate = addDaysIso(toDate, -89);
+    fromDate = addDays(toDate, -89);
   } else if (range === 'fy') {
     fromDate = getIndianFyStart(toDate);
   } else {
-    fromDate = addDaysIso(toDate, -29);
+    fromDate = addDays(toDate, -29);
   }
 
   const daySpan = diffDaysInclusive(fromDate, toDate);
-  const prevToDate = addDaysIso(fromDate, -1);
-  const prevFromDate = addDaysIso(prevToDate, -(daySpan - 1));
+  const prevToDate = addDays(fromDate, -1);
+  const prevFromDate = addDays(prevToDate, -(daySpan - 1));
 
   return { fromDate, toDate, prevFromDate, prevToDate, daySpan };
 }
 
-function pctChange(curr: number, prev: number): number {
+/** null when there was nothing before to compare with. */
+function pctChange(curr: number, prev: number): number | null {
   if (Math.abs(prev) < 0.01) {
-    return curr > 0 ? 100 : 0;
+    return Math.abs(curr) < 0.01 ? 0 : null;
   }
   return Number((((curr - prev) / Math.abs(prev)) * 100).toFixed(1));
 }
@@ -73,6 +78,7 @@ function formatInrShort(n: number): string {
   return `₹${Math.round(n).toLocaleString('en-IN')}`;
 }
 
+/** The chart report: trends of a period against the one before, with plain advice made from them. */
 export class AnalyticsService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -89,186 +95,98 @@ export class AnalyticsService {
 
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       // 1. Current vs previous revenue, COGS, GST & collections
-      const currSalesRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS revenue,
-          COALESCE(SUM(grand_total), 0)::numeric(14,2) AS gross_revenue,
-          COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs,
-          COALESCE(SUM(cgst_amount), 0)::numeric(14,2) AS cgst,
-          COALESCE(SUM(sgst_amount), 0)::numeric(14,2) AS sgst,
-          COALESCE(SUM(igst_amount), 0)::numeric(14,2) AS igst,
-          COALESCE(SUM(CASE WHEN gst_applicable = true AND tax_amount > 0 THEN taxable_amount ELSE 0 END), 0)::numeric(14,2) AS gst_sales,
-          COALESCE(SUM(CASE WHEN gst_applicable = false OR tax_amount = 0 THEN taxable_amount ELSE 0 END), 0)::numeric(14,2) AS non_gst_sales
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-      `);
-
-      const prevSalesRes = await tx.execute(sql`
-        SELECT
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS revenue,
-          COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${prevFromDate}
-          AND invoice_date <= ${prevToDate}
-      `);
+      const now = { from: fromDate, to: toDate };
+      const before = { from: prevFromDate, to: prevToDate };
+      const salesOf = (period: typeof now) =>
+        tx.execute(sql`
+          SELECT COALESCE(SUM(f.net), 0)::numeric(14,2) AS revenue,
+                 COALESCE(SUM(f.gross), 0)::numeric(14,2) AS gross_revenue,
+                 COALESCE(SUM(f.cost), 0)::numeric(14,2) AS cogs,
+                 COALESCE(SUM(f.cgst), 0)::numeric(14,2) AS cgst,
+                 COALESCE(SUM(f.sgst), 0)::numeric(14,2) AS sgst,
+                 COALESCE(SUM(f.igst), 0)::numeric(14,2) AS igst,
+                 COALESCE(SUM(f.net) FILTER (WHERE f.gst_applicable AND f.tax <> 0), 0)::numeric(14,2) AS gst_sales,
+                 COALESCE(SUM(f.net) FILTER (WHERE NOT (f.gst_applicable AND f.tax <> 0)), 0)::numeric(14,2) AS non_gst_sales
+          FROM ${salesFlow(organizationId, period)} f`);
+      const currSalesRes = await salesOf(now);
+      const prevSalesRes = await salesOf(before);
 
       // 2. Purchases current vs previous
-      const currPurRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(grand_total), 0)::numeric(14,2) AS purchases
-        FROM purchases
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status IN ('received', 'partially_paid', 'paid')
-          AND purchase_date >= ${fromDate}
-          AND purchase_date <= ${toDate}
-      `);
-      const prevPurRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(grand_total), 0)::numeric(14,2) AS purchases
-        FROM purchases
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status IN ('received', 'partially_paid', 'paid')
-          AND purchase_date >= ${prevFromDate}
-          AND purchase_date <= ${prevToDate}
-      `);
+      const purchasesOf = (period: typeof now) =>
+        tx.execute(sql`
+          SELECT COALESCE(SUM(f.gross), 0)::numeric(14,2) AS purchases
+          FROM ${purchaseFlow(organizationId, period)} f`);
+      const currPurRes = await purchasesOf(now);
+      const prevPurRes = await purchasesOf(before);
 
-      // 3. Operating Expenses current vs previous + by category
-      const currExpRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS expenses
-        FROM expenses
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status != 'cancelled'
-          AND expense_date >= ${fromDate}
-          AND expense_date <= ${toDate}
-      `);
-      const prevExpRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(amount), 0)::numeric(14,2) AS expenses
-        FROM expenses
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status != 'cancelled'
-          AND expense_date >= ${prevFromDate}
-          AND expense_date <= ${prevToDate}
-      `);
-
-      const expCatRes = await tx.execute(sql`
-        SELECT
-          ec.name AS category,
-          COALESCE(SUM(e.amount), 0)::numeric(14,2) AS amount
-        FROM expenses e
-        INNER JOIN expense_categories ec ON ec.id = e.category_id
-        WHERE e.organization_id = ${organizationId}
-          AND e.deleted_at IS NULL
-          AND e.status != 'cancelled'
-          AND e.expense_date >= ${fromDate}
-          AND e.expense_date <= ${toDate}
-        GROUP BY ec.name
-        ORDER BY SUM(e.amount) DESC
-      `);
-
-      const prevExpCatRes = await tx.execute(sql`
-        SELECT
-          ec.name AS category,
-          COALESCE(SUM(e.amount), 0)::numeric(14,2) AS amount
-        FROM expenses e
-        INNER JOIN expense_categories ec ON ec.id = e.category_id
-        WHERE e.organization_id = ${organizationId}
-          AND e.deleted_at IS NULL
-          AND e.status != 'cancelled'
-          AND e.expense_date >= ${prevFromDate}
-          AND e.expense_date <= ${prevToDate}
-        GROUP BY ec.name
-      `);
+      // 3. Expenses current vs previous, by category
+      const expensesOf = (period: typeof now) =>
+        tx.execute(sql`
+          SELECT ec.name AS category, SUM(f.net)::numeric(14,2) AS amount
+          FROM ${expenseFlow(organizationId, period)} f
+          INNER JOIN expense_categories ec ON ec.id = f.category_id
+          GROUP BY ec.name ORDER BY SUM(f.net) DESC`);
+      const expCatRes = await expensesOf(now);
+      const prevExpCatRes = await expensesOf(before);
+      const sumOf = (rows: Array<Record<string, unknown>>) =>
+        Number(rows.reduce((t, r) => t.plus(dec(String(r.amount))), dec(0)).toFixed(2));
 
       // 4. Receivables & Inventory Valuation + Ageing buckets
+      const today = todayIsoDate();
       const arRes = await tx.execute(sql`
         SELECT
-          COALESCE(SUM(balance_due), 0)::numeric(14,2) AS total_ar,
-          COALESCE(SUM(CASE WHEN (${toDate}::date - COALESCE(due_date, invoice_date)) <= 30 THEN balance_due ELSE 0 END), 0)::numeric(14,2) AS bucket_current,
-          COALESCE(SUM(CASE WHEN (${toDate}::date - COALESCE(due_date, invoice_date)) BETWEEN 31 AND 60 THEN balance_due ELSE 0 END), 0)::numeric(14,2) AS bucket_30,
-          COALESCE(SUM(CASE WHEN (${toDate}::date - COALESCE(due_date, invoice_date)) BETWEEN 61 AND 90 THEN balance_due ELSE 0 END), 0)::numeric(14,2) AS bucket_60,
-          COALESCE(SUM(CASE WHEN (${toDate}::date - COALESCE(due_date, invoice_date)) > 90 THEN balance_due ELSE 0 END), 0)::numeric(14,2) AS bucket_90_plus,
-          COALESCE(COUNT(*) FILTER (WHERE (${toDate}::date - COALESCE(due_date, invoice_date)) > 30), 0)::int AS overdue_30_count
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid')
-          AND balance_due > 0
+          (SELECT d.owed FROM ${duesTotals(organizationId, 'customers')} d) AS total_ar,
+          COALESCE(SUM(CASE WHEN (${today}::date - COALESCE(due_date, invoice_date)) <= 30 THEN balance_due * exchange_rate ELSE 0 END), 0)::numeric(14,2) AS bucket_current,
+          COALESCE(SUM(CASE WHEN (${today}::date - COALESCE(due_date, invoice_date)) BETWEEN 31 AND 60 THEN balance_due * exchange_rate ELSE 0 END), 0)::numeric(14,2) AS bucket_30,
+          COALESCE(SUM(CASE WHEN (${today}::date - COALESCE(due_date, invoice_date)) BETWEEN 61 AND 90 THEN balance_due * exchange_rate ELSE 0 END), 0)::numeric(14,2) AS bucket_60,
+          COALESCE(SUM(CASE WHEN (${today}::date - COALESCE(due_date, invoice_date)) > 90 THEN balance_due * exchange_rate ELSE 0 END), 0)::numeric(14,2) AS bucket_90_plus,
+          COALESCE(COUNT(*) FILTER (WHERE (${today}::date - COALESCE(due_date, invoice_date)) > 30), 0)::int AS overdue_30_count
+        FROM sales_invoices si
+        WHERE organization_id = ${organizationId} AND ${openSale('si')}
       `);
 
       const invValRes = await tx.execute(sql`
-        SELECT COALESCE(SUM(sb.quantity * GREATEST(sb.avg_cost, p.purchase_price)), 0)::numeric(14,2) AS stock_value
+        SELECT COALESCE(SUM(${stockWorth('sb', 'p')}), 0)::numeric(14,2) AS stock_value
         FROM stock_balances sb
         INNER JOIN products p ON p.id = sb.product_id
         WHERE sb.organization_id = ${organizationId}
-          AND p.deleted_at IS NULL
       `);
 
       const stockCatRes = await tx.execute(sql`
         SELECT
-          COALESCE(pc.name, 'Uncategorized') AS category,
-          COALESCE(SUM(sb.quantity * GREATEST(sb.avg_cost, p.purchase_price)), 0)::numeric(14,2) AS stock_value,
+          COALESCE(pc.name, 'No category') AS category,
+          COALESCE(SUM(${stockWorth('sb', 'p')}), 0)::numeric(14,2) AS stock_value,
           COUNT(DISTINCT p.id)::int AS sku_count
         FROM stock_balances sb
         INNER JOIN products p ON p.id = sb.product_id
         LEFT JOIN product_categories pc ON pc.id = p.category_id
         WHERE sb.organization_id = ${organizationId}
-          AND p.deleted_at IS NULL
-        GROUP BY COALESCE(pc.name, 'Uncategorized')
-        ORDER BY SUM(sb.quantity * GREATEST(sb.avg_cost, p.purchase_price)) DESC
+        GROUP BY COALESCE(pc.name, 'No category')
+        ORDER BY SUM(${stockWorth('sb', 'p')}) DESC
         LIMIT 8
       `);
 
       // 5. Time-series trend
       const fmtLiteral = sql.raw(daySpan <= 45 ? "'YYYY-MM-DD'" : "'YYYY-MM'");
       const salesTrendRes = await tx.execute(sql`
-        SELECT
-          TO_CHAR(invoice_date, ${fmtLiteral}) AS period,
-          COALESCE(SUM(taxable_amount), 0)::numeric(14,2) AS revenue,
-          COALESCE(SUM(cost_total), 0)::numeric(14,2) AS cogs
-        FROM sales_invoices
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND status IN ('finalized', 'partially_paid', 'paid')
-          AND invoice_date >= ${fromDate}
-          AND invoice_date <= ${toDate}
-        GROUP BY 1
-        ORDER BY 1 ASC
+        SELECT TO_CHAR(f.day, ${fmtLiteral}) AS period, SUM(f.net)::numeric(14,2) AS revenue,
+               SUM(f.cost)::numeric(14,2) AS cogs
+        FROM ${salesFlow(organizationId, now)} f GROUP BY 1 ORDER BY 1
       `);
 
       const expTrendRes = await tx.execute(sql`
-        SELECT
-          TO_CHAR(expense_date, ${fmtLiteral}) AS period,
-          COALESCE(SUM(amount), 0)::numeric(14,2) AS expenses
-        FROM expenses
-        WHERE organization_id = ${organizationId}
-          AND deleted_at IS NULL
-          AND status != 'cancelled'
-          AND expense_date >= ${fromDate}
-          AND expense_date <= ${toDate}
-        GROUP BY 1
+        SELECT TO_CHAR(f.day, ${fmtLiteral}) AS period, SUM(f.net)::numeric(14,2) AS expenses
+        FROM ${expenseFlow(organizationId, now)} f GROUP BY 1
       `);
 
       const collTrendRes = await tx.execute(sql`
         SELECT
           TO_CHAR(payment_date, ${fmtLiteral}) AS period,
-          COALESCE(SUM(amount), 0)::numeric(14,2) AS collections
+          SUM(CASE WHEN direction = 'incoming' THEN amount ELSE -amount END)::numeric(14,2) AS collections
         FROM payments
         WHERE organization_id = ${organizationId}
           AND deleted_at IS NULL
-          AND direction = 'incoming'
+          AND party_type = 'customer'
           AND payment_date >= ${fromDate}
           AND payment_date <= ${toDate}
         GROUP BY 1
@@ -276,23 +194,13 @@ export class AnalyticsService {
 
       // 6. Top 5 products + Slow-moving / Low stock signals
       const topProdRes = await tx.execute(sql`
-        SELECT
-          p.id AS product_id,
-          p.name AS name,
-          p.sku AS sku,
-          COALESCE(SUM(sii.quantity), 0)::numeric(14,2) AS units_sold,
-          COALESCE(SUM(sii.taxable_amount), 0)::numeric(14,2) AS revenue
-        FROM sales_invoice_items sii
-        INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-        INNER JOIN products p ON p.id = sii.product_id
-        WHERE sii.organization_id = ${organizationId}
-          AND si.deleted_at IS NULL
-          AND si.doc_type IN ('tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment')
-          AND si.status IN ('finalized', 'partially_paid', 'paid')
-          AND si.invoice_date >= ${fromDate}
-          AND si.invoice_date <= ${toDate}
+        SELECT p.id AS product_id, p.name, p.sku, SUM(f.quantity)::numeric(14,2) AS units_sold,
+               SUM(f.taxable)::numeric(14,2) AS revenue
+        FROM ${salesLines(organizationId, now)} f
+        INNER JOIN products p ON p.id = f.product_id
         GROUP BY p.id, p.name, p.sku
-        ORDER BY SUM(sii.taxable_amount) DESC
+        HAVING SUM(f.taxable) > 0
+        ORDER BY SUM(f.taxable) DESC
         LIMIT 5
       `);
 
@@ -303,27 +211,20 @@ export class AnalyticsService {
             p.name,
             p.sku,
             p.min_stock_level,
+            (p.created_at AT TIME ZONE 'Asia/Kolkata')::date >= ${fromDate}::date AS is_new,
             COALESCE(SUM(sb.quantity), 0)::numeric(14,2) AS stock,
-            COALESCE(SUM(sb.quantity * GREATEST(sb.avg_cost, p.purchase_price)), 0)::numeric(14,2) AS stock_value
+            COALESCE(SUM(${stockWorth('sb', 'p')}), 0)::numeric(14,2) AS stock_value
           FROM products p
           LEFT JOIN stock_balances sb ON sb.product_id = p.id AND sb.organization_id = p.organization_id
           WHERE p.organization_id = ${organizationId}
             AND p.deleted_at IS NULL
             AND p.status = 'active'
+            AND NOT p.is_service
           GROUP BY p.id, p.name, p.sku, p.min_stock_level
         ),
         sold_agg AS (
-          SELECT
-            sii.product_id,
-            COALESCE(SUM(sii.quantity), 0)::numeric(14,2) AS units_sold
-          FROM sales_invoice_items sii
-          INNER JOIN sales_invoices si ON si.id = sii.invoice_id
-          WHERE sii.organization_id = ${organizationId}
-            AND si.deleted_at IS NULL
-            AND si.status IN ('finalized', 'partially_paid', 'paid')
-            AND si.invoice_date >= ${fromDate}
-            AND si.invoice_date <= ${toDate}
-          GROUP BY sii.product_id
+          SELECT f.product_id, SUM(f.quantity)::numeric(14,2) AS units_sold
+          FROM ${salesLines(organizationId, now)} f GROUP BY f.product_id
         )
         SELECT
           st.id AS product_id,
@@ -332,19 +233,17 @@ export class AnalyticsService {
           st.min_stock_level,
           st.stock,
           st.stock_value,
+          st.is_new,
           COALESCE(sa.units_sold, 0)::numeric(14,2) AS units_sold
         FROM stock_agg st
         LEFT JOIN sold_agg sa ON sa.product_id = st.id
         ORDER BY st.stock_value DESC
-        LIMIT 100
       `);
 
       const cs = currSalesRes.rows[0] as Record<string, string>;
       const ps = prevSalesRes.rows[0] as Record<string, string>;
       const cp = currPurRes.rows[0] as Record<string, string>;
       const pp = prevPurRes.rows[0] as Record<string, string>;
-      const ce = currExpRes.rows[0] as Record<string, string>;
-      const pe = prevExpRes.rows[0] as Record<string, string>;
       const ar = arRes.rows[0] as Record<string, string>;
       const iv = invValRes.rows[0] as Record<string, string>;
 
@@ -354,8 +253,8 @@ export class AnalyticsService {
       const prevCogs = Number(ps.cogs);
       const totalPurchases = Number(cp.purchases);
       const prevPurchases = Number(pp.purchases);
-      const totalExpenses = Number(ce.expenses);
-      const prevExpenses = Number(pe.expenses);
+      const totalExpenses = sumOf(expCatRes.rows);
+      const prevExpenses = sumOf(prevExpCatRes.rows);
 
       const netProfit = Number(dec(totalRevenue).minus(currCogs).minus(totalExpenses).toFixed(2));
       const prevNetProfit = Number(dec(prevRevenue).minus(prevCogs).minus(prevExpenses).toFixed(2));
@@ -407,7 +306,8 @@ export class AnalyticsService {
       });
 
       const slowMovingProducts = prodStockPerfRes.rows
-        .filter((r) => Number(r.stock) > 0)
+        // A product that was added in this period had no fair chance to sell yet.
+        .filter((r) => Number(r.stock) > 0 && !r.is_new)
         .sort((a, b) => Number(a.units_sold) - Number(b.units_sold) || Number(b.stock_value) - Number(a.stock_value))
         .slice(0, 5)
         .map((r) => ({
@@ -441,7 +341,7 @@ export class AnalyticsService {
           severity: 'high',
           category: 'Inventory Risk',
           title: 'Low Stock Alert',
-          insight: `Reorder ${String(lowStockItem.name)}: only ${Number(lowStockItem.stock)} units left, and current sales pace will deplete stock soon.`,
+          insight: `Only ${Number(lowStockItem.stock)} of ${String(lowStockItem.name)} left. Order more before it runs out.`,
           suggestedAction: 'Create Purchase Order',
           actionRoute: '/purchases/orders',
         });
@@ -455,7 +355,7 @@ export class AnalyticsService {
           severity: 'high',
           category: 'Cash Flow',
           title: 'Overdue Customer Dues',
-          insight: `Follow up on ${formatInrShort(overdue30PlusAmt)} overdue across ${overdueCount} invoice${overdueCount === 1 ? '' : 's'} to improve cash flow.`,
+          insight: `${formatInrShort(overdue30PlusAmt)} on ${overdueCount} invoice${overdueCount === 1 ? '' : 's'} is more than 30 days late. Ask for it first.`,
           suggestedAction: 'Review Ageing Dues',
           actionRoute: '/finance/ageing',
         });
@@ -468,7 +368,7 @@ export class AnalyticsService {
           severity: 'medium',
           category: 'Stock Optimization',
           title: 'Slow-Moving Inventory',
-          insight: `Consider a discount or bundle for ${deadHighValue.name} (${formatInrShort(deadHighValue.stockValue)} tied up in stock).`,
+          insight: `${deadHighValue.name} did not sell in this period, and ${formatInrShort(deadHighValue.stockValue)} is tied up in it. A lower price may move it.`,
           suggestedAction: 'Inspect Catalog Item',
           actionRoute: '/inventory/products',
         });
@@ -489,9 +389,9 @@ export class AnalyticsService {
           category: 'Cost Control',
           title: 'Expense Ratio & Margin Watch',
           insight:
-            catJumpPct > 0
-              ? `Your ${catName} expense rose by ${catJumpPct}%; review recurring costs.`
-              : `Operating expenses stand at ${formatInrShort(totalExpenses)}; review recurring costs to protect margin.`,
+            catJumpPct !== null && catJumpPct > 0
+              ? `You spent ${catJumpPct}% more on ${catName} than in the period before.`
+              : `You spent ${formatInrShort(totalExpenses)} in this period. See if any of it can be cut.`,
           suggestedAction: 'Audit Expenses',
           actionRoute: '/finance/expenses',
         });
@@ -504,7 +404,7 @@ export class AnalyticsService {
           severity: 'positive',
           category: 'Growth Signal',
           title: 'Top Revenue Driver',
-          insight: `${topProducts[0].name} drives ${topSharePct}% of your revenue. Keep buffer stock ready.`,
+          insight: `${topProducts[0].name} makes up ${topSharePct}% of your sales. Keep enough of it in stock.`,
           suggestedAction: 'View Top Invoices',
           actionRoute: '/sales/invoices',
         });

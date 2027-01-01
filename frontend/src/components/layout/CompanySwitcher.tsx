@@ -1,11 +1,11 @@
-import { Building2, Check, ChevronDown, Loader2, Plus } from 'lucide-react';
+import { Check, ChevronDown, Loader2, Plus } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDismiss } from '../../hooks/useDismiss';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 
-/** Top-right business switcher. Switching drops every cached record of the previous business. */
+/** Names the open business, next to the logo. Switching drops every cached record of the previous business. */
 export function CompanySwitcher() {
   const { data, activeOrg, switchOrganization } = useAuth();
   const { showToast } = useToast();
@@ -38,32 +38,31 @@ export function CompanySwitcher() {
   };
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative min-w-0">
       <button
         type="button"
         aria-label="Switch business"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="h-9 max-w-[96px] sm:max-w-[210px] inline-flex items-center gap-2 px-2.5 sm:px-3 rounded-md border border-line-strong bg-surface text-sm font-medium text-ink hover:bg-surface-subtle transition-colors"
+        className="h-10 w-full max-w-[150px] sm:max-w-[220px] lg:max-w-[180px] xl:max-w-[220px] inline-flex items-center gap-1.5 px-2 rounded-md text-base font-semibold text-bar-on hover:bg-bar-raised transition-colors"
       >
-        <Building2 className="hidden sm:block h-4 w-4 shrink-0 text-ink-secondary" strokeWidth={1.75} />
         <span className="truncate">{activeOrg?.organizationName ?? 'Select business'}</span>
-        <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" strokeWidth={1.75} />
+        <ChevronDown className="h-4 w-4 shrink-0 text-bar-muted" strokeWidth={1.75} />
       </button>
       {open && (
         <div
           role="menu"
           aria-label="Businesses"
-          className="absolute right-0 mt-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-line bg-surface-elevated shadow-modal z-50 overflow-hidden lf-pop-in"
+          className="absolute left-0 mt-2 w-72 max-w-[calc(100vw-5rem)] rounded-md border border-line bg-surface-elevated shadow-modal z-50 overflow-hidden lf-pop-in"
         >
-          <p className="px-4 pt-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+          <p className="px-4 pt-3 pb-1.5 text-xs font-medium text-ink-secondary">
             Your businesses
           </p>
           <div className="max-h-72 overflow-y-auto">
             {data.memberships.map((m) => {
               const isActive = m.organizationId === data.activeOrganizationId;
-              const detail = [m.isOwner ? 'Owner' : 'Staff', m.gstin || m.city].filter(Boolean).join(' · ');
+              const detail = [m.isOwner ? 'Owner' : 'Staff', m.gstin || m.city].filter(Boolean).join(', ');
               return (
                 <button
                   key={m.organizationId}

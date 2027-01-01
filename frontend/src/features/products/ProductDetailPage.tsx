@@ -1,80 +1,43 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Barcode, Plus, SlidersHorizontal } from 'lucide-react';
 import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { QuickAddWarehouseModal } from '../../components/quick-add';
+import { useParams } from 'react-router-dom';
+import { ExpiryMark, ExpiryPopup, NO_DATES, type PackDates } from '../../components/ExpiryPopup';
+import { QuickAddProductModal } from '../../components/quick-add';
+import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader, Sheet, Totals } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Input } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
-import { DrawerFooter, SlideOverDrawer } from '../../components/ui/SlideOverDrawer';
-import { Select } from '../../components/ui/Select';
-import { useWarehouseChoice, warehouseLabel } from '../../hooks/useWarehouseChoice';
+import { ConfirmDialog } from '../../components/ui/Modal';
+import { Slip, SlipFooter } from '../../components/ui/Slip';
+import { StockQuantity } from '../../components/ui/StockQuantity';
+import { MoreFields } from '../../components/ui/MoreFields';
+import { Tabs } from '../../components/ui/Tabs';
+import { useCanSeeCosts } from '../../hooks/useCanSeeCosts';
 import { syncEntity } from '../../lib/syncCache';
 import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
-import type { PaginatedData, Product, ProductBatch, ProductVariant } from '../../types/api';
-import { formatCurrency, formatDate, formatNumber, formatSellingPrice } from '../../utils/format';
+import type { PaginatedData, ProductBatch, ProductDetail, ProductVariant } from '../../types/api';
+import { formatCurrency, formatDate, formatSellingPrice } from '../../utils/format';
 import { gstLabel } from '../../utils/gstOptions';
-import { quantityInputProps, quantityProblem } from '../../utils/unitPrecision';
+import { stockNumber, stockProblem, stockText } from '../../utils/stockUnits';
+import { StockCorrection } from '../inventory/StockCorrection';
+import { stockRegisterColumns, type StockMove } from '../inventory/stockRegister';
 
-interface WarehouseStockRow {
-  id: string;
-  warehouseId: string;
-  warehouseName: string;
-  warehouseCode: string;
-  variantId: string | null;
-  variantName: string | null;
-  quantity: string;
-  inTransitQuantity: string;
-  avgCost: string;
-}
+type WarehouseStockRow = NonNullable<ProductDetail['warehouseStock']>[number];
 
-interface ProductDetail extends Omit<Product, 'variants'> {
-  variants?: Array<{
-    id: string;
-    name: string;
-    sku: string;
-    barcode: string | null;
-    attributes: Record<string, string>;
-    purchasePrice: string;
-    sellingPrice: string;
-    status: string;
-  }>;
-  warehouseStock?: WarehouseStockRow[];
-}
-
-interface StockMovementRow {
-  id: string;
-  warehouseName?: string;
-  movementType: string;
-  quantityChange: string;
-  previousBalance: string;
-  newBalance: string;
-  referenceNumber: string | null;
-  remarks: string | null;
-  createdByName: string;
-  createdAt: string;
-}
-
+/** One product: stock, prices, variants and history. */
 export function ProductDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { activeOrg, hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
+  const canSeeCosts = useCanSeeCosts();
   const currency = activeOrg?.currency || 'INR';
 
   const [tab, setTab] = useState<'overview' | 'variants' | 'batches'>('overview');
   const [adjOpen, setAdjOpen] = useState(false);
-  const [adjType, setAdjType] = useState<'positive' | 'negative'>('positive');
-  const [adjQty, setAdjQty] = useState('1');
-  const [adjRemarks, setAdjRemarks] = useState('');
-  const [whQuickOpen, setWhQuickOpen] = useState(false);
-  const [whInitialName, setWhInitialName] = useState('');
-  const { warehouses, warehouseId, setWarehouseId, addWarehouse } = useWarehouseChoice('stock');
-
   const [varOpen, setVarOpen] = useState(false);
   const [varName, setVarName] = useState('');
   const [varSku, setVarSku] = useState('');
@@ -82,12 +45,21 @@ export function ProductDetailPage() {
   const [varCost, setVarCost] = useState('');
   const [varPrice, setVarPrice] = useState('');
   const [varStock, setVarStock] = useState('0');
+  const [varDates, setVarDates] = useState<PackDates>(NO_DATES);
+  const [varDatesOpen, setVarDatesOpen] = useState(false);
+  /** The variant in the form, or null for a new one. */
+  const [varEditing, setVarEditing] = useState<ProductVariant | null>(null);
+  const [varStopping, setVarStopping] = useState<ProductVariant | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
 
   const productQ = useQuery({
     queryKey: ['product', id],
     queryFn: () => apiClient.get<ProductDetail>(`/products/${id}`),
     enabled: Boolean(id),
   });
+
+  const p = productQ.data;
+  const varStockDated = Boolean(p?.trackBatches) && stockNumber(varStock, p) > 0;
 
   const variantsQ = useQuery({
     queryKey: ['product-variants', id],
@@ -107,30 +79,8 @@ export function ProductDetailPage() {
   const movementsQ = useQuery({
     queryKey: ['product-movements', id],
     queryFn: () =>
-      apiClient.get<PaginatedData<StockMovementRow>>(`/inventory/movements?productId=${id}&limit=50`),
+      apiClient.get<PaginatedData<StockMove>>(`/inventory/movements?productId=${id}&limit=50`),
     enabled: Boolean(id),
-  });
-
-  const adjustMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post('/inventory/adjustments', {
-        productId: id,
-        warehouseId: warehouseId || undefined,
-        adjustmentType: adjType,
-        quantity: Number(adjQty),
-        remarks: adjRemarks,
-      }),
-    onSuccess: () => {
-      syncEntity(qc, 'inventories', { businessId: activeOrg?.organizationId });
-      qc.invalidateQueries({ queryKey: ['product', id] });
-      qc.invalidateQueries({ queryKey: ['product-movements', id] });
-      showToast('success', 'Stock adjusted');
-      setAdjOpen(false);
-      setAdjRemarks('');
-    },
-    onError: (err) => {
-      showToast('error', 'Adjustment failed', apiErrorMessage(err));
-    },
   });
 
   const generateBarcodeMutation = useMutation({
@@ -138,404 +88,436 @@ export function ProductDetailPage() {
     onSuccess: () => {
       syncEntity(qc, 'products', { businessId: activeOrg?.organizationId });
       qc.invalidateQueries({ queryKey: ['product', id] });
-      showToast('success', 'EAN-13 barcode generated');
+      showToast('success', 'New barcode saved');
     },
     onError: (err) => {
-      showToast('error', 'Failed to generate barcode', apiErrorMessage(err));
+      showToast('error', 'The barcode was not made', apiErrorMessage(err));
     },
   });
 
-  const createVariantMutation = useMutation({
-    mutationFn: () =>
-      apiClient.post(`/products/${id}/variants`, {
+  const openVariant = (v: ProductVariant | null) => {
+    setVarEditing(v);
+    setVarName(v?.variantName ?? '');
+    setVarSku(v?.sku ?? '');
+    setVarBarcode(v?.barcode ?? '');
+    setVarCost(Number(v?.purchasePrice) > 0 ? String(Number(v!.purchasePrice)) : '');
+    setVarPrice(v?.sellingPrice ? String(Number(v.sellingPrice)) : '');
+    setVarStock('0');
+    setVarDates(NO_DATES);
+    setVarOpen(true);
+  };
+
+  const switchVariantMutation = useMutation({
+    mutationFn: (v: ProductVariant) =>
+      apiClient.put(`/products/${id}/variants/${v.id}`, { isActive: v.status !== 'active' }),
+    onSuccess: (_, v) => {
+      syncEntity(qc, 'products', { businessId: activeOrg?.organizationId });
+      qc.invalidateQueries({ queryKey: ['product-variants', id] });
+      setVarStopping(null);
+      showToast('success', v.status === 'active' ? 'The variant is no longer sold' : 'The variant is sold again');
+    },
+    onError: (err) => {
+      setVarStopping(null);
+      showToast('error', 'The variant was not changed', apiErrorMessage(err));
+    },
+  });
+
+  const saveVariantMutation = useMutation({
+    mutationFn: (dates: PackDates) => {
+      const fields = {
         variantName: varName,
         sku: varSku,
         barcode: varBarcode || null,
-        purchasePrice: varCost ? Number(varCost) : undefined,
-        sellingPrice: varPrice ? Number(varPrice) : undefined,
-        openingStock: Number(varStock || 0),
-      }),
+        ...(canSeeCosts && varCost && { purchasePrice: Number(varCost) }),
+        sellingPrice: varPrice ? Number(varPrice) : null,
+      };
+      if (varEditing) return apiClient.put(`/products/${id}/variants/${varEditing.id}`, fields);
+      return apiClient.post(`/products/${id}/variants`, {
+        ...fields,
+        openingStock: stockNumber(varStock, p),
+        ...(varStockDated && {
+          openingExpiryDate: dates.expiryDate,
+          openingBatchNumber: dates.batchNumber || undefined,
+          openingManufacturingDate: dates.manufacturingDate || undefined,
+        }),
+      });
+    },
     onSuccess: () => {
       syncEntity(qc, 'products', { businessId: activeOrg?.organizationId });
       qc.invalidateQueries({ queryKey: ['product', id] });
       qc.invalidateQueries({ queryKey: ['product-variants', id] });
-      showToast('success', 'Product variant added');
+      showToast('success', 'Variant saved');
+      for (const key of ['product-batches', 'product-movements', 'batches']) qc.invalidateQueries({ queryKey: [key] });
       setVarOpen(false);
-      setVarName('');
-      setVarSku('');
-      setVarBarcode('');
-      setVarStock('0');
     },
     onError: (err) => {
-      showToast('error', 'Failed to add variant', apiErrorMessage(err));
+      showToast('error', 'The variant was not saved', apiErrorMessage(err));
     },
   });
 
-  const p = productQ.data;
-
-  const columns: ColumnDef<StockMovementRow>[] = [
-    { key: 'createdAt', header: 'Date', render: (m) => formatDate(m.createdAt) },
-    { key: 'warehouseName', header: 'Warehouse', render: (m) => m.warehouseName || 'Main' },
-    { key: 'movementType', header: 'Type', render: (m) => <StatusBadge status={m.movementType} /> },
+  const placeColumns: ColumnDef<WarehouseStockRow>[] = [
     {
-      key: 'quantityChange',
-      header: 'Change',
+      key: 'warehouseName',
+      header: 'Where',
+      render: (ws) => (
+        <>
+          <span className="font-semibold">{ws.warehouseName}</span>
+          {ws.variantName && <span className="block text-ink-secondary">{ws.variantName}</span>}
+        </>
+      ),
+    },
+    {
+      key: 'quantity',
+      header: 'In stock',
       align: 'right',
-      render: (m) => (
-        <span
-          className={
-            Number(m.quantityChange) >= 0
-              ? 'text-status-successText font-medium'
-              : 'text-status-errorText font-medium'
-          }
-        >
-          {Number(m.quantityChange) >= 0 ? '+' : ''}
-          {formatNumber(m.quantityChange)}
+      render: (ws) => <span className="font-semibold">{p && stockText(ws.quantity, p)}</span>,
+    },
+    { key: 'inTransitQuantity', header: 'On the way', align: 'right', render: (ws) => p && stockText(ws.inTransitQuantity, p) },
+    ...(canSeeCosts
+      ? [
+          {
+            key: 'avgCost',
+            header: 'Average cost',
+            align: 'right' as const,
+            render: (ws: WarehouseStockRow) => (ws.avgCost !== null ? formatCurrency(ws.avgCost, currency) : '-'),
+          },
+        ]
+      : []),
+  ];
+
+  const variantColumns: ColumnDef<ProductVariant>[] = [
+    {
+      key: 'variantName',
+      header: 'Variant',
+      render: (v) => (
+        <>
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span className="font-semibold">{v.variantName}</span>
+            {v.status !== 'active' && <StatusBadge status="inactive" />}
+          </span>
+          <span className="block text-ink-secondary">{[v.sku, v.barcode].filter(Boolean).join(', ')}</span>
+        </>
+      ),
+    },
+    ...(canSeeCosts
+      ? [
+          {
+            key: 'purchasePrice',
+            header: 'Purchase price',
+            align: 'right' as const,
+            render: (v: ProductVariant) =>
+              formatCurrency(Number(v.purchasePrice) > 0 ? v.purchasePrice : p?.purchasePrice, currency),
+          },
+        ]
+      : []),
+    {
+      key: 'sellingPrice',
+      header: 'Selling price',
+      align: 'right',
+      render: (v) => formatSellingPrice(v.sellingPrice ?? p?.sellingPrice, currency),
+    },
+    {
+      key: 'currentStock',
+      header: 'In stock',
+      align: 'right',
+      render: (v) => <span className="font-semibold">{p && stockText(v.currentStock, p)}</span>,
+    },
+    {
+      key: 'actions',
+      header: '',
+      align: 'right',
+      render: (v) =>
+        hasPermission('products:edit') && (
+          <RowActions>
+            <Button size="sm" variant="ghost" onClick={() => openVariant(v)}>
+              Edit
+            </Button>
+            {v.status === 'active' ? (
+              <Button size="sm" variant="ghost" onClick={() => setVarStopping(v)}>
+                Stop selling
+              </Button>
+            ) : (
+              <Button size="sm" variant="secondary" onClick={() => switchVariantMutation.mutate(v)}>
+                Sell again
+              </Button>
+            )}
+          </RowActions>
+        ),
+    },
+  ];
+
+  const batchColumns: ColumnDef<ProductBatch>[] = [
+    {
+      key: 'batchNumber',
+      header: 'Batch no.',
+      render: (b) => (
+        <>
+          <span className="font-semibold">{b.batchNumber}</span>
+          {b.variantName && <span className="block text-ink-secondary">{b.variantName}</span>}
+        </>
+      ),
+    },
+    { key: 'warehouseName', header: 'Where', render: (b) => b.warehouseName },
+    {
+      key: 'expiryDate',
+      header: 'Expires on',
+      render: (b) => (
+        <span className={b.isExpired ? 'font-semibold text-status-errorText' : ''}>
+          {formatDate(b.expiryDate)} {b.isExpired ? '(expired)' : ''}
         </span>
       ),
     },
-    { key: 'previousBalance', header: 'Prev', align: 'right', render: (m) => formatNumber(m.previousBalance) },
-    { key: 'newBalance', header: 'New Balance', align: 'right', render: (m) => formatNumber(m.newBalance) },
-    { key: 'referenceNumber', header: 'Reference', render: (m) => m.referenceNumber || '-' },
-    { key: 'remarks', header: 'Remarks', render: (m) => m.remarks || '-' },
+    {
+      key: 'quantityAvailable',
+      header: 'Left',
+      align: 'right',
+      render: (b) => <span className="font-semibold">{stockText(b.quantityAvailable, b)}</span>,
+    },
+    ...(canSeeCosts
+      ? [
+          {
+            key: 'costPrice',
+            header: 'Cost',
+            align: 'right' as const,
+            render: (b: ProductBatch) => formatCurrency(b.costPrice, currency),
+          },
+        ]
+      : []),
   ];
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center gap-2 text-xs text-ink-secondary">
-        <Link to="/inventory/products" className="inline-flex items-center gap-1 hover:text-ink">
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Back to Products
-        </Link>
-      </div>
-
       <PageHeader
-        title={p?.name || 'Product Details'}
+        back={{ to: '/inventory/products', label: 'All products' }}
+        title={p?.name || 'Product'}
         subtitle={
           p
-            ? `SKU: ${p.sku}${p.barcode ? ` • Barcode: ${p.barcode}` : ''}${p.hsnSac ? ` • HSN: ${p.hsnSac}` : ''}`
+            ? [
+                `Item code ${p.sku}`,
+                p.barcode && `barcode ${p.barcode}`,
+                p.hsnSac && `HSN ${p.hsnSac}`,
+              ]
+                .filter(Boolean)
+                .join(', ')
             : undefined
         }
         actions={
-          <div className="flex items-center gap-2 flex-wrap">
-            {hasPermission('products:edit') && (
+          <>
+            {p && hasPermission('products:edit') && (
+              <Button variant="secondary" onClick={() => setEditOpen(true)}>
+                Edit
+              </Button>
+            )}
+            {p && !p.barcode && hasPermission('products:edit') && (
               <Button
                 variant="secondary"
                 onClick={() => generateBarcodeMutation.mutate()}
                 isLoading={generateBarcodeMutation.isPending}
               >
-                <Barcode className="h-4 w-4" />
-                {p?.barcode ? 'Regenerate Barcode' : 'Generate Barcode'}
+                Make a barcode
               </Button>
             )}
-            {hasPermission('products:edit') && (
-              <Button variant="secondary" onClick={() => setVarOpen(true)}>
-                <Plus className="h-4 w-4" />
-                Add Variant
+            {p && !p.isService && hasPermission('products:edit') && (
+              <Button variant="secondary" onClick={() => openVariant(null)}>
+                New variant
               </Button>
             )}
-            {hasPermission('stock_adjustments:create') && (
-              <Button onClick={() => setAdjOpen(true)}>
-                <SlidersHorizontal className="h-4 w-4" />
-                Adjust Stock
-              </Button>
+            {p && !p.isService && hasPermission('stock_adjustments:create') && (
+              <Button onClick={() => setAdjOpen(true)}>Correct stock</Button>
             )}
-          </div>
+          </>
         }
       />
 
       {p && (
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          <Card className="p-4">
-            <p className="text-xs text-ink-secondary">Total Stock (All Warehouses)</p>
-            <p className="text-xl font-semibold text-ink mt-1">
-              {formatNumber(p.currentStock)} {p.unitShortName}
-            </p>
-            <p className="text-xs text-ink-muted mt-1">Min level: {formatNumber(p.minStockLevel)}</p>
-          </Card>
-          {p.purchasePrice !== null && p.purchasePrice !== undefined && (
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Purchase Price</p>
-              <p className="text-xl font-semibold text-ink mt-1">
-                {formatCurrency(p.purchasePrice, currency)}
-              </p>
-            </Card>
-          )}
-          <Card className="p-4">
-            <p className="text-xs text-ink-secondary">Selling Price</p>
-            <p className="text-xl font-semibold text-ink mt-1">
-              {formatSellingPrice(p.sellingPrice, currency)}
-            </p>
-          </Card>
-          <Card className="p-4">
-            <p className="text-xs text-ink-secondary">GST Rate</p>
-            <p className="text-xl font-semibold text-ink mt-1">
-              {gstLabel(p)}
-            </p>
-          </Card>
-        </div>
+        <Totals
+          items={[
+            p.isService
+              ? { label: 'Stock', value: 'Service', note: 'Billed without stock' }
+              : {
+                  label: 'In stock',
+                  value: stockText(p.currentStock, p),
+                  note:
+                    Number(p.minStockLevel) > 0
+                      ? `Warning at ${stockText(p.minStockLevel, p)}`
+                      : 'No low stock warning set',
+                  tone:
+                    Number(p.minStockLevel) > 0 && Number(p.currentStock) <= Number(p.minStockLevel)
+                      ? 'warning'
+                      : undefined,
+                },
+            {
+              label: 'Selling price',
+              value: formatSellingPrice(p.sellingPrice, currency),
+              note:
+                p.looseUnitShortName && p.piecesPerUnit
+                  ? `1 ${p.looseUnitShortName}: ${formatCurrency(p.loosePrice ?? Number(p.sellingPrice) / p.piecesPerUnit, currency)}, ${p.piecesPerUnit} in 1 ${p.unitShortName}`
+                  : undefined,
+            },
+            ...(p.purchasePrice !== null && p.purchasePrice !== undefined
+              ? [{ label: 'Purchase price', value: formatCurrency(p.purchasePrice, currency) }]
+              : []),
+            { label: 'GST', value: gstLabel(p) },
+          ]}
+        />
       )}
 
-      {/* Tabs */}
-      <div className="flex gap-2 border-b border-line pb-2">
-        {[
-          { key: 'overview', label: 'Warehouses & Movements' },
-          { key: 'variants', label: `Variants (${variantsQ.data?.length ?? 0})` },
-          { key: 'batches', label: `Batches & Expiry (${batchesQ.data?.items.length ?? 0})` },
-        ].map((t) => (
-          <button
-            key={t.key}
-            type="button"
-            onClick={() => setTab(t.key as typeof tab)}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium border ${
-              tab === t.key
-                ? 'bg-brand text-brand-on border-brand'
-                : 'bg-surface text-ink-secondary border-line hover:text-ink'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <Tabs
+        label="Product records"
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { id: 'overview', label: 'Stock' },
+          { id: 'variants', label: `Variants (${variantsQ.data?.length ?? 0})` },
+          { id: 'batches', label: `Batches (${batchesQ.data?.items.length ?? 0})` },
+        ]}
+      />
 
       {tab === 'overview' && (
         <div className="space-y-5">
           {p?.warehouseStock && p.warehouseStock.length > 0 && (
-            <Card className="p-4">
-              <h2 className="text-sm font-semibold text-ink mb-3">Stock by Warehouse</h2>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="border-b border-line text-ink-secondary uppercase">
-                    <tr>
-                      <th className="py-2 pr-3">Warehouse</th>
-                      <th className="py-2 px-3">Variant</th>
-                      <th className="py-2 px-3 text-right">On Hand</th>
-                      <th className="py-2 px-3 text-right">In Transit</th>
-                      {(hasPermission('purchase_bills:view', 'purchase_orders:view', 'reports:view')) && (
-                        <th className="py-2 pl-3 text-right">Weighted Avg Cost</th>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {p.warehouseStock.map((ws) => (
-                      <tr key={ws.id}>
-                        <td className="py-2 pr-3 font-medium text-ink">
-                          {ws.warehouseName} ({ws.warehouseCode})
-                        </td>
-                        <td className="py-2 px-3 text-ink-secondary">{ws.variantName || 'Base'}</td>
-                        <td className="py-2 px-3 text-right font-semibold text-ink">
-                          {formatNumber(ws.quantity)}
-                        </td>
-                        <td className="py-2 px-3 text-right text-ink-secondary">
-                          {formatNumber(ws.inTransitQuantity)}
-                        </td>
-                        {(hasPermission('purchase_bills:view', 'purchase_orders:view', 'reports:view')) && (
-                          <td className="py-2 pl-3 text-right text-ink">
-                            {ws.avgCost !== null ? formatCurrency(ws.avgCost, currency) : '-'}
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </Card>
+            <Sheet title="Where it is">
+              <DataTable bare columns={placeColumns} data={p.warehouseStock} rowKey={(ws) => ws.id} />
+            </Sheet>
           )}
 
-          <div>
-            <h2 className="text-sm font-semibold text-ink mb-3">Stock Movement History</h2>
+          <Sheet title="What came in and went out">
             <DataTable
-              columns={columns}
+              bare
+              columns={stockRegisterColumns<StockMove>()}
               data={movementsQ.data?.items ?? []}
               rowKey={(m) => m.id}
               isLoading={movementsQ.isLoading}
-              emptyTitle="No stock movements recorded"
+              error={movementsQ.isError ? apiErrorMessage(movementsQ.error) : null}
+              emptyTitle="Nothing has moved yet"
+              emptyMessage="Every purchase, sale, transfer and correction is written down here."
             />
-          </div>
+          </Sheet>
         </div>
       )}
 
       {tab === 'variants' && (
-        <Card className="p-4">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-ink">Product Variants</h2>
-            {hasPermission('products:edit') && (
-              <Button size="sm" onClick={() => setVarOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                Add Variant
-              </Button>
-            )}
-          </div>
-          {(variantsQ.data ?? []).length === 0 ? (
-            <p className="text-xs text-ink-secondary py-6 text-center">
-              No variants added for this product.
-            </p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="border-b border-line text-ink-secondary uppercase">
-                  <tr>
-                    <th className="py-2 pr-3">Variant Name</th>
-                    <th className="py-2 px-3">SKU</th>
-                    <th className="py-2 px-3">Barcode</th>
-                    <th className="py-2 px-3 text-right">Purchase Price</th>
-                    <th className="py-2 px-3 text-right">Selling Price</th>
-                    <th className="py-2 pl-3 text-right">Stock</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {variantsQ.data?.map((v) => (
-                    <tr key={v.id}>
-                      <td className="py-2 pr-3 font-medium text-ink">{v.variantName}</td>
-                      <td className="py-2 px-3 text-ink-secondary">{v.sku}</td>
-                      <td className="py-2 px-3 text-ink-secondary">{v.barcode || '-'}</td>
-                      <td className="py-2 px-3 text-right">
-                        {formatCurrency(v.purchasePrice, currency)}
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        {formatSellingPrice(v.sellingPrice, currency)}
-                      </td>
-                      <td className="py-2 pl-3 text-right font-semibold">
-                        {formatNumber(v.currentStock ?? 0)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Card>
+        <DataTable
+          columns={variantColumns}
+          data={variantsQ.data ?? []}
+          rowKey={(v) => v.id}
+          isLoading={variantsQ.isLoading}
+          error={variantsQ.isError ? apiErrorMessage(variantsQ.error) : null}
+          emptyTitle="No variants"
+          emptyMessage="Add one when the same product comes in sizes or colours."
+        />
       )}
 
       {tab === 'batches' && (
-        <Card className="p-4">
-          <h2 className="text-sm font-semibold text-ink mb-3">Tracked Batches &amp; Expiry</h2>
-          {(batchesQ.data?.items ?? []).length === 0 ? (
-            <p className="text-xs text-ink-secondary py-6 text-center">No batches recorded.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="border-b border-line text-ink-secondary uppercase">
-                  <tr>
-                    <th className="py-2 pr-3">Batch #</th>
-                    <th className="py-2 px-3">Warehouse</th>
-                    <th className="py-2 px-3">Expiry Date</th>
-                    <th className="py-2 px-3 text-right">Available Qty</th>
-                    <th className="py-2 pl-3 text-right">Cost Price</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {batchesQ.data?.items.map((b) => (
-                    <tr key={b.id}>
-                      <td className="py-2 pr-3 font-medium text-ink">{b.batchNumber}</td>
-                      <td className="py-2 px-3 text-ink-secondary">{b.warehouseName}</td>
-                      <td className="py-2 px-3">
-                        {b.expiryDate ? (
-                          <span className={b.isExpired ? 'text-status-errorText font-medium' : 'text-ink'}>
-                            {formatDate(b.expiryDate)} {b.isExpired ? '(Expired)' : ''}
-                          </span>
-                        ) : (
-                          '-'
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right font-semibold">
-                        {formatNumber(b.quantityAvailable)}
-                      </td>
-                      <td className="py-2 pl-3 text-right">
-                        {formatCurrency(b.costPrice, currency)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Card>
+        <DataTable
+          columns={batchColumns}
+          data={batchesQ.data?.items ?? []}
+          rowKey={(b) => b.id}
+          isLoading={batchesQ.isLoading}
+          error={batchesQ.isError ? apiErrorMessage(batchesQ.error) : null}
+          emptyTitle="No batches"
+          emptyMessage={
+            p?.trackBatches
+              ? 'A batch is written down each time stock with an expiry date comes in.'
+              : 'Edit the product and turn on "It has an expiry date" to keep dates for it.'
+          }
+        />
       )}
 
-      <SlideOverDrawer open={adjOpen} onClose={() => setAdjOpen(false)} title="Adjust Stock">
-        <div className="space-y-4">
-          <Select
-            label="Warehouse"
-            value={warehouseId}
-            onChange={(e) => setWarehouseId(e.target.value)}
-            addNewLabel="Add New Warehouse"
-            onAddNew={
-              hasPermission('warehouses:create')
-                ? (q) => {
-                    setWhInitialName(q);
-                    setWhQuickOpen(true);
-                  }
-                : undefined
-            }
-          >
-            {warehouses.map((w) => (
-              <option key={w.id} value={w.id}>
-                {warehouseLabel(w)}
-              </option>
-            ))}
-          </Select>
-          <Select
-            label="Adjustment Type"
-            value={adjType}
-            onChange={(e) => setAdjType(e.target.value as 'positive' | 'negative')}
-          >
-            <option value="positive">Positive Adjustment (Add Stock)</option>
-            <option value="negative">Negative Adjustment (Deduct Stock)</option>
-          </Select>
-          <Input
-            label="Quantity"
-            {...quantityInputProps(p?.unitShortName)}
-            error={quantityProblem(adjQty, p?.unitShortName) ?? undefined}
-            value={adjQty}
-            onChange={(e) => setAdjQty(e.target.value)}
-            required
-          />
-          <Input
-            label="Remarks / Reason"
-            value={adjRemarks}
-            onChange={(e) => setAdjRemarks(e.target.value)}
-            placeholder="Physical stock verification"
-          />
-          <DrawerFooter>
-            <Button variant="secondary" onClick={() => setAdjOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              onClick={() => adjustMutation.mutate()}
-              disabled={Boolean(quantityProblem(adjQty, p?.unitShortName))}
-              isLoading={adjustMutation.isPending}
-            >
-              Save Adjustment
-            </Button>
-          </DrawerFooter>
-        </div>
-      </SlideOverDrawer>
+      <StockCorrection open={adjOpen} onClose={() => setAdjOpen(false)} productId={id} />
 
-      <Modal open={varOpen} onClose={() => setVarOpen(false)} title="Add Product Variant">
-        <div className="space-y-4">
+      {p && (
+        <QuickAddProductModal
+          open={editOpen}
+          onClose={() => {
+            setEditOpen(false);
+            qc.invalidateQueries({ queryKey: ['product', id] });
+            qc.invalidateQueries({ queryKey: ['product-batches', id] });
+          }}
+          editing={{ ...p, variants: undefined }}
+        />
+      )}
+
+      <ConfirmDialog
+        open={Boolean(varStopping)}
+        onClose={() => setVarStopping(null)}
+        onConfirm={() => varStopping && switchVariantMutation.mutate(varStopping)}
+        title="Stop selling this variant?"
+        message={`${varStopping?.variantName} is no longer offered on new bills. Its old bills stay, and you can sell it again later.`}
+        confirmLabel="Stop selling"
+        isLoading={switchVariantMutation.isPending}
+      />
+
+      <ExpiryPopup
+        open={varOpen && varDatesOpen}
+        onClose={() => setVarDatesOpen(false)}
+        product={[p?.name, varName].filter(Boolean).join(', ')}
+        about={p ? `${stockText(stockNumber(varStock, p), p)} in stock now` : undefined}
+        value={varDates}
+        onSave={(next) => {
+          setVarDates(next);
+          setVarDatesOpen(false);
+        }}
+      />
+
+      <Slip
+        open={varOpen}
+        onClose={() => setVarOpen(false)}
+        title={varEditing ? 'Edit variant' : 'New variant'}
+        hint="Another size, colour or pack of the same product."
+        facts={[
+          { label: 'Product', value: p?.name },
+          { label: 'Variant', value: varName },
+          { label: 'Selling price', value: formatSellingPrice(varPrice || p?.sellingPrice, currency) },
+        ]}
+      >
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!varEditing && varStockDated && !varDates.expiryDate) setVarDatesOpen(true);
+            else saveVariantMutation.mutate(varDates);
+          }}
+        >
           <Input
-            label="Variant Name"
-            placeholder="e.g. Red / Large"
+            label="Name"
+            placeholder="Red, large"
             value={varName}
             onChange={(e) => setVarName(e.target.value)}
             required
           />
           <Input
-            label="Variant SKU"
-            placeholder="e.g. SKU-RED-L"
+            label="Item code"
+            placeholder="SHIRT-RED-L"
             value={varSku}
             onChange={(e) => setVarSku(e.target.value)}
             required
           />
-          <Input
-            label="Barcode (Optional)"
-            value={varBarcode}
-            onChange={(e) => setVarBarcode(e.target.value)}
-          />
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Input
-              label="Purchase Price (Optional)"
+              label="Selling price (optional)"
+              type="number"
+              min="0"
+              step="0.01"
+              description="Blank means the same as the product"
+              placeholder={p?.sellingPrice ?? undefined}
+              value={varPrice}
+              onChange={(e) => setVarPrice(e.target.value)}
+            />
+            {!varEditing && (
+              <StockQuantity label="Stock you have now" allowZero item={p} value={varStock} onChange={setVarStock} />
+            )}
+          </div>
+          {!varEditing && varStockDated && (
+            <ExpiryMark
+              value={varDates}
+              product={varName || 'this variant'}
+              onOpen={() => setVarDatesOpen(true)}
+            />
+          )}
+          <MoreFields>
+            <Input
+              label="Purchase price (optional)"
               type="number"
               min="0"
               step="0.01"
@@ -544,48 +526,25 @@ export function ProductDetailPage() {
               onChange={(e) => setVarCost(e.target.value)}
             />
             <Input
-              label="Selling Price"
-              type="number"
-              min="0"
-              step="0.01"
-              description="Uses the product price when left blank"
-              placeholder={p?.sellingPrice ?? undefined}
-              value={varPrice}
-              onChange={(e) => setVarPrice(e.target.value)}
+              label="Barcode (optional)"
+              value={varBarcode}
+              onChange={(e) => setVarBarcode(e.target.value)}
             />
-          </div>
-          <Input
-            label="Opening Stock"
-            {...quantityInputProps(p?.unitShortName, { allowZero: true })}
-            error={quantityProblem(varStock, p?.unitShortName, { allowZero: true }) ?? undefined}
-            value={varStock}
-            onChange={(e) => setVarStock(e.target.value)}
-          />
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setVarOpen(false)}>
+          </MoreFields>
+          <SlipFooter>
+            <Button type="button" variant="secondary" onClick={() => setVarOpen(false)}>
               Cancel
             </Button>
             <Button
-              onClick={() => createVariantMutation.mutate()}
-              isLoading={createVariantMutation.isPending}
-              disabled={
-                !varName.trim() ||
-                !varSku.trim() ||
-                Boolean(quantityProblem(varStock, p?.unitShortName, { allowZero: true }))
-              }
+              type="submit"
+              isLoading={saveVariantMutation.isPending}
+              disabled={Boolean(stockProblem(varStock, p, { allowZero: true }))}
             >
-              Create Variant
+              Save variant
             </Button>
-          </div>
-        </div>
-      </Modal>
-
-      <QuickAddWarehouseModal
-        open={whQuickOpen}
-        onClose={() => setWhQuickOpen(false)}
-        initialName={whInitialName}
-        onCreated={addWarehouse}
-      />
+          </SlipFooter>
+        </form>
+      </Slip>
     </div>
   );
 }

@@ -10,6 +10,7 @@ const reviewSchema = z.object({
   reviewNotes: z.string().trim().max(500).optional(),
 });
 
+/** Routes for what waits for a yes: list it, approve it, reject it. */
 export function createApprovalRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ApprovalService(dbProvider);

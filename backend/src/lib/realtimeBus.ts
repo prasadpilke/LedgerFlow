@@ -1,3 +1,5 @@
+/** Tells every open browser of a business that something changed, so its lists refresh by themselves. */
+
 export type RealtimeEntity =
   | 'products'
   | 'suppliers'

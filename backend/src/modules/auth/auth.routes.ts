@@ -27,6 +27,11 @@ import { ProfileService, updateProfileSchema } from './profile.service.js';
 
 const PLACEHOLDER_NAME = 'New User';
 
+const CLOSED_ACCESS = {
+  staff_off: 'Your staff access is inactive. Contact your Business Owner.',
+  business_on_hold: 'This business account is on hold. Contact LedgerFlow to open it again.',
+};
+
 const requestOtpSchema = z.object({ mobileNumber: mobileNumberSchema });
 
 const verifyOtpSchema = z.object({
@@ -40,6 +45,8 @@ const loginSchema = z
     identifier: z.string().trim().optional(),
     organizationName: z.string().trim().max(200).optional(),
     password: z.string().min(1, 'Password is required'),
+    /** Sent by the login page of the Super Admin, which lets nobody else in. */
+    adminOnly: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     const rawId = (data.identifier || data.email || '').trim();
@@ -107,6 +114,7 @@ function clearSessionCookies(res: Response): void {
   res.clearCookie(ORG_ID_COOKIE, cookieOpts);
 }
 
+/** Login with a mobile code or an email and password, staying logged in, logging out, and resetting a password. */
 export function createAuthRouter(authProvider: AuthProvider, dbProvider: DatabaseProvider): Router {
   const router = Router();
   const orgService = new OrganizationService(dbProvider);
@@ -158,12 +166,11 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
           .returning();
 
         if (!user.isActive || user.platformRole === 'SUPER_ADMIN') {
-          throw new ForbiddenError('This account is deactivated. Contact your Business Owner.');
+          throw new ForbiddenError('This account is deactivated. Contact LedgerFlow to open it again.');
         }
         const memberships = await orgService.getUserMemberships(user.id);
-        if (memberships.length === 0 && (await orgService.hasAnyMembership(user.id))) {
-          throw new ForbiddenError('Your staff access is inactive. Contact your Business Owner.');
-        }
+        const closed = memberships.length === 0 && (await orgService.closedAccess(user.id));
+        if (closed) throw new ForbiddenError(CLOSED_ACCESS[closed]);
 
         // Drop any business cookie left by the previous person on this device
         clearSessionCookies(res);
@@ -225,11 +232,12 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
         const orgHint = String(req.body.organizationName || '').trim().toLowerCase();
         const password = String(req.body.password);
 
+        const adminOnly = req.body.adminOnly === true;
         let loginEmail = rawIdentifier.toLowerCase();
         let preferredOrgId: string | undefined;
 
         // Support Employee ID login (e.g. EMP-0002) by safely resolving mapped organization email before Supabase Auth
-        if (!rawIdentifier.includes('@')) {
+        if (!adminOnly && !rawIdentifier.includes('@')) {
           const empCode = rawIdentifier.toUpperCase();
           const matchedMembers = await dbProvider.db
             .select({
@@ -319,6 +327,9 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
           return;
         }
 
+        // The same words as for a wrong password, so that nobody can find out which emails exist
+        if (adminOnly) throw new UnauthorizedError('Invalid email or password');
+
         const { identity, session } = await authProvider.signIn(loginEmail, password);
 
         const userRow = await dbProvider.transaction(async (tx) => {
@@ -372,9 +383,10 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
         });
 
         const memberships = await orgService.getUserMemberships(userRow.id);
-        if (memberships.length === 0 && (await orgService.hasAnyMembership(userRow.id))) {
+        const closed = memberships.length === 0 && (await orgService.closedAccess(userRow.id));
+        if (closed) {
           clearSessionCookies(res);
-          throw new ForbiddenError('Your employee account or organization access is inactive. Contact your Business Owner.');
+          throw new ForbiddenError(CLOSED_ACCESS[closed]);
         }
 
         const activeOrgId =
@@ -406,7 +418,8 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
     },
   );
 
-  router.post('/refresh', authRateLimiter, async (req: Request, res: Response, next) => {
+  // No login limit here: the page renews a login by itself, and only a signed token is accepted.
+  router.post('/refresh', async (req: Request, res: Response, next) => {
     try {
       const refreshToken = req.cookies?.[REFRESH_TOKEN_COOKIE];
       if (!refreshToken) {
@@ -524,10 +537,13 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
           });
         });
 
-        // If cookie lf_org_id points to a revoked/stale organization, clear it and resolve first active membership
-        if (resolvedErr && req.cookies?.[ORG_ID_COOKIE]) {
+        // The page or the cookie may still name a business that is closed to them now. Forget it and
+        // take the first one they can open.
+        if (resolvedErr) {
           res.clearCookie(ORG_ID_COOKIE, getCookieBaseOptions());
-          delete req.cookies[ORG_ID_COOKIE];
+          delete req.cookies?.[ORG_ID_COOKIE];
+          delete req.headers['x-business-id'];
+          delete req.headers['x-organization-id'];
           await new Promise<void>((resolve) => {
             requireBusinessContext(req, res, () => resolve());
           });
@@ -540,6 +556,8 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
         }
       }
 
+      const closedAccess =
+        memberships.length === 0 ? await orgService.closedAccess(req.auth!.userId) : null;
       res.json({
         success: true,
         data: {
@@ -557,7 +575,8 @@ export function createAuthRouter(authProvider: AuthProvider, dbProvider: Databas
           activeOrganizationId,
           roles,
           permissions,
-          requiresOnboarding: memberships.length === 0,
+          closedAccess,
+          requiresOnboarding: memberships.length === 0 && !closedAccess,
         },
       });
     } catch (err) {

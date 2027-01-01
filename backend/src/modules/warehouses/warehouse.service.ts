@@ -1,4 +1,4 @@
-import { and, asc, eq, ilike, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
 import {
   businessInventories,
   organizationMemberships,
@@ -6,14 +6,20 @@ import {
   products,
   productVariants,
   stockBalances,
+  stockTransfers,
   units,
   warehouses,
 } from '../../database/schema.js';
-import type { DatabaseProvider } from '../../providers/interfaces.js';
+import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
 import { buildPaginatedResult } from '../../utils/pagination.js';
+import { looseUnits } from '../products/productAccess.js';
 
+/**
+ * Warehouses and their stock. One can be shared between businesses of the same owner, and only when the owner
+ * links them.
+ */
 export class WarehouseService {
   constructor(private readonly dbProvider: DatabaseProvider) {}
 
@@ -171,7 +177,7 @@ export class WarehouseService {
         .limit(1);
 
       const [link] = await tx
-        .select({ id: businessInventories.id })
+        .select({ id: businessInventories.id, isDefault: businessInventories.isDefault })
         .from(businessInventories)
         .where(
           and(
@@ -184,6 +190,9 @@ export class WarehouseService {
         throw new NotFoundError('Warehouse not found');
       }
 
+      if (input.isDefault === false && link?.isDefault) {
+        throw new BadRequestError('A business needs a main warehouse. Make another one the main one instead');
+      }
       if (input.isDefault) {
         await tx
           .update(businessInventories)
@@ -229,8 +238,8 @@ export class WarehouseService {
         }
       }
 
-      if (existing.isDefault && input.isActive === false) {
-        throw new BadRequestError('Default warehouse cannot be archived; set another default first');
+      if (input.isActive === false && existing.isActive) {
+        await this.assertMayArchive(tx, organizationId, existing);
       }
 
       if (input.isDefault) {
@@ -267,6 +276,57 @@ export class WarehouseService {
     });
   }
 
+  /** An archived place takes no goods, so nothing may be in it or on the way to it. */
+  private async assertMayArchive(
+    tx: AppDb,
+    organizationId: string,
+    warehouse: { id: string; name: string },
+  ) {
+    const mainOf = await tx
+      .select({ name: organizations.name, businessId: businessInventories.businessId })
+      .from(businessInventories)
+      .innerJoin(organizations, eq(organizations.id, businessInventories.businessId))
+      .where(
+        and(
+          eq(businessInventories.inventoryId, warehouse.id),
+          eq(businessInventories.isDefault, true),
+        ),
+      );
+    if (mainOf.length > 0) {
+      const own = mainOf.some((m) => m.businessId === organizationId);
+      throw new BadRequestError(
+        `${warehouse.name} is the main warehouse${own ? '' : ` of ${mainOf[0].name}`}. Make another one the main one first`,
+      );
+    }
+    const [{ held }] = await tx
+      .select({ held: sql<number>`COUNT(*)::int` })
+      .from(stockBalances)
+      .where(and(eq(stockBalances.warehouseId, warehouse.id), sql`${stockBalances.quantity} <> 0`));
+    if (held > 0) {
+      throw new ConflictError(
+        `${warehouse.name} still has stock of ${held} product${held === 1 ? '' : 's'}. Move it to another place first`,
+      );
+    }
+    const [open] = await tx
+      .select({ number: stockTransfers.transferNumber })
+      .from(stockTransfers)
+      .where(
+        and(
+          or(
+            eq(stockTransfers.sourceWarehouseId, warehouse.id),
+            eq(stockTransfers.destinationWarehouseId, warehouse.id),
+          ),
+          inArray(stockTransfers.status, ['draft', 'pending', 'in_transit', 'dispatched']),
+        ),
+      )
+      .limit(1);
+    if (open) {
+      throw new ConflictError(
+        `${warehouse.name} still has the open transfer ${open.number}. Receive or cancel it first`,
+      );
+    }
+  }
+
   async archiveWarehouse(organizationId: string, userId: string, warehouseId: string) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const [existing] = await tx
@@ -276,25 +336,7 @@ export class WarehouseService {
         .limit(1);
 
       if (!existing) throw new NotFoundError('Warehouse not found');
-      if (existing.isDefault) {
-        throw new BadRequestError('Cannot archive default warehouse');
-      }
-
-      const [{ qty }] = await tx
-        .select({ qty: sql<string>`COALESCE(SUM(${stockBalances.quantity}), 0)` })
-        .from(stockBalances)
-        .where(
-          and(
-            eq(stockBalances.organizationId, organizationId),
-            eq(stockBalances.warehouseId, warehouseId),
-          ),
-        );
-
-      if (Number(qty) > 0) {
-        throw new ConflictError(
-          'Cannot archive a warehouse that still holds positive stock. Transfer stock first.',
-        );
-      }
+      await this.assertMayArchive(tx, organizationId, existing);
 
       const [updated] = await tx
         .update(warehouses)
@@ -336,7 +378,9 @@ export class WarehouseService {
 
       const conditions = [
         eq(stockBalances.warehouseId, warehouseId),
-        isNull(products.deletedAt),
+        eq(products.isService, false),
+        // An archived product is only listed while something of it is left.
+        sql`(${products.deletedAt} IS NULL OR ${stockBalances.quantity} <> 0)`,
       ];
       if (query.search) {
         const p = `%${query.search}%`;
@@ -360,6 +404,8 @@ export class WarehouseService {
           variantId: stockBalances.variantId,
           variantName: productVariants.name,
           unitShortName: units.shortName,
+          looseUnitShortName: looseUnits.shortName,
+          piecesPerUnit: products.piecesPerUnit,
           quantity: stockBalances.quantity,
           inTransitQuantity: stockBalances.inTransitQuantity,
           avgCost: sql<string>`CASE WHEN ${stockBalances.avgCost} > 0 THEN ${stockBalances.avgCost} ELSE ${products.purchasePrice} END`,
@@ -368,6 +414,7 @@ export class WarehouseService {
         .from(stockBalances)
         .innerJoin(products, eq(products.id, stockBalances.productId))
         .innerJoin(units, eq(units.id, products.unitId))
+        .leftJoin(looseUnits, eq(looseUnits.id, products.looseUnitId))
         .leftJoin(productVariants, eq(productVariants.id, stockBalances.variantId))
         .where(whereClause)
         .orderBy(asc(products.name))
@@ -523,6 +570,13 @@ export class WarehouseService {
       if (inv.ownerUserId !== userId || targetBiz.ownerUserId !== userId) {
         throw new ForbiddenError('You can only link inventories and businesses that you own');
       }
+      if (
+        inv.organizationId === targetBiz.id &&
+        input.accessMode &&
+        input.accessMode !== 'read_write'
+      ) {
+        throw new BadRequestError(`${inv.name} belongs to ${targetBiz.name}, so it always has full use of it`);
+      }
 
       if (input.isDefault) {
         await tx
@@ -594,6 +648,9 @@ export class WarehouseService {
 
       if (targetBiz.ownerUserId !== userId || wh.ownerUserId !== userId) {
         throw new ForbiddenError('You can only unlink inventories across businesses that you own');
+      }
+      if (wh.organizationId === targetBusinessId) {
+        throw new BadRequestError('A business cannot be taken off its own warehouse. Archive the warehouse instead');
       }
 
       const existingLinks = await tx

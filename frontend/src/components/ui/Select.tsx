@@ -1,3 +1,5 @@
+/** A dropdown with its label. Long lists get a search box. */
+
 import React, {
   forwardRef,
   useCallback,
@@ -82,13 +84,13 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
       disabled,
       size = 'md',
       searchable,
-      searchPlaceholder = 'Filter options...',
+      searchPlaceholder = 'Type to search',
       options: optionsProp,
       placeholder,
       className = '',
       containerClassName = '',
       onAddNew,
-      addNewLabel = 'Add New',
+      addNewLabel = 'New item',
       children,
       onChange,
       onBlur,
@@ -141,6 +143,9 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
 
     const currentValue = isControlled ? String(value ?? '') : uncontrolledVal;
 
+    const [skipped, setSkipped] = useState(false);
+    const problem = error ?? (skipped && !currentValue ? 'Choose one' : undefined);
+
     const [open, setOpen] = useState(false);
     const [menuPos, setMenuPos] = useState<{
       top?: number;
@@ -166,7 +171,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
         : Boolean(onAddNew) || parsedOptions.length >= 8;
 
     const addNewEntityName = useMemo(() => {
-      const stripped = addNewLabel.replace(/^add\s+new\s+/i, '').replace(/^add\s+/i, '').trim();
+      const stripped = addNewLabel.replace(/^(add|new)\s+/i, '').trim();
       return stripped || 'item';
     }, [addNewLabel]);
 
@@ -360,12 +365,12 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
       }
     };
 
-    const heightClass = size === 'sm' ? 'h-9 px-3 text-xs sm:text-sm' : 'h-10 px-3.5 text-sm';
+    const heightClass = size === 'sm' ? 'h-9 px-3 text-sm' : 'h-11 px-3 text-sm';
 
     return (
       <div ref={wrapperRef} className={`w-full relative ${containerClassName}`}>
         {label && (
-          <label htmlFor={selectId} className="block text-[13px] font-medium text-ink mb-1.5">
+          <label htmlFor={selectId} className="block text-sm font-semibold text-ink mb-1">
             {label}
             {required && <span className="text-status-errorText ml-0.5">*</span>}
           </label>
@@ -380,6 +385,14 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
           value={isControlled ? currentValue : undefined}
           defaultValue={!isControlled ? defaultValue : undefined}
           disabled={disabled}
+          required={required}
+          onInvalid={(e) => {
+            // This list is hidden, so the browser has no place to show its own message
+            e.preventDefault();
+            setSkipped(true);
+            const first = e.currentTarget.form?.querySelector('input:invalid, select:invalid, textarea:invalid');
+            if (first === e.currentTarget) triggerRef.current?.focus();
+          }}
           onChange={(e) => {
             if (!isControlled) setUncontrolledVal(e.target.value);
             onChange?.(e);
@@ -409,12 +422,12 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
           disabled={disabled}
           onClick={() => (open ? closeDropdown() : openDropdown())}
           onKeyDown={handleTriggerKeyDown}
-          className={`w-full ${heightClass} rounded-md border bg-surface text-left text-ink flex items-center justify-between gap-2 transition-colors focus:outline-none focus:ring-2 focus:ring-brand/20 focus:border-brand disabled:bg-surface-subtle disabled:text-ink-muted disabled:cursor-not-allowed ${
-            error ? 'border-status-errorText' : 'border-line-strong hover:border-brand/60'
+          className={`w-full ${heightClass} rounded-md border bg-surface text-left text-ink flex items-center justify-between gap-2 transition-colors focus:outline-none focus:ring-[3px] focus:ring-brand/25 focus:border-brand disabled:bg-surface-subtle disabled:text-ink-muted disabled:cursor-not-allowed ${
+            problem ? 'border-status-errorText' : 'border-line-strong hover:border-brand/60'
           } ${className}`}
         >
           <span className={`truncate ${!selectedOption ? 'text-ink-muted' : 'text-ink'}`}>
-            {selectedOption?.label || placeholder || 'Select option'}
+            {selectedOption?.label || placeholder || 'Choose'}
           </span>
           <ChevronDown
             className={`h-4 w-4 shrink-0 text-ink-secondary transition-transform duration-150 ${
@@ -437,13 +450,13 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
                 width: `${menuPos.width}px`,
                 zIndex: 9999,
               }}
-              className="rounded-lg border border-line-strong bg-surface shadow-modal overflow-hidden"
+              className="rounded-md border border-line-strong bg-surface shadow-modal overflow-hidden"
             >
               {showSearch && (
-                <div className="p-1.5 border-b border-line bg-surface-subtle/60">
+                <div className="p-1.5 border-b border-line">
                   <div className="relative">
                     <Search
-                      className="h-3.5 w-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      className="h-4 w-4 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                       strokeWidth={1.75}
                     />
                     <input
@@ -473,7 +486,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
                         }
                       }}
                       placeholder={searchPlaceholder}
-                      className="w-full h-8 pl-8 pr-2.5 rounded border border-line bg-surface text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-brand"
+                      className="w-full h-9 pl-8 pr-2.5 rounded border border-line-strong bg-surface text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-brand"
                     />
                   </div>
                 </div>
@@ -486,8 +499,8 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
                 className="max-h-60 overflow-y-auto py-1"
               >
                 {filteredOptions.length === 0 ? (
-                  <li className="px-3 py-2 text-xs text-ink-muted text-center">
-                    No matching options
+                  <li className="px-3 py-2 text-sm text-ink-secondary">
+                    Nothing matches
                   </li>
                 ) : (
                   filteredOptions.map((opt, idx) => {
@@ -506,7 +519,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
                           e.preventDefault();
                           if (!opt.disabled) commitSelection(opt.value);
                         }}
-                        className={`px-3 py-2 text-xs sm:text-sm flex items-center justify-between gap-2 select-none transition-colors ${
+                        className={`px-3 py-2 text-sm flex items-center justify-between gap-2 select-none transition-colors ${
                           opt.disabled
                             ? 'text-ink-muted cursor-not-allowed opacity-60'
                             : isSelected
@@ -527,7 +540,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
               </ul>
 
               {onAddNew && (
-                <div className="border-t border-line bg-surface-subtle/60 p-1.5">
+                <div className="border-t border-line p-1.5">
                   <button
                     type="button"
                     onMouseDown={(e) => {
@@ -536,9 +549,9 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
                       closeDropdown();
                       onAddNew(query);
                     }}
-                    className="w-full px-2.5 py-2 rounded-md text-left text-xs sm:text-sm font-medium text-brand hover:bg-brand-light/60 flex items-center gap-2 transition-colors"
+                    className="w-full px-2.5 py-2 rounded text-left text-sm font-semibold text-brand hover:bg-brand-light flex items-center gap-2 transition-colors"
                   >
-                    <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                    <Plus className="h-4 w-4 shrink-0" strokeWidth={1.75} />
                     <span className="truncate">
                       {searchQuery.trim() && !hasExactQueryMatch
                         ? `Add "${searchQuery.trim()}" as new ${addNewEntityName.toLowerCase()}`
@@ -551,10 +564,10 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
             document.body,
           )}
 
-        {description && !error && (
+        {description && !problem && (
           <p className="mt-1 text-xs text-ink-secondary">{description}</p>
         )}
-        {error && <p className="mt-1 text-xs text-status-errorText">{error}</p>}
+        {problem && <p className="mt-1 text-xs text-status-errorText">{problem}</p>}
       </div>
     );
   },

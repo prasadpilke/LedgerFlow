@@ -14,6 +14,7 @@ function hashOtp(mobileNumber: string, otp: string): string {
   return crypto.createHmac('sha256', env.JWT_SECRET).update(`${mobileNumber}:${otp}`).digest('hex');
 }
 
+/** One-time login codes: sends one, checks it, and limits tries and repeats. */
 export class OtpService {
   constructor(
     private readonly dbProvider: DatabaseProvider,

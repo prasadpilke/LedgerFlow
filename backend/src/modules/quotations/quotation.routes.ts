@@ -4,6 +4,7 @@ import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { GST_TYPES } from '../../utils/gstOptions.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
 import { signatureFieldsSchema } from '../businessImages/businessImage.service.js';
 import { QuotationService } from './quotation.service.js';
@@ -11,8 +12,8 @@ import { QuotationService } from './quotation.service.js';
 const createQuotationSchema = z.object({
   customerId: z.string().uuid().nullable().optional(),
   customerName: z.string().trim().max(200).optional(),
-  quotationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  validUntil: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  quotationDate: isoDate.optional(),
+  validUntil: isoDate.optional(),
   placeOfSupply: z.string().trim().max(100).optional(),
   discountAmount: z.coerce.number().min(0).optional().default(0),
   notes: z.string().trim().max(2000).optional(),
@@ -25,8 +26,9 @@ const createQuotationSchema = z.object({
         variantId: z.string().uuid().nullable().optional(),
         description: z.string().trim().max(500).optional(),
         hsnSac: z.string().trim().max(30).nullable().optional(),
-        quantity: z.coerce.number().positive(),
-        unitPrice: z.coerce.number().min(0).optional(),
+        quantity: z.coerce.number().positive().max(MAX_NUMBER),
+        loose: z.boolean().optional(),
+        unitPrice: z.coerce.number().min(0).max(MAX_NUMBER).optional(),
         discountType: z.enum(['percent', 'amount']).optional().default('percent'),
         discountPercent: z.coerce.number().min(0).max(100).optional().default(0),
         discountAmount: z.coerce.number().min(0).optional().default(0),
@@ -45,8 +47,13 @@ const statusSchema = z.object({
 const convertInvoiceSchema = z.object({
   finalizeImmediately: z.boolean().optional().default(false),
   warehouseId: z.string().uuid().optional(),
+  /** The quotation has run out, and its rates are still given. */
+  evenIfExpired: z.boolean().optional(),
 });
 
+const convertOrderSchema = z.object({ evenIfExpired: z.boolean().optional() });
+
+/** Routes of quotations. */
 export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new QuotationService(dbProvider);
@@ -153,12 +160,14 @@ export function createQuotationRouter(dbProvider: DatabaseProvider): Router {
   router.post(
     '/:id/convert-to-order',
     requirePermission('sales_orders:create'),
+    validateBody(convertOrderSchema),
     async (req: Request, res: Response, next) => {
       try {
         const data = await service.convertToSalesOrder(
           req.tenant!.organizationId,
           req.auth!.userId,
           String(req.params.id),
+          req.body,
         );
         res.status(201).json({ success: true, data });
       } catch (err) {

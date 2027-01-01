@@ -1,3 +1,5 @@
+/** Login tokens of the Super Admin, who is not a Supabase user. */
+
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 

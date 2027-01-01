@@ -4,7 +4,9 @@ import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
 import { GST_TYPES } from '../../utils/gstOptions.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { paginationQuerySchema } from '../../utils/pagination.js';
+import { canViewProductCosts } from '../products/productAccess.js';
 import { signatureFieldsSchema } from '../businessImages/businessImage.service.js';
 import {
   assertSalesDocAccess,
@@ -20,8 +22,9 @@ const salesLineSchema = z.object({
   batchId: z.string().uuid().nullable().optional(),
   description: z.string().trim().max(500).optional(),
   hsnSac: z.string().trim().max(30).nullable().optional(),
-  quantity: z.coerce.number().positive(),
-  unitPrice: z.coerce.number().min(0).optional(),
+  quantity: z.coerce.number().positive().max(MAX_NUMBER),
+  loose: z.boolean().optional(),
+  unitPrice: z.coerce.number().min(0).max(MAX_NUMBER).optional(),
   discountType: z.enum(['percent', 'amount']).optional().default('percent'),
   discountPercent: z.coerce.number().min(0).max(100).optional().default(0),
   discountAmount: z.coerce.number().min(0).optional().default(0),
@@ -33,7 +36,8 @@ const salesLineSchema = z.object({
 const initialPaymentSchema = z.object({
   /** Leave out to settle the full total computed by the server. */
   amount: z.coerce.number().positive().optional(),
-  paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer', 'other']),
+  paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer', 'cheque', 'other']),
+  bankAccountId: z.string().uuid().nullable().optional(),
   referenceNumber: z.string().trim().max(120).optional(),
 });
 
@@ -41,16 +45,16 @@ const createInvoiceSchema = z.object({
   customerId: z.string().uuid().nullable().optional(),
   walkInCustomerName: z.string().trim().max(200).optional(),
   warehouseId: z.string().uuid().optional(),
-  invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  invoiceDate: isoDate.optional(),
+  dueDate: isoDate.optional(),
   placeOfSupply: z.string().trim().max(100).optional(),
   customerPoNumber: z.string().trim().max(100).optional(),
   paymentTerms: z.string().trim().max(100).optional(),
   discountAmount: z.coerce.number().min(0).optional().default(0),
-  shippingCharges: z.coerce.number().min(0).optional().default(0),
-  packagingCharges: z.coerce.number().min(0).optional().default(0),
-  additionalCharges: z.coerce.number().min(0).optional().default(0),
-  roundOff: z.coerce.number().optional().default(0),
+  shippingCharges: z.coerce.number().min(0).max(MAX_NUMBER).optional().default(0),
+  packagingCharges: z.coerce.number().min(0).max(MAX_NUMBER).optional().default(0),
+  additionalCharges: z.coerce.number().min(0).max(MAX_NUMBER).optional().default(0),
+  roundOff: z.coerce.number().min(-MAX_NUMBER).max(MAX_NUMBER).optional().default(0),
   notes: z.string().trim().max(2000).optional(),
   termsAndConditions: z.string().trim().max(4000).optional(),
   internalRemarks: z.string().trim().max(1000).optional(),
@@ -62,7 +66,7 @@ const createInvoiceSchema = z.object({
   lutBondNumber: z.string().trim().max(100).optional(),
   portCode: z.string().trim().max(40).optional(),
   shippingBillNumber: z.string().trim().max(80).optional(),
-  shippingBillDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  shippingBillDate: isoDate.optional(),
   parentInvoiceId: z.string().uuid().nullable().optional(),
   bankAccountId: z.string().uuid().nullable().optional(),
   gstApplicableOverride: z.boolean().optional(),
@@ -93,12 +97,34 @@ const ewayBillNumberSchema = z.object({
 
 const finalizeInvoiceSchema = z.object({
   initialPayment: initialPaymentSchema.optional(),
+  overrideCreditLimit: z.boolean().optional(),
 });
 
 const cancelInvoiceSchema = z.object({
   reason: z.string().trim().min(2).max(500),
+  refund: z
+    .object({
+      paymentMethod: z.enum(['cash', 'upi', 'card', 'bank_transfer', 'cheque']),
+      bankAccountId: z.string().uuid().nullable().optional(),
+    })
+    .optional(),
 });
 
+/** What the goods cost is only for people who buy or read reports. */
+function withoutCosts<T>(req: Request, data: T): T {
+  if (canViewProductCosts(req)) return data;
+  return JSON.parse(
+    JSON.stringify(data, (key, value) =>
+      key === 'costTotal' || key === 'costPriceSnapshot' ? undefined : value,
+    ),
+  ) as T;
+}
+
+/** Only somebody who may change the credit limit of a customer may bill above it. */
+const maySetCredit = (req: Request) =>
+  req.tenant!.isOwner || req.tenant!.permissions.has('customers:edit');
+
+/** Routes of invoices and the other sales documents. Costs are left out for people who may not see them. */
 export function createSalesRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new SalesService(dbProvider);
@@ -122,7 +148,7 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
             canAccessSalesDoc(req, t, 'view') && (!q.docType || q.docType === 'all' || q.docType === t),
         );
         const data = await service.listInvoices(req.tenant!.organizationId, { ...q, docTypes });
-        res.json({ success: true, data });
+        res.json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -142,9 +168,10 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
 
         const data = await service.createInvoice(req.tenant!.organizationId, req.auth!.userId, {
           ...req.body,
+          overrideCreditLimit: req.body.overrideCreditLimit && maySetCredit(req),
           idempotencyKey,
         });
-        res.status(201).json({ success: true, data });
+        res.status(201).json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -161,7 +188,7 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           String(req.params.id),
         );
         assertSalesDocAccess(req, data.invoice.docType, 'view');
-        res.json({ success: true, data });
+        res.json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -183,7 +210,7 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           invoiceId,
           req.body,
         );
-        res.json({ success: true, data });
+        res.json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -210,7 +237,7 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           invoiceId,
           req.body.ewayBillNumber,
         );
-        res.json({ success: true, data });
+        res.json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -234,8 +261,9 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           req.auth!.userId,
           String(req.params.id),
           req.body.initialPayment,
+          { overrideCreditLimit: req.body.overrideCreditLimit && maySetCredit(req) },
         );
-        res.json({ success: true, data });
+        res.json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -258,7 +286,7 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           String(req.params.id),
           { finalizeImmediately: req.body?.finalizeImmediately !== false },
         );
-        res.status(201).json({ success: true, data });
+        res.status(201).json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }
@@ -281,8 +309,9 @@ export function createSalesRouter(dbProvider: DatabaseProvider): Router {
           req.auth!.userId,
           String(req.params.id),
           req.body.reason,
+          req.body.refund,
         );
-        res.json({ success: true, data });
+        res.json({ success: true, data: withoutCosts(req, data) });
       } catch (err) {
         next(err);
       }

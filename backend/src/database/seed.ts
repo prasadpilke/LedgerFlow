@@ -1,3 +1,5 @@
+/** Command: fills in the list of permissions, which is the same for every business. */
+
 import pg from 'pg';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';

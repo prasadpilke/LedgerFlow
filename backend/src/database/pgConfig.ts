@@ -1,3 +1,8 @@
+/**
+ * Turns the database address into connection settings, for the Supabase pooler, a direct address or a local
+ * database.
+ */
+
 import type { PoolConfig } from 'pg';
 
 export type PgConnectionType = 'pooler' | 'direct' | 'local' | 'other';

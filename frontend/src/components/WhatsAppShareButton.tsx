@@ -1,4 +1,4 @@
-import { Check, Copy, ExternalLink, MessageCircle } from 'lucide-react';
+import { MessageCircle } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../providers/AuthProvider';
 import { useToast } from '../providers/ToastProvider';
@@ -17,6 +17,7 @@ import {
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Modal } from './ui/Modal';
+import { Choice } from './ui/Tabs';
 
 const DESKTOP_MODE_STORAGE_KEY = 'ledgerflow_whatsapp_desktop_mode';
 
@@ -42,10 +43,12 @@ export interface WhatsAppShareButtonProps {
   currency?: string;
   size?: 'sm' | 'md';
   variant?: 'primary' | 'secondary' | 'ghost';
+  /** Only the word, for a row of a list. */
   compact?: boolean;
   getPdfFile?: () => Promise<File | null>;
 }
 
+/** Makes a share link for a document and opens WhatsApp with a ready message. */
 export function WhatsAppShareButton({
   documentType,
   documentId,
@@ -80,6 +83,7 @@ export function WhatsAppShareButton({
   const resolvedBusinessName = businessName || activeOrg?.organizationName || 'LedgerFlow Business';
   const resolvedCurrency = currency || activeOrg?.currency || 'INR';
   const resolvedLabel = documentLabel || DEFAULT_DOC_LABELS[documentType];
+  const action = `Send ${resolvedLabel.toLowerCase()} ${documentNumber} on WhatsApp`;
 
   const generateAndLaunch = async (targetPhone: string, modeOverride?: DesktopWhatsAppTarget) => {
     const mode = modeOverride ?? desktopTarget;
@@ -124,21 +128,19 @@ export function WhatsAppShareButton({
       }
 
       const waUrl = buildWhatsAppShareUrl(targetPhone, message, mode);
-      const popup = window.open(waUrl, '_blank', 'noopener,noreferrer');
+      // Asking for "noopener" here would hide whether the tab opened, so the link back is cut afterwards.
+      const popup = window.open(waUrl, '_blank');
+      if (popup) popup.opener = null;
 
       setPhoneModalOpen(false);
       if (!popup) {
         setReadyShare({ shareUrl: res.shareUrl, message, phone: targetPhone });
-        showToast('info', 'Popup blocked', 'Use the direct WhatsApp launch links in the modal.');
+        showToast('info', 'Your browser stopped the new tab', 'Open WhatsApp from the box on screen.');
       } else {
-        showToast('success', 'WhatsApp share opened');
+        showToast('success', 'WhatsApp is open. Press send there.');
       }
     } catch (err) {
-      showToast(
-        'error',
-        'Unable to create share link',
-        apiErrorMessage(err),
-      );
+      showToast('error', 'The link could not be made', apiErrorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -170,7 +172,7 @@ export function WhatsAppShareButton({
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      showToast('error', 'Unable to copy link');
+      showToast('error', 'The link could not be copied');
     }
   };
 
@@ -184,18 +186,18 @@ export function WhatsAppShareButton({
         variant={variant}
         isLoading={loading}
         onClick={handleTriggerClick}
-        title={`Share ${resolvedLabel} ${documentNumber} on WhatsApp`}
-        aria-label={`Share ${resolvedLabel} ${documentNumber} on WhatsApp`}
+        title={action}
+        aria-label={action}
       >
-        <MessageCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-        {!compact && <span>WhatsApp</span>}
+        {!compact && <MessageCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
+        WhatsApp
       </Button>
 
-      {/* Missing Phone Fallback Modal (and optional Desktop Target selector) */}
+      {/* Asked only when no usable number is saved */}
       <Modal
         open={phoneModalOpen}
         onClose={() => setPhoneModalOpen(false)}
-        title={`Share ${resolvedLabel} on WhatsApp`}
+        title={action}
         maxWidth="max-w-md"
       >
         <form
@@ -203,21 +205,19 @@ export function WhatsAppShareButton({
           onSubmit={(e) => {
             e.preventDefault();
             if (!isValidWhatsAppPhone(manualPhone)) {
-              setPhoneError('Enter a valid 10-digit WhatsApp mobile number');
+              setPhoneError('Enter a 10-digit mobile number');
               return;
             }
             setPhoneError(null);
             generateAndLaunch(manualPhone);
           }}
         >
-          <p className="text-xs text-ink-secondary leading-relaxed">
-            No valid phone number is saved for{' '}
-            <strong className="text-ink">{customerName || 'this customer'}</strong>. Enter their
-            10-digit WhatsApp number to send <strong className="text-ink">{documentNumber}</strong>.
+          <p className="text-sm text-ink-secondary">
+            There is no mobile number saved for {customerName || 'this customer'}.
           </p>
 
           <Input
-            label="Customer WhatsApp Number"
+            label="WhatsApp number"
             type="tel"
             required
             placeholder="9876543210"
@@ -230,32 +230,17 @@ export function WhatsAppShareButton({
           />
 
           {!mobile && (
-            <div className="space-y-1.5">
-              <p className="text-xs font-medium text-ink">Desktop Launch Method</p>
-              <div className="grid grid-cols-2 border border-line divide-x divide-line rounded-md overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => handleModeChange('web')}
-                  className={`px-3 py-2 text-xs font-medium transition-colors ${
-                    desktopTarget === 'web'
-                      ? 'bg-brand text-brand-on'
-                      : 'bg-surface text-ink-secondary hover:bg-surface-subtle'
-                  }`}
-                >
-                  WhatsApp Web (Instant)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleModeChange('app')}
-                  className={`px-3 py-2 text-xs font-medium transition-colors ${
-                    desktopTarget === 'app'
-                      ? 'bg-brand text-brand-on'
-                      : 'bg-surface text-ink-secondary hover:bg-surface-subtle'
-                  }`}
-                >
-                  WhatsApp Desktop App
-                </button>
-              </div>
+            <div>
+              <p className="text-sm font-medium text-ink mb-1">Open it in</p>
+              <Choice
+                label="Open it in"
+                value={desktopTarget}
+                onChange={handleModeChange}
+                options={[
+                  { id: 'web', label: 'WhatsApp Web' },
+                  { id: 'app', label: 'WhatsApp app' },
+                ]}
+              />
             </div>
           )}
 
@@ -264,32 +249,29 @@ export function WhatsAppShareButton({
               Cancel
             </Button>
             <Button type="submit" isLoading={loading}>
-              <MessageCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
-              Send via WhatsApp
+              Send on WhatsApp
             </Button>
           </div>
         </form>
       </Modal>
 
-      {/* Fallback Launcher Modal when browser blocks popup */}
+      {/* Shown when the browser stops the new tab */}
       <Modal
         open={Boolean(readyShare)}
         onClose={() => setReadyShare(null)}
-        title={`WhatsApp Share Ready: ${documentNumber}`}
+        title={`${documentNumber} is ready to send`}
         maxWidth="max-w-md"
       >
         {readyShare && (
           <div className="space-y-4">
-            <p className="text-xs text-ink-secondary leading-relaxed">
-              Your browser blocked opening a new tab automatically. Launch WhatsApp directly or
-              copy the read-only PDF link below.
+            <p className="text-sm text-ink-secondary">
+              Your browser stopped the new tab. Open WhatsApp here, or copy the link and send it yourself.
             </p>
 
-            <div className="p-3 rounded-md border border-line bg-surface-bg flex items-center justify-between gap-2">
-              <span className="text-xs font-mono text-ink truncate">{readyShare.shareUrl}</span>
+            <div className="p-3 rounded-md border border-line bg-surface-subtle flex items-center justify-between gap-2">
+              <span className="text-sm text-ink truncate">{readyShare.shareUrl}</span>
               <Button type="button" size="sm" variant="secondary" onClick={handleCopyLink}>
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? 'Copied' : 'Copy'}
+                {copied ? 'Copied' : 'Copy link'}
               </Button>
             </div>
 
@@ -298,19 +280,17 @@ export function WhatsAppShareButton({
                 href={buildWhatsAppWebUrl(readyShare.phone, readyShare.message)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-md bg-brand text-brand-on text-xs font-medium hover:bg-brand-hover"
+                className="flex-1 inline-flex items-center justify-center h-11 px-4 rounded-md bg-accent text-accent-on text-sm font-bold hover:bg-accent-hover"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
                 Open WhatsApp Web
               </a>
               <a
                 href={buildWhatsAppDesktopAppUrl(readyShare.phone, readyShare.message)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex-1 inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-md border border-line-strong bg-surface text-xs font-medium text-ink hover:bg-surface-subtle"
+                className="flex-1 inline-flex items-center justify-center h-11 px-4 rounded-md border border-line-strong bg-surface text-sm font-semibold text-ink hover:border-brand hover:text-brand"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                WhatsApp App
+                Open WhatsApp app
               </a>
             </div>
           </div>

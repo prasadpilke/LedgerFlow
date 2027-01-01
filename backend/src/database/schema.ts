@@ -1,4 +1,5 @@
 import {
+  bigserial,
   pgTable,
   uuid,
   varchar,
@@ -258,6 +259,8 @@ export const invoiceSettings = pgTable('invoice_settings', {
   showSignature: boolean('show_signature').notNull().default(true),
   printTemplate: varchar('print_template', { length: 30 }).notNull().default('classic'),
   paperSize: varchar('paper_size', { length: 20 }).notNull().default('A4'),
+  /** Null means the same paper as the other bills. */
+  counterPaperSize: varchar('counter_paper_size', { length: 20 }),
   visibleFields: jsonb('visible_fields')
     .notNull()
     .default({ hsn: true, discount: true, batch: true, upiQr: true, bankDetails: true }),
@@ -366,9 +369,16 @@ export const products = pgTable('products', {
   taxRate: numeric('tax_rate', { precision: 7, scale: 4 }).notNull().default('0'),
   gstType: varchar('gst_type', { length: 20 }),
   isTaxExempt: boolean('is_tax_exempt').notNull().default(false),
-  openingStock: numeric('opening_stock', { precision: 14, scale: 4 }).notNull().default('0'),
-  minStockLevel: numeric('min_stock_level', { precision: 14, scale: 4 }).notNull().default('0'),
+  openingStock: numeric('opening_stock', { precision: 20, scale: 8 }).notNull().default('0'),
+  minStockLevel: numeric('min_stock_level', { precision: 20, scale: 8 }).notNull().default('0'),
+  /** A smaller unit the product is also sold in, such as PCS out of a BOX. */
+  looseUnitId: uuid('loose_unit_id').references(() => units.id),
+  piecesPerUnit: integer('pieces_per_unit'),
+  loosePrice: numeric('loose_price', { precision: 14, scale: 4 }),
+  looseBarcode: varchar('loose_barcode', { length: 120 }),
   imageUrl: varchar('image_url', { length: 500 }),
+  /** Work such as fitting or delivery: sold like a product, but no stock is kept. */
+  isService: boolean('is_service').notNull().default(false),
   status: varchar('status', { length: 30 }).notNull().default('active'),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
   createdBy: uuid('created_by').references(() => users.id),
@@ -410,8 +420,8 @@ export const productBatches = pgTable('product_batches', {
     .notNull()
     .references(() => warehouses.id, { onDelete: 'cascade' }),
   batchNumber: varchar('batch_number', { length: 100 }).notNull(),
-  quantityReceived: numeric('quantity_received', { precision: 14, scale: 4 }).notNull().default('0'),
-  quantityAvailable: numeric('quantity_available', { precision: 14, scale: 4 }).notNull().default('0'),
+  quantityReceived: numeric('quantity_received', { precision: 20, scale: 8 }).notNull().default('0'),
+  quantityAvailable: numeric('quantity_available', { precision: 20, scale: 8 }).notNull().default('0'),
   costPrice: numeric('cost_price', { precision: 14, scale: 4 }).notNull().default('0'),
   manufacturingDate: date('manufacturing_date'),
   expiryDate: date('expiry_date'),
@@ -432,8 +442,8 @@ export const stockBalances = pgTable('stock_balances', {
   warehouseId: uuid('warehouse_id')
     .notNull()
     .references(() => warehouses.id, { onDelete: 'cascade' }),
-  quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull().default('0'),
-  inTransitQuantity: numeric('in_transit_quantity', { precision: 14, scale: 4 })
+  quantity: numeric('quantity', { precision: 20, scale: 8 }).notNull().default('0'),
+  inTransitQuantity: numeric('in_transit_quantity', { precision: 20, scale: 8 })
     .notNull()
     .default('0'),
   avgCost: numeric('avg_cost', { precision: 14, scale: 4 }).notNull().default('0'),
@@ -455,9 +465,11 @@ export const stockMovements = pgTable('stock_movements', {
     .notNull()
     .references(() => warehouses.id),
   movementType: varchar('movement_type', { length: 40 }).notNull(),
-  quantityChange: numeric('quantity_change', { precision: 14, scale: 4 }).notNull(),
-  previousBalance: numeric('previous_balance', { precision: 14, scale: 4 }).notNull(),
-  newBalance: numeric('new_balance', { precision: 14, scale: 4 }).notNull(),
+  /** The order in which the rows were written. */
+  seq: bigserial('seq', { mode: 'number' }).notNull(),
+  quantityChange: numeric('quantity_change', { precision: 20, scale: 8 }).notNull(),
+  previousBalance: numeric('previous_balance', { precision: 20, scale: 8 }).notNull(),
+  newBalance: numeric('new_balance', { precision: 20, scale: 8 }).notNull(),
   unitCostSnapshot: numeric('unit_cost_snapshot', { precision: 14, scale: 4 }),
   referenceType: varchar('reference_type', { length: 50 }),
   referenceId: uuid('reference_id'),
@@ -545,6 +557,8 @@ export const purchases = pgTable(
     supplierInvoiceDate: date('supplier_invoice_date'),
     supplierNameSnapshot: varchar('supplier_name_snapshot', { length: 200 }).notNull(),
     supplierGstinSnapshot: varchar('supplier_gstin_snapshot', { length: 20 }),
+    /** The GST on this bill can be claimed back: both sides have a GSTIN. */
+    gstClaimable: boolean('gst_claimable').notNull().default(true),
     supplierStateSnapshot: varchar('supplier_state_snapshot', { length: 100 }),
     purchaseDate: date('purchase_date').notNull(),
     dueDate: date('due_date'),
@@ -553,6 +567,7 @@ export const purchases = pgTable(
     discountAmount: numeric('discount_amount', { precision: 14, scale: 2 }).notNull().default('0'),
     shippingCharges: numeric('shipping_charges', { precision: 14, scale: 2 }).notNull().default('0'),
     additionalCharges: numeric('additional_charges', { precision: 14, scale: 2 }).notNull().default('0'),
+    roundOff: numeric('round_off', { precision: 14, scale: 2 }).notNull().default('0'),
     taxAmount: numeric('tax_amount', { precision: 14, scale: 2 }).notNull().default('0'),
     grandTotal: numeric('grand_total', { precision: 14, scale: 2 }).notNull().default('0'),
     paidAmount: numeric('paid_amount', { precision: 14, scale: 2 }).notNull().default('0'),
@@ -583,10 +598,17 @@ export const purchaseItems = pgTable('purchase_items', {
     .references(() => products.id),
   variantId: uuid('variant_id').references(() => productVariants.id),
   batchId: uuid('batch_id').references(() => productBatches.id),
+  /** As typed on the bill. The batch itself is made when the goods come in. */
+  batchNumber: varchar('batch_number', { length: 100 }),
+  manufacturingDate: date('manufacturing_date'),
+  expiryDate: date('expiry_date'),
   productNameSnapshot: varchar('product_name_snapshot', { length: 250 }).notNull(),
   skuSnapshot: varchar('sku_snapshot', { length: 100 }).notNull(),
   unitNameSnapshot: varchar('unit_name_snapshot', { length: 40 }).notNull(),
   hsnSacSnapshot: varchar('hsn_sac_snapshot', { length: 30 }),
+  /** How many of this line's unit make one stock unit: 1, or more when it is sold loose. */
+  piecesPerUnit: integer('pieces_per_unit').notNull().default(1),
+  lineNo: integer('line_no').notNull().default(0),
   quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
   unitCost: numeric('unit_cost', { precision: 14, scale: 4 }).notNull(),
   discountAmount: numeric('discount_amount', { precision: 14, scale: 2 }).notNull().default('0'),
@@ -643,6 +665,8 @@ export const salesInvoices = pgTable(
     customerEmailSnapshot: varchar('customer_email_snapshot', { length: 255 }),
     customerLogoUrl: text('customer_logo_url'),
     customerGstinSnapshot: varchar('customer_gstin_snapshot', { length: 20 }),
+    /** The GSTIN of the business on the day of the bill. */
+    sellerGstinSnapshot: varchar('seller_gstin_snapshot', { length: 20 }),
     customerStateSnapshot: varchar('customer_state_snapshot', { length: 100 }),
     billingAddressSnapshot: text('billing_address_snapshot'),
     shippingAddressSnapshot: text('shipping_address_snapshot'),
@@ -668,6 +692,7 @@ export const salesInvoices = pgTable(
     shippingCharges: numeric('shipping_charges', { precision: 14, scale: 2 }).notNull().default('0'),
     packagingCharges: numeric('packaging_charges', { precision: 14, scale: 2 }).notNull().default('0'),
     additionalCharges: numeric('additional_charges', { precision: 14, scale: 2 }).notNull().default('0'),
+    roundOff: numeric('round_off', { precision: 10, scale: 2 }).notNull().default('0'),
     termsAndConditions: text('terms_and_conditions'),
     internalRemarks: text('internal_remarks'),
     quotationId: uuid('quotation_id'),
@@ -724,9 +749,12 @@ export const salesInvoiceItems = pgTable('sales_invoice_items', {
   unitNameSnapshot: varchar('unit_name_snapshot', { length: 40 }).notNull(),
   hsnSacSnapshot: varchar('hsn_sac_snapshot', { length: 30 }),
   descriptionSnapshot: text('description_snapshot'),
+  /** How many of this line's unit make one stock unit: 1, or more when it is sold loose. */
+  piecesPerUnit: integer('pieces_per_unit').notNull().default(1),
+  lineNo: integer('line_no').notNull().default(0),
   quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
   unitPrice: numeric('unit_price', { precision: 14, scale: 4 }).notNull(),
-  costPriceSnapshot: numeric('cost_price_snapshot', { precision: 14, scale: 4 })
+  costPriceSnapshot: numeric('cost_price_snapshot', { precision: 20, scale: 8 })
     .notNull()
     .default('0'),
   discountType: varchar('discount_type', { length: 10 }).notNull().default('percent'),
@@ -768,6 +796,8 @@ export const payments = pgTable(
     referenceNumber: varchar('reference_number', { length: 120 }),
     notes: text('notes'),
     bankAccountId: uuid('bank_account_id'),
+    creditNoteId: uuid('credit_note_id'),
+    debitNoteId: uuid('debit_note_id'),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdBy: uuid('created_by')
       .notNull()
@@ -889,8 +919,8 @@ export const stockTransferItems = pgTable('stock_transfer_items', {
     .notNull()
     .references(() => products.id),
   variantId: uuid('variant_id').references(() => productVariants.id),
-  quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
-  receivedQuantity: numeric('received_quantity', { precision: 14, scale: 4 }).notNull().default('0'),
+  quantity: numeric('quantity', { precision: 20, scale: 8 }).notNull(),
+  receivedQuantity: numeric('received_quantity', { precision: 20, scale: 8 }).notNull().default('0'),
 });
 
 export const stockCounts = pgTable(
@@ -930,9 +960,11 @@ export const stockCountItems = pgTable('stock_count_items', {
     .notNull()
     .references(() => products.id),
   variantId: uuid('variant_id').references(() => productVariants.id),
-  expectedQuantity: numeric('expected_quantity', { precision: 14, scale: 4 }).notNull().default('0'),
-  physicalQuantity: numeric('physical_quantity', { precision: 14, scale: 4 }).notNull().default('0'),
-  varianceQuantity: numeric('variance_quantity', { precision: 14, scale: 4 }).notNull().default('0'),
+  batchId: uuid('batch_id').references(() => productBatches.id),
+  expectedQuantity: numeric('expected_quantity', { precision: 20, scale: 8 }).notNull().default('0'),
+  /** Empty until someone counts the line. */
+  physicalQuantity: numeric('physical_quantity', { precision: 20, scale: 8 }),
+  varianceQuantity: numeric('variance_quantity', { precision: 20, scale: 8 }).notNull().default('0'),
   remarks: text('remarks'),
 });
 
@@ -989,6 +1021,9 @@ export const quotationItems = pgTable('quotation_items', {
   skuSnapshot: varchar('sku_snapshot', { length: 100 }).notNull(),
   unitNameSnapshot: varchar('unit_name_snapshot', { length: 40 }).notNull(),
   hsnSacSnapshot: varchar('hsn_sac_snapshot', { length: 30 }),
+  /** How many of this line's unit make one stock unit: 1, or more when it is sold loose. */
+  piecesPerUnit: integer('pieces_per_unit').notNull().default(1),
+  lineNo: integer('line_no').notNull().default(0),
   quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
   unitPrice: numeric('unit_price', { precision: 14, scale: 4 }).notNull(),
   discountType: varchar('discount_type', { length: 10 }).notNull().default('percent'),
@@ -1048,10 +1083,14 @@ export const salesOrderItems = pgTable('sales_order_items', {
   productNameSnapshot: varchar('product_name_snapshot', { length: 250 }).notNull(),
   skuSnapshot: varchar('sku_snapshot', { length: 100 }).notNull(),
   unitNameSnapshot: varchar('unit_name_snapshot', { length: 40 }).notNull(),
+  /** How many of this line's unit make one stock unit: 1, or more when it is sold loose. */
+  piecesPerUnit: integer('pieces_per_unit').notNull().default(1),
+  lineNo: integer('line_no').notNull().default(0),
   quantity: numeric('quantity', { precision: 14, scale: 4 }).notNull(),
   fulfilledQuantity: numeric('fulfilled_quantity', { precision: 14, scale: 4 }).notNull().default('0'),
   unitPrice: numeric('unit_price', { precision: 14, scale: 4 }).notNull(),
   discountPercent: numeric('discount_percent', { precision: 7, scale: 4 }).notNull().default('0'),
+  gstType: varchar('gst_type', { length: 20 }),
   taxRate: numeric('tax_rate', { precision: 7, scale: 4 }).notNull().default('0'),
   lineTotal: numeric('line_total', { precision: 14, scale: 2 }).notNull().default('0'),
 });
@@ -1218,10 +1257,11 @@ export const goodsReceiptItems = pgTable('goods_receipt_items', {
     .notNull()
     .references(() => products.id),
   variantId: uuid('variant_id').references(() => productVariants.id),
-  receivedQuantity: numeric('received_quantity', { precision: 14, scale: 4 }).notNull(),
-  damagedQuantity: numeric('damaged_quantity', { precision: 14, scale: 4 }).notNull().default('0'),
+  receivedQuantity: numeric('received_quantity', { precision: 20, scale: 8 }).notNull(),
+  damagedQuantity: numeric('damaged_quantity', { precision: 20, scale: 8 }).notNull().default('0'),
   unitCost: numeric('unit_cost', { precision: 14, scale: 4 }).notNull(),
   batchNumber: varchar('batch_number', { length: 100 }),
+  manufacturingDate: date('manufacturing_date'),
   expiryDate: date('expiry_date'),
 });
 
@@ -1300,6 +1340,21 @@ export const debitNotes = pgTable('debit_notes', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+/** A credit note used on a bill, or a debit note used on a purchase bill. */
+export const noteApplications = pgTable('note_applications', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  organizationId: uuid('organization_id')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  creditNoteId: uuid('credit_note_id').references(() => creditNotes.id, { onDelete: 'cascade' }),
+  debitNoteId: uuid('debit_note_id').references(() => debitNotes.id, { onDelete: 'cascade' }),
+  salesInvoiceId: uuid('sales_invoice_id').references(() => salesInvoices.id, { onDelete: 'cascade' }),
+  purchaseId: uuid('purchase_id').references(() => purchases.id, { onDelete: 'cascade' }),
+  amount: numeric('amount', { precision: 14, scale: 2 }).notNull(),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const expenseCategories = pgTable('expense_categories', {
   id: uuid('id').defaultRandom().primaryKey(),
   organizationId: uuid('organization_id')
@@ -1328,6 +1383,10 @@ export const expenses = pgTable('expenses', {
   referenceNumber: varchar('reference_number', { length: 120 }),
   receiptUrl: varchar('receipt_url', { length: 500 }),
   status: varchar('status', { length: 30 }).notNull().default('paid'),
+  paidDate: date('paid_date'),
+  /** The part of the amount that is GST and can be claimed back. */
+  gstAmount: numeric('gst_amount', { precision: 14, scale: 2 }).notNull().default('0'),
+  vendorGstin: varchar('vendor_gstin', { length: 20 }),
   approvedBy: uuid('approved_by').references(() => users.id),
   approvedAt: timestamp('approved_at', { withTimezone: true }),
   bankAccountId: uuid('bank_account_id'),
@@ -1404,6 +1463,24 @@ export const notifications = pgTable('notifications', {
   readAt: timestamp('read_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/** Who has read a shared alert. */
+export const notificationReads = pgTable(
+  'notification_reads',
+  {
+    notificationId: uuid('notification_id')
+      .notNull()
+      .references(() => notifications.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    readAt: timestamp('read_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.notificationId, t.userId] })],
+);
 
 export const partnerInquiries = pgTable('partner_inquiries', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -1591,6 +1668,7 @@ export const journalVoucherLines = pgTable('journal_voucher_lines', {
     .references(() => accounts.id),
   customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
   supplierId: uuid('supplier_id').references(() => suppliers.id, { onDelete: 'set null' }),
+  bankAccountId: uuid('bank_account_id').references(() => bankAccounts.id),
   debitAmount: numeric('debit_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   creditAmount: numeric('credit_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   description: text('description'),

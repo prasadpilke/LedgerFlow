@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { ServiceUnavailableError } from '../../utils/errors.js';
 import type { FileStorageProvider, FileUploadInput } from '../interfaces.js';
 
+/** Keeps uploaded files in Supabase Storage. */
 export class SupabaseStorageProvider implements FileStorageProvider {
   private readonly client: SupabaseClient;
 

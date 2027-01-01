@@ -1,23 +1,21 @@
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, Download } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { Button } from '../../components/ui/Button';
-import { Card, PageHeader, StatusBadge } from '../../components/ui/Card';
+import { AccountTable, saveAccountCsv, type AccountEntry } from '../../components/AccountTable';
+import { QuickAddCustomerModal } from '../../components/quick-add';
+import { UndoPayment } from '../../components/UndoPayment';
+import { Button, LinkButton } from '../../components/ui/Button';
+import { PageHeader, Sheet, StatusBadge, Totals } from '../../components/ui/Card';
+import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { LoadError } from '../../components/ui/LoadError';
+import { Tabs } from '../../components/ui/Tabs';
+import { salesDocStatus } from '../../lib/salesDocs';
 import { useAuth } from '../../providers/AuthProvider';
+import { MoneyForm } from '../payments/MoneyForm';
 import { apiClient } from '../../services/apiClient';
 import type { Customer, PaymentRecord, SalesInvoice } from '../../types/api';
-import { formatCurrency, formatDate } from '../../utils/format';
-
-interface LedgerRow {
-  date: string;
-  type: string;
-  reference: string;
-  debit: number;
-  credit: number;
-  balance: string;
-  notes: string | null;
-}
+import { codeLabel, formatCurrency, formatDues, formatDate } from '../../utils/format';
 
 interface CreditNoteRow {
   id: string;
@@ -28,10 +26,13 @@ interface CreditNoteRow {
   status: string;
 }
 
+/** One customer: what they bought, paid and still have to pay. */
 export function CustomerDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const { activeOrg } = useAuth();
+  const { activeOrg, hasPermission } = useAuth();
   const currency = activeOrg?.currency || 'INR';
+  const [paying, setPaying] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [tab, setTab] = useState<'ledger' | 'invoices' | 'credits'>('ledger');
 
   const detailQ = useQuery({
@@ -44,243 +45,166 @@ export function CustomerDetailPage() {
         creditNotes?: CreditNoteRow[];
         openCreditBalance?: string;
         outstandingAmount: string;
-        ledger?: LedgerRow[];
+        ledger?: AccountEntry[];
       }>(`/customers/${id}`),
     enabled: Boolean(id),
   });
 
   const d = detailQ.data;
 
-  const exportLedgerCsv = () => {
-    if (!d?.ledger?.length) return;
-    const rows = [
-      ['Date', 'Type', 'Reference', 'Debit (Invoiced)', 'Credit (Paid/Return)', 'Running Balance', 'Notes'].join(','),
-      ...d.ledger.map((l) =>
-        [l.date, l.type, l.reference, l.debit, l.credit, l.balance, `"${(l.notes || '').replace(/"/g, '""')}"`].join(','),
+  const money = (amount: string | number) => formatCurrency(amount, currency);
+
+  const invoiceColumns: ColumnDef<SalesInvoice>[] = [
+    {
+      key: 'invoiceNumber',
+      header: 'Bill no.',
+      render: (inv) => (
+        <Link to={`/sales/invoices/${inv.id}`} className="font-semibold text-brand hover:underline">
+          {inv.invoiceNumber}
+        </Link>
       ),
-    ].join('\n');
-    const blob = new Blob([rows], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${d.customer.name.replace(/[^a-z0-9]+/gi, '-')}-ledger.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+    },
+    { key: 'invoiceDate', header: 'Date', render: (inv) => formatDate(inv.invoiceDate) },
+    { key: 'grandTotal', header: 'Total', align: 'right', render: (inv) => money(inv.grandTotal) },
+    { key: 'status', header: 'Status', render: (inv) => <StatusBadge status={salesDocStatus(inv)} /> },
+  ];
+
+  const paymentColumns: ColumnDef<PaymentRecord>[] = [
+    { key: 'paymentNumber', header: 'Receipt no.', render: (pay) => <span className="font-semibold">{pay.paymentNumber}</span> },
+    { key: 'paymentDate', header: 'Date', render: (pay) => formatDate(pay.paymentDate) },
+    { key: 'paymentMethod', header: 'Paid by', render: (pay) => codeLabel(pay.paymentMethod) },
+    { key: 'purpose', header: 'For', render: (pay) => pay.noteNumber || pay.billNumbers || 'Paid ahead' },
+    { key: 'amount', header: 'Amount', align: 'right', render: (pay) => money(pay.amount) },
+    { key: 'actions', header: '', align: 'right', render: (pay) => <UndoPayment payment={pay} /> },
+  ];
+
+  const creditColumns: ColumnDef<CreditNoteRow>[] = [
+    { key: 'creditNoteNumber', header: 'Credit note no.', render: (cn) => <span className="font-semibold">{cn.creditNoteNumber}</span> },
+    { key: 'issueDate', header: 'Date', render: (cn) => formatDate(cn.issueDate) },
+    { key: 'totalAmount', header: 'Amount', align: 'right', render: (cn) => money(cn.totalAmount) },
+    { key: 'remainingAmount', header: 'Still to use', align: 'right', render: (cn) => money(cn.remainingAmount) },
+    { key: 'status', header: 'Status', render: (cn) => <StatusBadge status={cn.status} /> },
+  ];
+
+  const c = d?.customer;
+  const creditLimit = Number(c?.creditLimit ?? 0);
 
   return (
     <div className="space-y-5">
-      <Link to="/contacts/customers" className="inline-flex items-center gap-1 text-xs text-ink-secondary hover:text-ink">
-        <ArrowLeft className="h-3.5 w-3.5" />
-        Back to Customers
-      </Link>
-
       <PageHeader
-        title={d?.customer.name || 'Customer Details'}
+        back={{ to: '/contacts/customers', label: 'All customers' }}
+        title={c?.name || 'Customer'}
         subtitle={
-          d?.customer
-            ? d.customer.phone || d.customer.email || 'No contact'
-            : undefined
+          c &&
+          ([c.phone, c.email, c.gstin && `GSTIN ${c.gstin}`, c.billingAddress, c.state].filter(Boolean).join(', ') ||
+            'No contact details saved')
         }
         actions={
-          d?.ledger?.length ? (
-            <Button variant="secondary" onClick={exportLedgerCsv}>
-              <Download className="h-4 w-4" />
-              Export Ledger CSV
-            </Button>
-          ) : undefined
+          d && (
+            <>
+              {d.customer.status === 'active' && hasPermission('invoices:create') && (
+                <LinkButton to={`/sales/new?customerId=${id}`}>New bill</LinkButton>
+              )}
+              {hasPermission('payment_receipts:create') && (
+                <Button variant="secondary" onClick={() => setPaying(true)}>
+                  Take a payment
+                </Button>
+              )}
+              {hasPermission('customers:edit') && (
+                <Button variant="secondary" onClick={() => setEditing(true)}>
+                  Edit
+                </Button>
+              )}
+              {Boolean(d.ledger?.length) && (
+                <Button variant="secondary" onClick={() => saveAccountCsv(d.customer.name, d.ledger ?? [], 'customer')}>
+                  <Download className="h-4 w-4" strokeWidth={1.75} />
+                  Save account as CSV
+                </Button>
+              )}
+            </>
+          )
         }
       />
 
+      {detailQ.isError && <LoadError onRetry={() => void detailQ.refetch()} />}
+
       {d && (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Outstanding Receivable</p>
-              <p className="text-xl font-semibold text-status-warningText mt-1">
-                {formatCurrency(d.outstandingAmount, currency)}
-              </p>
-              {Number(d.customer.creditLimit ?? 0) > 0 && (
-                <p className="text-xs text-ink-muted mt-1">
-                  Credit Limit: {formatCurrency(d.customer.creditLimit!, currency)}
-                </p>
-              )}
-            </Card>
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Open Credit Notes</p>
-              <p className="text-xl font-semibold text-status-successText mt-1">
-                {formatCurrency(d.openCreditBalance ?? '0', currency)}
-              </p>
-            </Card>
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">State &amp; GSTIN</p>
-              <p className="text-sm font-medium text-ink mt-1">{d.customer.state || '-'}</p>
-              <p className="text-xs text-ink-secondary">{d.customer.gstin || 'Unregistered'}</p>
-            </Card>
-            <Card className="p-4">
-              <p className="text-xs text-ink-secondary">Billing Address</p>
-              <p className="text-xs text-ink mt-1">{d.customer.billingAddress || '-'}</p>
-            </Card>
-          </div>
+          <Totals
+            items={[
+              {
+                label: 'Owes you',
+                value: formatDues(d.outstandingAmount, currency),
+                note: creditLimit > 0 ? `Credit limit ${money(creditLimit)}` : undefined,
+                tone: Number(d.outstandingAmount) > 0 ? 'warning' : undefined,
+              },
+              { label: 'Credit notes still to use', value: money(d.openCreditBalance ?? '0') },
+            ]}
+          />
 
-          <div className="flex gap-2 border-b border-line pb-2">
-            {[
-              { key: 'ledger', label: `Account Ledger (${d.ledger?.length ?? 0})` },
-              { key: 'invoices', label: `Invoices & Payments (${d.invoices.length})` },
-              { key: 'credits', label: `Credit Notes (${d.creditNotes?.length ?? 0})` },
-            ].map((t) => (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => setTab(t.key as typeof tab)}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium border ${
-                  tab === t.key
-                    ? 'bg-brand text-brand-on border-brand'
-                    : 'bg-surface text-ink-secondary border-line hover:text-ink'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            label="Customer records"
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              { id: 'ledger', label: 'Account' },
+              { id: 'invoices', label: `Invoices and payments (${d.invoices.length + d.payments.length})` },
+              { id: 'credits', label: `Credit notes (${d.creditNotes?.length ?? 0})` },
+            ]}
+          />
 
           {tab === 'ledger' && (
-            <Card className="p-4">
-              <h2 className="text-sm font-semibold text-ink mb-3">Chronological Customer Ledger</h2>
-              {!(d.ledger ?? []).length ? (
-                <p className="text-xs text-ink-secondary py-6 text-center">No ledger transactions yet</p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-left">
-                    <thead className="border-b border-line text-ink-secondary uppercase">
-                      <tr>
-                        <th className="py-2 pr-3">Date</th>
-                        <th className="py-2 px-3">Type</th>
-                        <th className="py-2 px-3">Reference</th>
-                        <th className="py-2 px-3 text-right">Debit (+)</th>
-                        <th className="py-2 px-3 text-right">Credit (-)</th>
-                        <th className="py-2 pl-3 text-right">Balance</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line">
-                      {d.ledger?.map((row, i) => (
-                        <tr key={`${row.reference}-${i}`}>
-                          <td className="py-2 pr-3 text-ink-secondary">{formatDate(row.date)}</td>
-                          <td className="py-2 px-3">
-                            <StatusBadge status={row.type} />
-                          </td>
-                          <td className="py-2 px-3 font-medium text-ink">
-                            {row.reference}
-                            {row.notes && (
-                              <span className="block text-[11px] text-ink-muted font-normal">
-                                {row.notes}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right">
-                            {row.debit > 0 ? formatCurrency(row.debit, currency) : '-'}
-                          </td>
-                          <td className="py-2 px-3 text-right text-status-successText">
-                            {row.credit > 0 ? formatCurrency(row.credit, currency) : '-'}
-                          </td>
-                          <td className="py-2 pl-3 text-right font-semibold text-ink">
-                            {formatCurrency(row.balance, currency)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </Card>
+            <AccountTable
+              currency={currency}
+              entries={d.ledger ?? []}
+              side="customer"
+            />
           )}
 
           {tab === 'invoices' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <Card className="p-4">
-                <h2 className="text-sm font-semibold text-ink mb-3">Sales Invoices</h2>
-                {d.invoices.length ? (
-                  <div className="divide-y divide-line">
-                    {d.invoices.map((inv) => (
-                      <Link
-                        key={inv.id}
-                        to={`/sales/invoices/${inv.id}`}
-                        className="py-2.5 flex items-center justify-between hover:bg-surface-subtle/60 px-2 -mx-2 rounded"
-                      >
-                        <div>
-                          <p className="text-sm font-medium text-brand">{inv.invoiceNumber}</p>
-                          <p className="text-xs text-ink-secondary">{formatDate(inv.invoiceDate)}</p>
-                        </div>
-                        <div className="text-right">
-                          <p className="text-sm font-medium">{formatCurrency(inv.grandTotal, currency)}</p>
-                          <StatusBadge status={inv.status} />
-                        </div>
-                      </Link>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-ink-secondary py-6 text-center">No invoices yet</p>
-                )}
-              </Card>
-
-              <Card className="p-4">
-                <h2 className="text-sm font-semibold text-ink mb-3">Payment History</h2>
-                {d.payments.length ? (
-                  <div className="divide-y divide-line">
-                    {d.payments.map((pay) => (
-                      <div key={pay.id} className="py-2.5 flex items-center justify-between">
-                        <div>
-                          <p className="text-sm font-medium text-ink">{pay.paymentNumber}</p>
-                          <p className="text-xs text-ink-secondary uppercase">
-                            {formatDate(pay.paymentDate)} • {pay.paymentMethod.replace(/_/g, ' ')}
-                          </p>
-                        </div>
-                        <p className="text-sm font-semibold text-status-successText">
-                          {formatCurrency(pay.amount, currency)}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-ink-secondary py-6 text-center">No payments yet</p>
-                )}
-              </Card>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <Sheet title="Invoices">
+                <DataTable
+                  bare
+                  columns={invoiceColumns}
+                  data={d.invoices}
+                  rowKey={(inv) => inv.id}
+                  emptyTitle="No invoices yet"
+                  emptyMessage="Bills you make for this customer show up here."
+                />
+              </Sheet>
+              <Sheet title="Payments received">
+                <DataTable
+                  bare
+                  columns={paymentColumns}
+                  data={d.payments}
+                  rowKey={(pay) => pay.id}
+                  emptyTitle="No payments yet"
+                  emptyMessage="Money this customer pays you shows up here."
+                />
+              </Sheet>
             </div>
           )}
 
           {tab === 'credits' && (
-            <Card className="p-4">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-sm font-semibold text-ink">Credit Notes</h2>
-                <Link to="/sales/returns" className="text-xs text-brand hover:underline font-medium">
-                  Manage Sales Returns &amp; Credit Notes
-                </Link>
-              </div>
-              {!(d.creditNotes ?? []).length ? (
-                <p className="text-xs text-ink-secondary py-6 text-center">No credit notes issued</p>
-              ) : (
-                <div className="divide-y divide-line">
-                  {d.creditNotes?.map((cn) => (
-                    <div key={cn.id} className="py-2.5 flex items-center justify-between text-xs">
-                      <div>
-                        <p className="font-medium text-ink">{cn.creditNoteNumber}</p>
-                        <p className="text-ink-secondary">{formatDate(cn.issueDate)}</p>
-                      </div>
-                      <div className="text-right">
-                        <p className="font-semibold text-ink">
-                          Remaining: {formatCurrency(cn.remainingAmount, currency)} /{' '}
-                          {formatCurrency(cn.totalAmount, currency)}
-                        </p>
-                        <StatusBadge status={cn.status} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </Card>
+            <>
+              <DataTable
+                columns={creditColumns}
+                data={d.creditNotes ?? []}
+                rowKey={(cn) => cn.id}
+                emptyTitle="No credit notes yet"
+                emptyMessage="You get one when this customer returns goods."
+              />
+              <Link to="/sales/returns" className="inline-block text-sm font-semibold text-brand hover:underline">
+                Open sales returns
+              </Link>
+            </>
           )}
         </>
       )}
+
+      <MoneyForm open={paying} onClose={() => setPaying(false)} side="customer" partyId={id} />
+      <QuickAddCustomerModal open={editing} onClose={() => setEditing(false)} editing={d?.customer} />
     </div>
   );
 }

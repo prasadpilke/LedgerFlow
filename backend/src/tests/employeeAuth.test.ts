@@ -51,7 +51,7 @@ describe('Mobile OTP, granular staff permissions and business isolation', () => 
     orgAId = await onboardOwner(ownerA, '9700000001', {
       businessName: 'Alpha Hardware',
       businessType: 'retail',
-      gstin: '29ABCDE1234F1Z5',
+      gstin: '29ABCDE1234F1ZW',
     });
     orgBId = await onboardOwner(ownerB, '9700000002', {
       businessName: 'Beta Depot',
@@ -284,7 +284,7 @@ describe('Mobile OTP, granular staff permissions and business isolation', () => 
       ['/api/v1/goods-receipts', { supplierId: supplierBId, items: [{ productId: productAId, receivedQuantity: 1, unitCost: 10 }] }],
       ['/api/v1/inventory/adjustments', { productId: productAId, adjustmentType: 'positive', quantity: 5, remarks: 'cross' }],
       ['/api/v1/inventory/adjustments', { productId: productBId, warehouseId: warehouseAId, adjustmentType: 'positive', quantity: 5, remarks: 'cross' }],
-      ['/api/v1/price-lists', { name: 'Cross', items: [{ productId: productAId, customPrice: 1 }] }],
+      ['/api/v1/price-lists', { name: 'Cross', customerId: customerAId, items: [{ productId: productAId, customPrice: 1 }] }],
       ['/api/v1/payments', { partyType: 'customer', customerId: customerAId, amount: 1, paymentMethod: 'cash' }],
       ['/api/v1/stock-counts', { warehouseId: warehouseAId }],
     ];

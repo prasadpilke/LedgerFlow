@@ -1,21 +1,58 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, ShieldCheck, X } from 'lucide-react';
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { StatusBadge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { Card, PageHeader } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { PageHeader } from '../../components/ui/Card';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Modal } from '../../components/ui/Modal';
 import { Select } from '../../components/ui/Select';
 import { Textarea } from '../../components/ui/Textarea';
+import { useAuth } from '../../providers/AuthProvider';
 import { useToast } from '../../providers/ToastProvider';
 import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { ApprovalRequest, PaginatedData } from '../../types/api';
-import { formatDate } from '../../utils/format';
+import { codeLabel, formatDate } from '../../utils/format';
+
+/** The kinds of request, and what a yes or a no does to each. */
+const KINDS: Record<string, { label: string; approve: string; reject: string }> = {
+  purchase_order: {
+    label: 'Purchase order',
+    approve: 'The order can then be placed with the supplier.',
+    reject: 'The order will be cancelled.',
+  },
+  stock_count: {
+    label: 'Stock count',
+    approve: 'Your stock will change to the numbers that were counted.',
+    reject: 'Your stock stays as it is.',
+  },
+  expense: {
+    label: 'Expense',
+    approve: 'The expense can then be paid.',
+    reject: 'The expense will be cancelled.',
+  },
+  sales_invoice: {
+    label: 'Discount on a bill',
+    approve: 'Your answer is kept with the request. The bill does not change.',
+    reject: 'Your answer is kept with the request. The bill does not change.',
+  },
+};
+
+/** Where the thing that is asked about can be looked at. */
+const PLACE: Record<string, { to: (id: string) => string; permission: string }> = {
+  purchase_order: { to: () => '/purchases/orders', permission: 'purchase_orders:view' },
+  stock_count: { to: () => '/inventory/stock-counts', permission: 'stock_adjustments:view' },
+  expense: { to: () => '/finance/expenses', permission: 'expenses:view' },
+  sales_invoice: { to: (id) => `/sales/invoices/${id}`, permission: 'invoices:view' },
+};
+
+const kindLabel = (r: ApprovalRequest) => KINDS[r.entityType]?.label ?? codeLabel(r.entityType);
 
 export function ApprovalsPage() {
+  const { hasPermission } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
+  const canDecide = hasPermission('approvals:edit');
 
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState('pending');
@@ -49,66 +86,57 @@ export function ApprovalsPage() {
       qc.invalidateQueries({ queryKey: ['dashboard-summary'] });
       setDecisionTarget(null);
       setReviewNotes('');
-      showToast('success', 'Decision recorded');
+      showToast('success', decisionTarget?.action === 'reject' ? 'Request rejected' : 'Request approved');
     },
     onError: (err) => {
-      showToast('error', 'Decision failed', apiErrorMessage(err));
+      showToast('error', 'Your answer was not saved', apiErrorMessage(err));
     },
   });
+
+  const decide = (req: ApprovalRequest, action: 'approve' | 'reject') => {
+    setDecisionTarget({ req, action });
+    setReviewNotes('');
+  };
 
   const columns: ColumnDef<ApprovalRequest>[] = [
     {
       key: 'entityType',
-      header: 'Type',
+      header: 'Request',
       render: (r) => (
-        <div className="flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-brand" />
-          <span className="capitalize font-medium text-ink">
-            {String(r.entityType || r.requestType).replace(/_/g, ' ')}
+        <>
+          <span className="font-semibold">{kindLabel(r)}</span>
+          <span className="block text-ink-secondary">
+            {PLACE[r.entityType] && hasPermission(PLACE[r.entityType].permission) ? (
+              <Link to={PLACE[r.entityType].to(r.entityId)} className="text-brand hover:underline">
+                {r.entityNumber || 'Open it'}
+              </Link>
+            ) : (
+              r.entityNumber
+            )}
           </span>
-        </div>
+        </>
       ),
     },
-    {
-      key: 'entityNumber',
-      header: 'Reference #',
-      render: (r) => <span className="font-mono text-xs">{r.entityNumber || r.entityId.slice(0, 8)}</span>,
-    },
-    { key: 'requestedByName', header: 'Requested By', render: (r) => r.requestedByName },
-    { key: 'reason', header: 'Details / Reason', render: (r) => <span className="text-xs text-ink-secondary">{r.reason || 'Approval requested'}</span> },
-    { key: 'createdAt', header: 'Submitted', render: (r) => formatDate(r.createdAt) },
+    { key: 'reason', header: 'Why', render: (r) => <span className="whitespace-normal">{r.reason || '-'}</span> },
+    { key: 'requestedByName', header: 'Asked by', render: (r) => r.requestedByName },
+    { key: 'createdAt', header: 'Date', render: (r) => formatDate(r.createdAt) },
     { key: 'status', header: 'Status', render: (r) => <StatusBadge status={r.status} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (r) =>
-        r.status === 'pending' ? (
-          <div className="flex justify-end gap-1.5">
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => {
-                setDecisionTarget({ req: r, action: 'approve' });
-                setReviewNotes('');
-              }}
-            >
-              <Check className="w-3.5 h-3.5 mr-1" />
+        r.status === 'pending' && canDecide ? (
+          <RowActions>
+            <Button size="sm" onClick={() => decide(r, 'approve')}>
               Approve
             </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setDecisionTarget({ req: r, action: 'reject' });
-                setReviewNotes('');
-              }}
-            >
-              <X className="w-3.5 h-3.5 text-status-danger" />
+            <Button size="sm" variant="danger" onClick={() => decide(r, 'reject')}>
+              Reject
             </Button>
-          </div>
+          </RowActions>
         ) : (
-          <span className="text-xs text-ink-muted">{r.reviewNotes || 'Reviewed'}</span>
+          <span className="whitespace-normal text-ink-secondary">{r.reviewNotes}</span>
         ),
     },
   ];
@@ -116,60 +144,68 @@ export function ApprovalsPage() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Approval Queue"
-        subtitle="Review and authorize stock count variances, purchase orders, discounts, and expenses"
+        title="Approvals"
+        subtitle="Purchase orders, discounts, expenses and stock corrections waiting for a yes or no."
       />
 
-      <Card className="p-0 overflow-hidden">
-        <DataTable
-          columns={columns}
-          data={listQ.data?.items ?? []}
-          rowKey={(r) => r.id}
-          isLoading={listQ.isLoading}
-          pagination={listQ.data?.pagination}
-          onPageChange={setPage}
-          emptyTitle="No approval requests"
-          emptyMessage="Requests submitted by staff for POs, stock counts, or expenses appear here."
-          filters={
-            <div className="flex flex-wrap gap-2">
-              <div className="w-40">
-                <Select
-                  value={statusFilter}
-                  onChange={(e) => {
-                    setStatusFilter(e.target.value);
-                    setPage(1);
-                  }}
-                >
-                  <option value="pending">Pending</option>
-                  <option value="approved">Approved</option>
-                  <option value="rejected">Rejected</option>
-                  <option value="all">All Statuses</option>
-                </Select>
-              </div>
-              <div className="w-44">
-                <Select
-                  value={typeFilter}
-                  onChange={(e) => {
-                    setTypeFilter(e.target.value);
-                    setPage(1);
-                  }}
-                >
-                  <option value="">All Types</option>
-                  <option value="stock_count">Stock Count</option>
-                  <option value="purchase_order">Purchase Order</option>
-                  <option value="expense">Expense</option>
-                  <option value="invoice_discount">Invoice Discount</option>
-                </Select>
-              </div>
+      <DataTable
+        columns={columns}
+        data={listQ.data?.items ?? []}
+        rowKey={(r) => r.id}
+        isLoading={listQ.isLoading}
+        error={listQ.isError ? apiErrorMessage(listQ.error) : null}
+        pagination={listQ.data?.pagination}
+        onPageChange={setPage}
+        emptyTitle="Nothing is waiting"
+        emptyMessage="When someone asks for a yes or no, it shows up here."
+        filters={
+          <>
+            <div className="w-40">
+              <Select
+                searchable={false}
+                aria-label="Status"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="pending">Waiting</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+                <option value="all">Any status</option>
+              </Select>
             </div>
-          }
-        />
-      </Card>
+            <div className="w-48">
+              <Select
+                searchable={false}
+                aria-label="Kind of request"
+                value={typeFilter}
+                onChange={(e) => {
+                  setTypeFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="">All requests</option>
+                {Object.entries(KINDS).map(([code, kind]) => (
+                  <option key={code} value={code}>
+                    {kind.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </>
+        }
+      />
 
       <Modal
         open={Boolean(decisionTarget)}
         onClose={() => setDecisionTarget(null)}
-        title={decisionTarget?.action === 'approve' ? 'Approve Request' : 'Reject Request'}
+        title={
+          decisionTarget
+            ? `${codeLabel(decisionTarget.action)} ${kindLabel(decisionTarget.req).toLowerCase()} ${decisionTarget.req.entityNumber ?? ''}?`
+            : ''
+        }
       >
         <form
           className="space-y-4"
@@ -179,12 +215,11 @@ export function ApprovalsPage() {
           }}
         >
           <p className="text-sm text-ink-secondary">
-            {decisionTarget?.action === 'approve'
-              ? 'Approving this request will immediately apply the underlying workflow change (e.g. posting stock variances or authorizing PO/expense).'
-              : 'Rejecting this request will notify the requester and return the item without applying changes.'}
+            {decisionTarget && KINDS[decisionTarget.req.entityType]?.[decisionTarget.action]}{' '}
+            {decisionTarget?.req.requestedByName} will be told.
           </p>
           <Textarea
-            label="Review Notes (Optional)"
+            label="Note for them (optional)"
             rows={2}
             value={reviewNotes}
             onChange={(e) => setReviewNotes(e.target.value)}
@@ -198,7 +233,7 @@ export function ApprovalsPage() {
               variant={decisionTarget?.action === 'reject' ? 'danger' : 'primary'}
               isLoading={decideMutation.isPending}
             >
-              Confirm {decisionTarget?.action === 'approve' ? 'Approval' : 'Rejection'}
+              {codeLabel(decisionTarget?.action)}
             </Button>
           </div>
         </form>

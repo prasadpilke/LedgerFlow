@@ -16,6 +16,7 @@ interface QuickAddCategoryModalProps {
   onCreated?: (category: Category) => void;
 }
 
+/** Adds or edits a product category. */
 export function QuickAddCategoryModal({
   open,
   onClose,
@@ -52,12 +53,12 @@ export function QuickAddCategoryModal({
           }),
     onSuccess: (saved) => {
       invalidateEntityQueries(qc, 'categories');
-      showToast('success', editing ? 'Category updated' : 'Category created');
+      showToast('success', 'Category saved');
       onCreated?.(saved);
       onClose();
     },
     onError: (err) => {
-      showToast('error', 'Failed to save category', apiErrorMessage(err));
+      showToast('error', 'The category was not saved', apiErrorMessage(err));
     },
   });
 
@@ -65,7 +66,7 @@ export function QuickAddCategoryModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={editing ? 'Edit Category' : 'Add New Category'}
+      title={editing ? 'Edit category' : 'New category'}
       maxWidth="max-w-md"
     >
       <form
@@ -78,16 +79,15 @@ export function QuickAddCategoryModal({
         }}
       >
         <Input
-          label="Category Name"
+          label="Category name"
           required
-          placeholder="e.g. Hardware & Tools"
+          placeholder="Pipes and fittings"
           value={name}
           onChange={(e) => setName(e.target.value)}
           autoFocus
         />
         <Input
-          label="Description (Optional)"
-          placeholder="Brief description"
+          label="Description (optional)"
           value={description}
           onChange={(e) => setDescription(e.target.value)}
         />
@@ -96,7 +96,7 @@ export function QuickAddCategoryModal({
             Cancel
           </Button>
           <Button type="submit" isLoading={saveMutation.isPending} disabled={!name.trim()}>
-            {editing ? 'Save Changes' : 'Create Category'}
+            Save category
           </Button>
         </div>
       </form>

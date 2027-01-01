@@ -9,6 +9,8 @@ import { OfflinePage } from '../pages/errors/OfflinePage';
 import { ServerErrorPage } from '../pages/errors/ServerErrorPage';
 import { ServiceUnavailablePage } from '../pages/errors/ServiceUnavailablePage';
 import { UnauthorizedPage } from '../pages/errors/UnauthorizedPage';
+import { LoadingLine } from '../components/ui/LoadingLine';
+import { trackPageLoading } from '../lib/pageLoading';
 import { ProtectedRoute } from './ProtectedRoute';
 
 /** React.lazy for named exports; props stay fully typed. */
@@ -16,9 +18,10 @@ function lazyNamed<K extends string, P extends object>(
   loader: () => Promise<Record<K, React.ComponentType<P>>>,
   exportName: K,
 ) {
-  return lazy(async () => ({ default: (await loader())[exportName] }));
+  return lazy(async () => ({ default: (await trackPageLoading(loader()))[exportName] }));
 }
 
+const AdminLoginPage = lazyNamed(() => import('../pages/auth/AdminLoginPage'), 'AdminLoginPage');
 const EmailLoginPage = lazyNamed(() => import('../pages/auth/EmailLoginPage'), 'EmailLoginPage');
 const ForgotPasswordPage = lazyNamed(() => import('../pages/auth/ForgotPasswordPage'), 'ForgotPasswordPage');
 const LinkMobilePage = lazyNamed(() => import('../pages/auth/LinkMobilePage'), 'LinkMobilePage');
@@ -37,7 +40,7 @@ const PrivacyPage = lazyNamed(() => import('../pages/public/LegalPages'), 'Priva
 const TermsPage = lazyNamed(() => import('../pages/public/LegalPages'), 'TermsPage');
 const SharedDocumentPage = lazyNamed(() => import('../pages/public/SharedDocumentPage'), 'SharedDocumentPage');
 
-const DashboardPage = lazyNamed(() => import('../features/dashboard/DashboardPage'), 'DashboardPage');
+const StartPage = lazyNamed(() => import('../features/dashboard/StartPage'), 'StartPage');
 const ApprovalsPage = lazyNamed(() => import('../features/approvals/ApprovalsPage'), 'ApprovalsPage');
 const CustomersPage = lazyNamed(() => import('../features/customers/CustomersPage'), 'CustomersPage');
 const CustomerDetailPage = lazyNamed(() => import('../features/customers/CustomerDetailPage'), 'CustomerDetailPage');
@@ -161,11 +164,12 @@ const TeamStaffPage = lazyNamed(() => import('../features/settings/TeamStaffPage
 const SupplierDetailPage = lazyNamed(() => import('../features/suppliers/SupplierDetailPage'), 'SupplierDetailPage');
 const SuppliersPage = lazyNamed(() => import('../features/suppliers/SuppliersPage'), 'SuppliersPage');
 
+/** Only for the very first page. After that the old page stays until the new one is ready. */
 function PageLoader() {
   return (
     <div className="p-8 space-y-4">
-      <div className="h-7 w-48 rounded-md bg-surface-subtle border border-line" />
-      <div className="h-64 rounded-md bg-surface border border-line" />
+      <div className="h-7 w-48 lf-skeleton" />
+      <div className="h-64 lf-skeleton" />
     </div>
   );
 }
@@ -173,6 +177,7 @@ function PageLoader() {
 export function AppRouter() {
   return (
     <Suspense fallback={<PageLoader />}>
+      <LoadingLine />
       <Routes>
         {/* Public Marketing Website */}
         <Route element={<PublicLayout />}>
@@ -224,7 +229,8 @@ export function AppRouter() {
         <Route path="/maintenance" element={<MaintenancePage />} />
         <Route path="/offline" element={<OfflinePage />} />
 
-        {/* Protected Platform Super Admin Console (Strict Bird's-Eye View) */}
+        {/* Protected Platform Super Admin Console (Strict Bird's-Eye View), with its own login */}
+        <Route path="/admin/login" element={<AdminLoginPage />} />
         <Route
           path="admin"
           element={
@@ -233,9 +239,9 @@ export function AppRouter() {
             </ProtectedRoute>
           }
         >
-          <Route index element={<SuperAdminPage key="admin-overview" section="overview" />} />
+          <Route index element={<SuperAdminPage key="admin-businesses" section="businesses" />} />
           <Route path="profit-share" element={<SuperAdminPage key="admin-profit" section="profit-share" />} />
-          <Route path="owners" element={<SuperAdminPage key="admin-owners" section="owners" />} />
+          <Route path="new-customers" element={<SuperAdminPage key="admin-new" section="new-customers" />} />
           <Route path="activity" element={<SuperAdminPage key="admin-activity" section="activity" />} />
         </Route>
 
@@ -250,8 +256,8 @@ export function AppRouter() {
           <Route
             path="dashboard"
             element={
-              <ProtectedRoute permission="dashboard:view">
-                <DashboardPage />
+              <ProtectedRoute>
+                <StartPage />
               </ProtectedRoute>
             }
           />
@@ -464,6 +470,14 @@ export function AppRouter() {
             element={
               <ProtectedRoute permission="debit_notes:view">
                 <PurchaseReturnsPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="purchases/:id/edit"
+            element={
+              <ProtectedRoute permission="purchase_bills:edit">
+                <PurchaseEntryPage />
               </ProtectedRoute>
             }
           />
@@ -834,7 +848,7 @@ export function AppRouter() {
           <Route
             path="settings/followups"
             element={
-              <ProtectedRoute permission="settings:edit">
+              <ProtectedRoute permission="payment_receipts:view">
                 <PaymentFollowupsPage />
               </ProtectedRoute>
             }

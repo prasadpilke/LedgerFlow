@@ -3,21 +3,26 @@ import { z } from 'zod';
 import { requirePermission } from '../../middleware/requirePermission.js';
 import { validateBody } from '../../middleware/validate.js';
 import type { DatabaseProvider } from '../../providers/interfaces.js';
+import { isoDate, MAX_NUMBER } from '../../utils/inputs.js';
 import { SalesExtensionsService } from './salesExtensions.service.js';
 
 const createRecurringSchema = z.object({
   scheduleName: z.string().trim().min(2).max(160),
-  customerId: z.string().uuid().nullable().optional(),
+  customerId: z.string().uuid(),
   frequency: z.enum(['weekly', 'monthly', 'quarterly', 'yearly']),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  startDate: isoDate,
+  endDate: isoDate.nullable().optional(),
   autoFinalize: z.boolean().optional().default(true),
   templatePayload: z
     .object({
       items: z
         .array(
           z
-            .object({ productId: z.string().uuid(), quantity: z.coerce.number().positive() })
+            .object({
+              productId: z.string().uuid(),
+              quantity: z.coerce.number().positive().max(MAX_NUMBER),
+              unitPrice: z.coerce.number().positive().max(MAX_NUMBER).optional(),
+            })
             .passthrough(),
         )
         .min(1),
@@ -32,8 +37,8 @@ const createJobWorkSchema = z.object({
   supplierId: z.string().uuid().nullable().optional(),
   warehouseId: z.string().uuid().nullable().optional(),
   challanRef: z.string().trim().max(80).optional(),
-  issueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  expectedReturnDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  issueDate: isoDate.optional(),
+  expectedReturnDate: isoDate.optional(),
   processType: z.string().trim().max(120).optional(),
   notes: z.string().trim().max(1000).optional(),
   items: z
@@ -41,14 +46,16 @@ const createJobWorkSchema = z.object({
       z.object({
         productId: z.string().uuid().optional(),
         itemName: z.string().trim().min(1).max(200),
-        quantity: z.coerce.number().positive(),
-        unitCost: z.coerce.number().min(0).optional().default(0),
+        quantity: z.coerce.number().positive().max(MAX_NUMBER),
+        unit: z.string().trim().max(20).optional(),
+        unitCost: z.coerce.number().min(0).max(MAX_NUMBER).optional().default(0),
         remarks: z.string().trim().max(300).optional(),
       }),
     )
     .min(1),
 });
 
+/** Routes for repeat invoices, job work and e-invoices. */
 export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new SalesExtensionsService(dbProvider);
@@ -81,6 +88,25 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     },
   );
 
+  router.put(
+    '/recurring/:id',
+    requirePermission('recurring_job_work:edit'),
+    validateBody(createRecurringSchema),
+    async (req: Request, res: Response, next) => {
+      try {
+        const data = await service.updateRecurring(
+          req.tenant!.organizationId,
+          req.auth!.userId,
+          String(req.params.id),
+          req.body,
+        );
+        res.json({ success: true, data });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
   router.patch('/recurring/:id', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
     try {
       const status = z.enum(['active', 'paused', 'completed']).parse(req.body.status);
@@ -95,7 +121,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     }
   });
 
-  router.post('/recurring/:id/run', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
+  router.post('/recurring/:id/run', requirePermission('recurring_job_work:edit'), requirePermission('invoices:create'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.runRecurringSchedule(
         req.tenant!.organizationId,
@@ -108,7 +134,7 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     }
   });
 
-  router.post('/recurring/process-due', requirePermission('recurring_job_work:edit'), async (req: Request, res: Response, next) => {
+  router.post('/recurring/process-due', requirePermission('recurring_job_work:edit'), requirePermission('invoices:create'), async (req: Request, res: Response, next) => {
     try {
       const data = await service.processDueSchedules(req.tenant!.organizationId, req.auth!.userId);
       res.json({ success: true, data });
@@ -182,9 +208,15 @@ export function createSalesExtensionsRouter(dbProvider: DatabaseProvider): Route
     try {
       const body = z
         .object({
-          irn: z.string().trim().max(120).optional(),
-          ackNumber: z.string().trim().max(80).optional(),
-          signedQr: z.string().trim().max(1000).optional(),
+          irn: z
+            .string()
+            .trim()
+            .toLowerCase()
+            .regex(/^[0-9a-f]{64}$/, 'The IRN has 64 letters and numbers. Copy it from the portal'),
+          ackNumber: z
+            .string()
+            .trim()
+            .regex(/^\d{1,20}$/, 'The acknowledgement no. has only numbers. Copy it from the portal'),
         })
         .parse(req.body || {});
       const data = await service.recordIrn(

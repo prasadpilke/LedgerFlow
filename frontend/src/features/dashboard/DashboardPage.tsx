@@ -1,26 +1,36 @@
 import { useQuery } from '@tanstack/react-query';
 import {
-  AlertTriangle,
-  ArrowDownLeft,
-  ArrowUpRight,
-  CalendarClock,
-  CheckSquare,
+  ArrowLeftRight,
+  Banknote,
+  ClipboardCheck,
   FilePlus2,
-  IndianRupee,
+  FileSpreadsheet,
+  HandCoins,
   Package,
-  Plus,
+  PackageCheck,
+  PlusCircle,
   Receipt,
-  ShoppingBag,
-  TrendingUp,
-  Wallet,
+  ShoppingCart,
+  Store,
+  type LucideIcon,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { Card, PageHeader, StatCard, StatusBadge } from '../../components/ui/Card';
+import { BarList, CHART_COLORS } from '../../components/charts/ChartCard';
+import { PeriodBars, type BarPoint, type BarSeries } from '../../components/charts/PeriodBars';
+import { AreaTile } from '../../components/layout/AreaTile';
+import { PageHeader, Sheet, StatusBadge, Totals, type Total } from '../../components/ui/Card';
+import { DateRange } from '../../components/ui/DateRange';
+import { LoadError } from '../../components/ui/LoadError';
 import { Select } from '../../components/ui/Select';
+import { Tabs } from '../../components/ui/Tabs';
+import type { AreaId } from '../../config/appNavigation';
+import { salesDocStatus } from '../../lib/salesDocs';
 import { useAuth } from '../../providers/AuthProvider';
 import { apiClient } from '../../services/apiClient';
-import { formatCurrency, formatDate, formatNumber } from '../../utils/format';
+import type { SalesInvoice } from '../../types/api';
+import { codeLabel, daysUntil, formatCurrency, formatDate, formatNumber, todayIso } from '../../utils/format';
+import { stockText, type StockUnits } from '../../utils/stockUnits';
 
 type DatePreset =
   | 'today'
@@ -64,7 +74,8 @@ interface RecentActivityData {
     customer_name_snapshot: string;
     invoice_date: string;
     grand_total: string;
-    status: string;
+    balance_due: string;
+    status: SalesInvoice['status'];
   }>;
   recentPurchases: Array<{
     id: string;
@@ -79,6 +90,8 @@ interface RecentActivityData {
     name: string;
     sku: string;
     unit_short_name: string;
+    loose_unit_short_name: string | null;
+    pieces_per_unit: number | null;
     current_stock: string;
     min_stock_level: string;
   }>;
@@ -102,6 +115,9 @@ interface RecentActivityData {
     batch_number: string;
     expiry_date: string;
     quantity_available: string;
+    unit_short_name: string;
+    loose_unit_short_name: string | null;
+    pieces_per_unit: number | null;
     product_name: string;
     warehouse_name: string;
   }>;
@@ -114,12 +130,14 @@ interface RecentActivityData {
   }>;
 }
 
+type TrendRow = { date: string; total: string };
+
 interface ChartsResponse {
   fromDate: string;
   toDate: string;
-  salesTrend: Array<{ date: string; total: string; profit: string; count: number }>;
-  purchaseTrend: Array<{ date: string; total: string; count: number }>;
-  expenseTrend: Array<{ date: string; total: string }>;
+  salesTrend: TrendRow[];
+  purchaseTrend: TrendRow[];
+  expenseTrend: TrendRow[];
   categoryBreakdown: Array<{ category_name: string; revenue: string }>;
   paymentCollection: Array<{ payment_method: string; total: string; count: number }>;
 }
@@ -127,23 +145,210 @@ interface ChartsResponse {
 const PRESETS: Array<{ value: DatePreset; label: string }> = [
   { value: 'today', label: 'Today' },
   { value: 'yesterday', label: 'Yesterday' },
-  { value: 'last_7_days', label: 'Last 7 Days' },
-  { value: 'last_30_days', label: 'Last 30 Days' },
-  { value: 'this_month', label: 'This Month' },
-  { value: 'prev_month', label: 'Previous Month' },
-  { value: 'current_fy', label: 'Current FY' },
-  { value: 'custom', label: 'Custom' },
+  { value: 'last_7_days', label: 'Last 7 days' },
+  { value: 'last_30_days', label: 'Last 30 days' },
+  { value: 'this_month', label: 'This month' },
+  { value: 'prev_month', label: 'Last month' },
+  { value: 'current_fy', label: 'This financial year' },
+  { value: 'custom', label: 'Choose dates' },
 ];
+
+/** The jobs people open the app for, under their module. The first job someone may do becomes the big button. */
+const STARTS: Array<{
+  area: AreaId;
+  heading: string;
+  jobs: Array<{ label: string; to: string; permission: string; icon: LucideIcon }>;
+}> = [
+  {
+    area: 'sell',
+    heading: 'Sell',
+    jobs: [
+      { label: 'New invoice', to: '/sales/new', permission: 'invoices:create', icon: FilePlus2 },
+      { label: 'Counter sale', to: '/sales/pos', permission: 'pos:create', icon: Store },
+      { label: 'New quotation', to: '/sales/quotations?new=1', permission: 'quotations:create', icon: FileSpreadsheet },
+    ],
+  },
+  {
+    area: 'buy',
+    heading: 'Buy',
+    jobs: [
+      { label: 'New purchase', to: '/purchases/new', permission: 'purchase_bills:create', icon: PlusCircle },
+      { label: 'Order goods', to: '/purchases/orders?new=1', permission: 'purchase_orders:create', icon: ShoppingCart },
+      { label: 'Receive goods', to: '/purchases/receipts?new=1', permission: 'goods_receipts:create', icon: PackageCheck },
+    ],
+  },
+  {
+    area: 'stock',
+    heading: 'Stock',
+    jobs: [
+      { label: 'Add a product', to: '/inventory/products?new=1', permission: 'products:create', icon: Package },
+      { label: 'Move stock', to: '/inventory/transfers?new=1', permission: 'warehouse_transfers:create', icon: ArrowLeftRight },
+      { label: 'Count stock', to: '/inventory/stock-counts?new=1', permission: 'stock_adjustments:create', icon: ClipboardCheck },
+    ],
+  },
+  {
+    area: 'money',
+    heading: 'Money',
+    jobs: [
+      { label: 'Take a payment', to: '/sales/receipts-refunds?new=1', permission: 'payment_receipts:create', icon: HandCoins },
+      { label: 'Pay a supplier', to: '/purchases/payouts?new=1', permission: 'payments_made:create', icon: Banknote },
+      { label: 'Add an expense', to: '/finance/expenses?new=1', permission: 'expenses:create', icon: Receipt },
+    ],
+  },
+];
+
+const DAY_MS = 86_400_000;
+
+function daysLate(dueDate: string): string {
+  const days = Math.max(1, -daysUntil(dueDate));
+  return days === 1 ? '1 day late' : `${days} days late`;
+}
+
+/** One group of bars for each day, or for each month when the period is longer than a month. */
+function toBarPoints(charts: ChartsResponse, trends: TrendRow[][]): BarPoint[] {
+  const from = Date.parse(charts.fromDate);
+  const to = Date.parse(charts.toDate);
+  const monthly = (to - from) / DAY_MS > 31;
+  const keyOf = (date: string) => date.slice(0, monthly ? 7 : 10);
+  const show = (date: Date, format: Intl.DateTimeFormatOptions) =>
+    date.toLocaleDateString('en-IN', { ...format, timeZone: 'UTC' });
+
+  const points = new Map<string, BarPoint>();
+  for (let time = from; time <= to; time += DAY_MS) {
+    const date = new Date(time);
+    const key = keyOf(date.toISOString());
+    if (points.has(key)) continue;
+    points.set(key, {
+      label: show(date, monthly ? { month: 'short' } : { day: 'numeric' }),
+      title: show(date, monthly ? { month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short' }),
+      values: trends.map(() => 0),
+    });
+  }
+  trends.forEach((rows, i) => {
+    for (const row of rows) {
+      const point = points.get(keyOf(row.date));
+      if (point) point.values[i] += Number(row.total);
+    }
+  });
+  return [...points.values()];
+}
+
+const stripLink = 'shrink-0 text-sm font-semibold text-brand underline underline-offset-4 hover:no-underline';
+const rowLink = 'flex items-baseline justify-between gap-3 px-4 py-2.5 hover:bg-surface-subtle transition-colors';
+
+function EmptyRow({ children }: { children: ReactNode }) {
+  return <p className="px-4 py-6 text-sm text-ink-secondary">{children}</p>;
+}
+
+/** One line of an account: what it is on the left, the amount on the right. */
+function AccountLine({ label, note, value }: { label: string; note?: string; value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 px-4 py-2.5">
+      <dt className="min-w-0 text-sm text-ink">
+        {label}
+        {note && <span className="block text-xs text-ink-secondary">{note}</span>}
+      </dt>
+      <dd className="shrink-0 text-base font-semibold text-ink">{value}</dd>
+    </div>
+  );
+}
+
+interface AttentionRow {
+  key: string;
+  to: string;
+  title: string;
+  note: string;
+  value?: string;
+}
+
+function AttentionSheet({
+  title,
+  count,
+  allTo,
+  rows,
+  tone = 'text-ink',
+}: {
+  title: string;
+  count: number;
+  allTo: string;
+  rows: AttentionRow[];
+  tone?: string;
+}) {
+  return (
+    <Sheet title={`${title} (${count})`} action={<Link to={allTo} className={stripLink}>See all</Link>}>
+      <ul className="divide-y divide-line">
+        {rows.slice(0, 4).map((row) => (
+          <li key={row.key}>
+            <Link to={row.to} className={rowLink}>
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold text-ink">{row.title}</span>
+                <span className="block text-sm text-ink-secondary">{row.note}</span>
+              </span>
+              {row.value && <span className={`shrink-0 text-sm font-semibold ${tone}`}>{row.value}</span>}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </Sheet>
+  );
+}
+
+/** What someone can start in one module, in the module's colour. */
+function StartPanel({ area, heading, jobs }: (typeof STARTS)[number]) {
+  const [first, ...others] = jobs;
+  if (!first) return null;
+  return (
+    <section data-area={area} aria-label={heading} className="p-4 sm:p-5 bg-surface border border-line rounded-lg shadow-card">
+      <h2 className="mb-3.5 flex items-center gap-2.5 text-lg font-bold">
+        <AreaTile area={area} />
+        {heading}
+      </h2>
+      <Link
+        to={first.to}
+        className="min-h-12 px-3 sm:px-4 py-2 flex items-center gap-2.5 rounded-md bg-accent text-accent-on font-semibold shadow-button hover:bg-accent-hover transition-colors"
+      >
+        <first.icon className="h-5 w-5 shrink-0 max-sm:hidden" strokeWidth={1.75} />
+        {first.label}
+      </Link>
+      {others.length > 0 && (
+        <ul className="mt-1.5 -mb-1.5">
+          {others.map((job) => (
+            <li key={job.to}>
+              <Link
+                to={job.to}
+                className="min-h-11 sm:px-4 flex items-center gap-2.5 text-sm font-medium text-ink hover:text-brand hover:underline underline-offset-4"
+              >
+                <job.icon className="h-5 w-5 shrink-0 text-accent-ink" strokeWidth={1.75} />
+                {job.label}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** How a product of the dashboard answer is counted. */
+const unitsOf = (row: {
+  unit_short_name: string;
+  loose_unit_short_name: string | null;
+  pieces_per_unit: number | null;
+}): StockUnits => ({
+  unitShortName: row.unit_short_name,
+  looseUnitShortName: row.loose_unit_short_name,
+  piecesPerUnit: row.pieces_per_unit,
+});
 
 export function DashboardPage() {
   const { activeOrg, hasPermission } = useAuth();
   const currency = activeOrg?.currency || 'INR';
 
   const [preset, setPreset] = useState<DatePreset>('this_month');
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayIso();
   const [fromDate, setFromDate] = useState(`${today.slice(0, 7)}-01`);
   const [toDate, setToDate] = useState(today);
-  const [txTab, setTxTab] = useState<'sales' | 'purchases'>('sales');
+  const [billTab, setBillTab] = useState<'sales' | 'purchases'>('sales');
 
   const queryParams =
     preset === 'custom'
@@ -165,612 +370,369 @@ export function DashboardPage() {
     queryFn: () => apiClient.get<ChartsResponse>(`/dashboard/sales-chart?${queryParams}`),
   });
 
-  const isOwner = Boolean(activeOrg?.isOwner);
-  const canViewFinancials = isOwner || hasPermission('reports:view');
-  const canViewSales = isOwner || hasPermission('invoices:view') || hasPermission('reports:view');
-  const canViewPurchases = isOwner || hasPermission('purchase_bills:view') || hasPermission('reports:view');
-  const canViewExpenses = isOwner || hasPermission('expenses:view') || hasPermission('reports:view');
-  const canViewApprovals = isOwner || hasPermission('approvals:view');
+  // Same rules as dashboard.routes.ts. An owner passes every check.
+  const canViewFinancials = hasPermission('reports:view');
+  const canViewSales = hasPermission('invoices:view', 'reports:view');
+  const canViewPurchases = hasPermission('purchase_bills:view', 'reports:view');
+  const canViewExpenses = hasPermission('expenses:view', 'reports:view');
+  const canViewApprovals = hasPermission('approvals:view');
+  const canViewMoney = canViewSales || canViewPurchases || canViewExpenses;
 
   const s = summaryQ.data;
   const act = activityQ.data;
   const charts = chartsQ.data;
+  // Dots while a number is on its way, so nobody reads a zero that is not true.
+  const money = (amount: string | number | null | undefined) =>
+    amount === undefined ? '…' : formatCurrency(amount, currency);
 
-  // Merge date series for grouped SVG chart
-  const dateMap = new Map<string, { date: string; sales: number; purchases: number; expenses: number }>();
-  for (const pt of charts?.salesTrend ?? []) {
-    dateMap.set(pt.date, {
-      date: pt.date,
-      sales: Number(pt.total),
-      purchases: 0,
-      expenses: 0,
-    });
-  }
-  for (const pt of charts?.purchaseTrend ?? []) {
-    const existing = dateMap.get(pt.date) ?? { date: pt.date, sales: 0, purchases: 0, expenses: 0 };
-    existing.purchases = Number(pt.total);
-    dateMap.set(pt.date, existing);
-  }
-  for (const pt of charts?.expenseTrend ?? []) {
-    const existing = dateMap.get(pt.date) ?? { date: pt.date, sales: 0, purchases: 0, expenses: 0 };
-    existing.expenses = Number(pt.total);
-    dateMap.set(pt.date, existing);
-  }
-  const mergedSeries = Array.from(dateMap.values())
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .slice(-14);
-
-  const maxTrendVal = Math.max(
-    ...mergedSeries.flatMap((d) => [d.sales, d.purchases, d.expenses]),
-    1,
+  const starts = STARTS.map((g) => ({ ...g, jobs: g.jobs.filter((j) => hasPermission(j.permission)) })).filter(
+    (g) => g.jobs.length > 0,
   );
 
-  const catBreakdown = charts?.categoryBreakdown ?? [];
-  const maxCatVal = Math.max(...catBreakdown.map((c) => Number(c.revenue)), 1);
+  const headline: Total[] = [
+    ...(canViewSales
+      ? [
+          { label: 'Sold today', value: money(s?.todaySales) },
+          {
+            label: 'Customers owe you',
+            value: money(s?.outstandingReceivables),
+            note: s?.overdueReceivablesCount ? (
+              <span className="font-semibold text-status-errorText">
+                {s.overdueReceivablesCount === 1 ? '1 bill is late' : `${s.overdueReceivablesCount} bills are late`}
+              </span>
+            ) : undefined,
+          },
+        ]
+      : []),
+    ...(canViewPurchases ? [{ label: 'You owe suppliers', value: money(s?.outstandingPayables) }] : []),
+    canViewFinancials
+      ? { label: 'Your stock is worth', value: money(s?.currentStockValue) }
+      : { label: 'Products you keep', value: s ? formatNumber(s.totalProducts) : '…' },
+  ];
+
+  const approvals = canViewApprovals ? (act?.pendingApprovals ?? []) : [];
+  const lateBills = canViewSales ? (act?.overdueInvoices ?? []) : [];
+  const lowStock = act?.lowStockList ?? [];
+  const expiring = act?.nearExpiryBatches ?? [];
+  const allClear =
+    act !== undefined && approvals.length + lateBills.length + lowStock.length + expiring.length === 0;
+
+  const trends: Array<BarSeries & { rows: TrendRow[] }> = [
+    ...(canViewSales ? [{ label: 'Sales', color: CHART_COLORS.sales, rows: charts?.salesTrend ?? [] }] : []),
+    ...(canViewPurchases ? [{ label: 'Purchases', color: CHART_COLORS.purchases, rows: charts?.purchaseTrend ?? [] }] : []),
+    ...(canViewExpenses ? [{ label: 'Expenses', color: CHART_COLORS.expenses, rows: charts?.expenseTrend ?? [] }] : []),
+  ];
+  const nothingInPeriod = trends.every((t) => t.rows.length === 0);
+  const periodDates = charts ? `${formatDate(charts.fromDate)} to ${formatDate(charts.toDate)}` : '';
+
+  const categories = charts?.categoryBreakdown ?? [];
+  const collections = charts?.paymentCollection ?? [];
+
+  const shownBills = canViewSales && (billTab === 'sales' || !canViewPurchases) ? 'sales' : 'purchases';
+  const bills =
+    shownBills === 'sales'
+      ? (act?.recentSales ?? []).map((b) => ({
+          id: b.id,
+          to: `/sales/invoices/${b.id}`,
+          party: b.customer_name_snapshot,
+          number: b.invoice_number,
+          date: b.invoice_date,
+          total: b.grand_total,
+          status: salesDocStatus({ status: b.status, balanceDue: b.balance_due }),
+        }))
+      : (act?.recentPurchases ?? []).map((b) => ({
+          id: b.id,
+          to: `/purchases/${b.id}`,
+          party: b.supplier_name_snapshot,
+          number: b.purchase_number,
+          date: b.purchase_date,
+          total: b.grand_total,
+          status: b.status,
+        }));
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title={canViewFinancials ? 'Business Operations' : 'Employee Workspace'}
-        subtitle={
-          activeOrg
-            ? `${activeOrg.organizationName} • ${s ? `${formatDate(s.dateRange.fromDate)} – ${formatDate(s.dateRange.toDate)}` : 'Overview'}`
-            : 'Operational overview'
-        }
-        actions={
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="w-40">
-              <Select
-                size="sm"
-                searchable={false}
-                aria-label="Date preset"
-                value={preset}
-                onChange={(e) => setPreset(e.target.value as DatePreset)}
-              >
-                {PRESETS.map((p) => (
-                  <option key={p.value} value={p.value}>
-                    {p.label}
-                  </option>
-                ))}
-              </Select>
-            </div>
-            {preset === 'custom' && (
-              <>
-                <input
-                  type="date"
-                  value={fromDate}
-                  onChange={(e) => setFromDate(e.target.value)}
-                  className="h-9 px-2.5 rounded-md border border-line-strong bg-surface text-xs text-ink"
-                />
-                <span className="text-xs text-ink-secondary">to</span>
-                <input
-                  type="date"
-                  value={toDate}
-                  onChange={(e) => setToDate(e.target.value)}
-                  className="h-9 px-2.5 rounded-md border border-line-strong bg-surface text-xs text-ink"
-                />
-              </>
-            )}
-          </div>
-        }
-      />
-
-      {/* Quick Actions Bar */}
-      <div className="flex flex-wrap gap-2">
-        {hasPermission('invoices:create') && (
-          <Link
-            to="/sales/new"
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-brand text-brand-on text-xs font-medium hover:bg-brand-hover transition-colors"
-          >
-            <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            Create Invoice
-          </Link>
-        )}
-        {hasPermission('purchase_bills:create') && (
-          <Link
-            to="/purchases/new"
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"
-          >
-            <ShoppingBag className="h-3.5 w-3.5" strokeWidth={1.75} />
-            Purchase Bill
-          </Link>
-        )}
-        {hasPermission('products:create') && (
-          <Link
-            to="/inventory/products"
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"
-          >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-            Add Product
-          </Link>
-        )}
-        {hasPermission('expenses:create') && (
-          <Link
-            to="/finance/expenses"
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"
-          >
-            <Receipt className="h-3.5 w-3.5" strokeWidth={1.75} />
-            Log Expense
-          </Link>
-        )}
-        {hasPermission('payment_receipts:create', 'payments_made:create') && (
-          <Link
-            to="/payments"
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-line-strong bg-surface text-ink text-xs font-medium hover:bg-surface-subtle transition-colors"
-          >
-            <Wallet className="h-3.5 w-3.5" strokeWidth={1.75} />
-            Record Payment
-          </Link>
+    <div className="space-y-8">
+      <div>
+        <PageHeader
+          title="Today"
+          subtitle={new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
+        />
+        <Totals large items={headline} />
+        {starts.length > 0 && (
+          <nav aria-label="Start something" className="mt-5 grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            {starts.map((g) => (
+              <StartPanel key={g.area} {...g} />
+            ))}
+          </nav>
         )}
       </div>
 
-      {/* Permission-Scoped KPI Summary Cards */}
-      {summaryQ.isLoading ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {Array.from({ length: canViewFinancials ? 6 : 3 }).map((_, i) => (
-            <Card key={i} className="p-4 h-24 bg-surface-subtle" />
-          ))}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {canViewSales && (
-            <StatCard
-              label="Period Sales Revenue"
-              value={formatCurrency(s?.monthlySales ?? 0, currency)}
-              subtext={`Today: ${formatCurrency(s?.todaySales ?? 0, currency)}`}
-              icon={TrendingUp}
-            />
-          )}
-          {canViewSales && (
-            <StatCard
-              label="Cash Collections Received"
-              value={formatCurrency(s?.monthlyCollected ?? 0, currency)}
-              subtext={
-                canViewPurchases
-                  ? `Purchases: ${formatCurrency(s?.rangePurchases ?? 0, currency)}`
-                  : 'Authorized billing collections'
-              }
-              icon={IndianRupee}
-              tone="success"
-            />
-          )}
-          {canViewFinancials && (
-            <StatCard
-              label="Est. Gross Profit"
-              value={formatCurrency(s?.grossProfit ?? 0, currency)}
-              subtext={`Net after expenses: ${formatCurrency(s?.estimatedOperatingProfit ?? 0, currency)}`}
-              icon={ArrowUpRight}
-              tone={Number(s?.grossProfit ?? 0) >= 0 ? 'success' : 'error'}
-            />
-          )}
-          <StatCard
-            label={canViewFinancials ? 'Inventory Stock Value' : 'Active Inventory Catalog'}
-            value={
-              canViewFinancials
-                ? formatCurrency(s?.currentStockValue ?? 0, currency)
-                : `${s?.totalProducts ?? 0} Active Items`
-            }
-            subtext={`${s?.totalProducts ?? 0} active products • ${s?.lowStockProducts ?? 0} low stock`}
-            icon={Package}
-            tone={(s?.lowStockProducts ?? 0) > 0 ? 'warning' : 'default'}
-          />
-          {canViewSales && (
-            <StatCard
-              label="Receivables & Overdue"
-              value={formatCurrency(s?.outstandingReceivables ?? 0, currency)}
-              subtext={`${s?.overdueReceivablesCount ?? 0} overdue invoices • ${s?.totalCustomers ?? 0} customers`}
-              icon={ArrowDownLeft}
-              tone={(s?.overdueReceivablesCount ?? 0) > 0 ? 'warning' : 'default'}
-            />
-          )}
-          {(canViewPurchases || canViewExpenses) && (
-            <StatCard
-              label={canViewExpenses ? 'Payables & Period Expenses' : 'Payables & Purchases'}
-              value={
-                canViewPurchases
-                  ? formatCurrency(s?.outstandingPayables ?? 0, currency)
-                  : formatCurrency(s?.rangeExpenses ?? 0, currency)
-              }
-              subtext={
-                canViewExpenses
-                  ? `Expenses: ${formatCurrency(s?.rangeExpenses ?? 0, currency)} • ${s?.pendingApprovalsCount ?? 0} approvals`
-                  : `Period purchases: ${formatCurrency(s?.rangePurchases ?? 0, currency)}`
-              }
-              icon={Receipt}
-            />
-          )}
-        </div>
+      {(summaryQ.isError || activityQ.isError || chartsQ.isError) && (
+        <LoadError
+          onRetry={() => {
+            void summaryQ.refetch();
+            void activityQ.refetch();
+            void chartsQ.refetch();
+          }}
+        />
       )}
 
-      {/* Charts Section (shown only when user has financial/operational chart permissions) */}
-      {(canViewSales || canViewFinancials || canViewPurchases || canViewExpenses) && (
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <Card className="p-5 lg:col-span-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">
-                {canViewFinancials ? 'Sales, Purchases & Expenses Trend' : 'Activity Trend'}
-              </h2>
-              <p className="text-xs text-ink-secondary">Daily movement over active period</p>
-            </div>
-            <div className="flex items-center gap-3 text-xs text-ink-secondary">
-              {canViewSales && (
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-[var(--color-chart-primary)]" />
-                  Sales
-                </span>
-              )}
-              {canViewPurchases && (
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-[var(--color-chart-secondary)]" />
-                  Purchases
-                </span>
-              )}
-              {canViewExpenses && (
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-[var(--color-chart-tertiary)]" />
-                  Expenses
-                </span>
-              )}
-            </div>
-          </div>
-
-          {mergedSeries.length === 0 ? (
-            <div className="h-52 flex items-center justify-center text-xs text-ink-secondary border border-dashed border-line rounded-md">
-              No sales, purchases, or expenses recorded in this date range.
-            </div>
-          ) : (
-            <div className="h-56 overflow-x-auto">
-              <div className="min-w-[440px] h-full flex items-end gap-2 pt-4 pb-6 px-1 border-b border-line relative">
-                {mergedSeries.map((pt) => {
-                  const sPct = Math.max((pt.sales / maxTrendVal) * 100, pt.sales > 0 ? 4 : 0);
-                  const pPct = Math.max(
-                    (pt.purchases / maxTrendVal) * 100,
-                    pt.purchases > 0 ? 4 : 0,
-                  );
-                  const ePct = Math.max(
-                    (pt.expenses / maxTrendVal) * 100,
-                    pt.expenses > 0 ? 4 : 0,
-                  );
-                  return (
-                    <div
-                      key={pt.date}
-                      className="flex-1 h-full flex flex-col items-center justify-end gap-1 group"
-                      title={`${pt.date}: Sales ${formatCurrency(pt.sales, currency)} | Purchases ${formatCurrency(pt.purchases, currency)} | Expenses ${formatCurrency(pt.expenses, currency)}`}
-                    >
-                      <div className="w-full flex items-end justify-center gap-0.5 flex-1">
-                        <div
-                          className="w-2.5 sm:w-3 rounded-t-sm transition-all bg-[var(--color-chart-primary)]"
-                          style={{ height: `${sPct}%` }}
-                        />
-                        <div
-                          className="w-2.5 sm:w-3 rounded-t-sm transition-all bg-[var(--color-chart-secondary)]"
-                          style={{ height: `${pPct}%` }}
-                        />
-                        <div
-                          className="w-2.5 sm:w-3 rounded-t-sm transition-all bg-[var(--color-chart-tertiary)]"
-                          style={{ height: `${ePct}%` }}
-                        />
-                      </div>
-                      <span className="text-[10px] text-ink-muted whitespace-nowrap">
-                        {pt.date.slice(5)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+      <section aria-labelledby="attention">
+        <h2 id="attention" className="text-xl font-bold mb-3">
+          Needs attention
+        </h2>
+        {!act && !activityQ.isError && <p className="text-sm text-ink-secondary">Loading…</p>}
+        {allClear && (
+          <p className="text-sm font-semibold text-status-successText">Nothing is late, running low or waiting for you.</p>
+        )}
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] gap-4 items-start [&>:only-child]:max-w-2xl">
+          {approvals.length > 0 && (
+            <AttentionSheet
+              title="Waiting for a yes or no"
+              count={s?.pendingApprovalsCount ?? approvals.length}
+              allTo="/approvals"
+              rows={approvals.map((a) => ({
+                key: a.id,
+                to: '/approvals',
+                title: `${codeLabel(a.entity_type)} ${a.reference_number ?? ''}`,
+                note: `${a.requested_by_name}: ${a.reason ?? 'needs your approval'}`,
+              }))}
+            />
           )}
-        </Card>
-
-        <Card className="p-5 flex flex-col justify-between gap-4">
-          {canViewFinancials && (
-            <div>
-              <h2 className="text-sm font-semibold text-ink mb-1">Revenue by Category</h2>
-              <p className="text-xs text-ink-secondary mb-3">Top product categories in range</p>
-              {catBreakdown.length === 0 ? (
-                <p className="text-xs text-ink-secondary py-6 text-center">No category sales yet.</p>
-              ) : (
-                <div className="space-y-2.5">
-                  {catBreakdown.slice(0, 5).map((cat) => {
-                    const pct = Math.max((Number(cat.revenue) / maxCatVal) * 100, 4);
-                    return (
-                      <div key={cat.category_name}>
-                        <div className="flex justify-between text-xs mb-1">
-                          <span className="font-medium text-ink truncate pr-2">
-                            {cat.category_name}
-                          </span>
-                          <span className="text-ink-secondary shrink-0">
-                            {formatCurrency(cat.revenue, currency)}
-                          </span>
-                        </div>
-                        <div className="h-2 rounded-full bg-surface-subtle overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[var(--color-chart-primary)]"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+          {lateBills.length > 0 && (
+            <AttentionSheet
+              title="Late payments"
+              tone="text-status-errorText"
+              count={s?.overdueReceivablesCount ?? lateBills.length}
+              allTo={canViewFinancials ? '/finance/ageing' : '/sales/invoices'}
+              rows={lateBills.map((b) => ({
+                key: b.id,
+                to: `/sales/invoices/${b.id}`,
+                title: b.customer_name_snapshot,
+                note: `${b.invoice_number}, ${daysLate(b.due_date)}`,
+                value: money(b.balance_due),
+              }))}
+            />
           )}
+          {lowStock.length > 0 && (
+            <AttentionSheet
+              title="Running low"
+              tone="text-status-warningText"
+              count={s?.lowStockProducts ?? lowStock.length}
+              allTo="/inventory/stock"
+              rows={lowStock.map((p) => ({
+                key: p.id,
+                to: `/inventory/products/${p.id}`,
+                title: p.name,
+                note:
+                  Number(p.min_stock_level) > 0
+                    ? `Keep at least ${stockText(p.min_stock_level, unitsOf(p))}`
+                    : p.sku,
+                value: `${stockText(p.current_stock, unitsOf(p))} left`,
+              }))}
+            />
+          )}
+          {expiring.length > 0 && (
+            <AttentionSheet
+              title="Expiring soon"
+              tone="text-status-warningText"
+              count={s?.nearExpiryCount ?? expiring.length}
+              allTo="/inventory/batches"
+              rows={expiring.map((b) => ({
+                key: b.id,
+                to: '/inventory/batches',
+                title: b.product_name,
+                note: `${stockText(b.quantity_available, unitsOf(b))}, batch ${b.batch_number}, ${b.warehouse_name}`,
+                value: formatDate(b.expiry_date),
+              }))}
+            />
+          )}
+        </div>
+      </section>
 
-          {canViewSales && (
-            <div className={canViewFinancials ? 'pt-3 border-t border-line' : ''}>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-secondary mb-2">
-                Payment Collections Mix
-              </h3>
-              {(charts?.paymentCollection ?? []).length === 0 ? (
-                <p className="text-xs text-ink-muted">No incoming payments in range.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {charts?.paymentCollection.map((pm) => (
-                    <div key={pm.payment_method} className="flex items-center justify-between text-xs">
-                      <span className="capitalize text-ink-secondary">
-                        {pm.payment_method.replace(/_/g, ' ')} ({pm.count})
-                      </span>
-                      <span className="font-medium text-ink">
-                        {formatCurrency(pm.total, currency)}
-                      </span>
-                    </div>
+      {canViewMoney && (
+        <section aria-labelledby="period">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <h2 id="period" className="text-xl font-bold">
+              How it is going
+            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="w-48">
+                <Select
+                  searchable={false}
+                  aria-label="Period"
+                  value={preset}
+                  onChange={(e) => setPreset(e.target.value as DatePreset)}
+                >
+                  {PRESETS.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.label}
+                    </option>
                   ))}
-                </div>
-              )}
-            </div>
-          )}
-        </Card>
-      </div>
-      )}
-
-      {/* Operational Panels */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* Panel 1: Recent Invoices & Purchases */}
-        {(canViewSales || canViewPurchases) && (
-        <Card className="p-5">
-          <div className="flex items-center justify-between mb-3 gap-2">
-            <div className="flex items-center gap-2">
-              {canViewSales && (
-                <button
-                  type="button"
-                  onClick={() => setTxTab('sales')}
-                  className={`px-2.5 py-1 rounded text-xs font-medium border ${
-                    txTab === 'sales'
-                      ? 'bg-brand text-brand-on border-brand'
-                      : 'bg-surface text-ink-secondary border-line'
-                  }`}
-                >
-                  Recent Invoices
-                </button>
-              )}
-              {canViewPurchases && (
-                <button
-                  type="button"
-                  onClick={() => setTxTab('purchases')}
-                  className={`px-2.5 py-1 rounded text-xs font-medium border ${
-                    (!canViewSales || txTab === 'purchases')
-                      ? 'bg-brand text-brand-on border-brand'
-                      : 'bg-surface text-ink-secondary border-line'
-                  }`}
-                >
-                  Recent Purchases
-                </button>
-              )}
-            </div>
-            <Link
-              to={(canViewSales && txTab === 'sales') ? '/sales/invoices' : '/purchases'}
-              className="text-xs font-medium text-brand hover:underline"
-            >
-              View all
-            </Link>
-          </div>
-
-          {(canViewSales && txTab === 'sales') ? (
-            (act?.recentSales ?? []).length === 0 ? (
-              <p className="text-xs text-ink-secondary py-6 text-center">No invoices in period.</p>
-            ) : (
-              <div className="divide-y divide-line">
-                {act?.recentSales.map((inv) => (
-                  <Link
-                    key={inv.id}
-                    to={`/sales/invoices/${inv.id}`}
-                    className="py-2.5 flex items-center justify-between hover:bg-surface-subtle/60 px-2 rounded -mx-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-ink truncate">
-                        {inv.invoice_number} | {inv.customer_name_snapshot}
-                      </p>
-                      <p className="text-xs text-ink-secondary">{formatDate(inv.invoice_date)}</p>
-                    </div>
-                    <div className="text-right shrink-0 ml-3">
-                      <p className="text-sm font-semibold text-ink">
-                        {formatCurrency(inv.grand_total, currency)}
-                      </p>
-                      <StatusBadge status={inv.status} />
-                    </div>
-                  </Link>
-                ))}
+                </Select>
               </div>
-            )
-          ) : (act?.recentPurchases ?? []).length === 0 ? (
-            <p className="text-xs text-ink-secondary py-6 text-center">No purchases in period.</p>
-          ) : (
-            <div className="divide-y divide-line">
-              {act?.recentPurchases.map((pur) => (
-                <Link
-                  key={pur.id}
-                  to={`/purchases/${pur.id}`}
-                  className="py-2.5 flex items-center justify-between hover:bg-surface-subtle/60 px-2 rounded -mx-2"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-ink truncate">
-                      {pur.purchase_number} | {pur.supplier_name_snapshot}
-                    </p>
-                    <p className="text-xs text-ink-secondary">{formatDate(pur.purchase_date)}</p>
-                  </div>
-                  <div className="text-right shrink-0 ml-3">
-                    <p className="text-sm font-semibold text-ink">
-                      {formatCurrency(pur.grand_total, currency)}
-                    </p>
-                    <StatusBadge status={pur.status} />
-                  </div>
-                </Link>
-              ))}
+              {preset === 'custom' && (
+                <DateRange
+                  from={fromDate}
+                  to={toDate}
+                  onChange={(from, to) => {
+                    setFromDate(from);
+                    setToDate(to);
+                  }}
+                />
+              )}
             </div>
-          )}
-        </Card>
-        )}
-
-        {/* Panel 2: Low Stock & Expiry Alerts */}
-        <Card className="p-5">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-status-warningText" strokeWidth={1.75} />
-              <h2 className="text-sm font-semibold text-ink">Stock &amp; Expiry Alerts</h2>
-            </div>
-            <Link to="/inventory/stock" className="text-xs font-medium text-brand hover:underline">
-              Stock overview
-            </Link>
           </div>
-          {(act?.lowStockList ?? []).length === 0 && (act?.nearExpiryBatches ?? []).length === 0 ? (
-            <p className="text-xs text-ink-secondary py-6 text-center">
-              All products are above minimum stock levels and no batches expire within 30 days.
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {(act?.lowStockList ?? []).slice(0, 5).map((item) => (
-                <Link
-                  key={item.id}
-                  to={`/inventory/products/${item.id}`}
-                  className="flex items-center justify-between text-xs py-1 hover:underline"
-                >
-                  <div className="min-w-0">
-                    <p className="font-medium text-ink truncate">{item.name}</p>
-                    <p className="text-ink-muted">SKU: {item.sku}</p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="font-semibold text-status-errorText">
-                      {formatNumber(item.current_stock)} {item.unit_short_name}
-                    </span>
-                    <span className="block text-[11px] text-ink-muted">
-                      Min: {formatNumber(item.min_stock_level)}
-                    </span>
-                  </div>
-                </Link>
-              ))}
-              {(act?.nearExpiryBatches ?? []).slice(0, 3).map((b) => (
-                <Link
-                  key={b.id}
-                  to="/inventory/batches"
-                  className="flex items-center justify-between text-xs py-1 px-2 rounded bg-status-warningBg/50 text-status-warningText"
-                >
-                  <span className="truncate font-medium">
-                    <CalendarClock className="h-3 w-3 inline mr-1" />
-                    {b.product_name} (Batch {b.batch_number})
-                  </span>
-                  <span className="shrink-0 ml-2">Exp {formatDate(b.expiry_date)}</span>
-                </Link>
-              ))}
-            </div>
-          )}
-        </Card>
 
-        {/* Panel 3: Pending Approvals & Overdue Receivables */}
-        {(canViewApprovals || canViewSales) && (
-        <Card className="p-5">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <CheckSquare className="h-4 w-4 text-brand" strokeWidth={1.75} />
-              <h2 className="text-sm font-semibold text-ink">Approvals &amp; Overdue Dues</h2>
-            </div>
-            {canViewApprovals && (
-              <Link to="/approvals" className="text-xs font-medium text-brand hover:underline">
-                Approvals queue
-              </Link>
+          <div className="grid lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] gap-4 items-start">
+            <Sheet title="Money">
+              <dl className="divide-y divide-line">
+                {canViewSales && (
+                  <>
+                    <AccountLine label="Sales" value={money(s?.monthlySales)} />
+                    <AccountLine label="Already paid by customers" note="For these sales" value={money(s?.monthlyCollected)} />
+                  </>
+                )}
+                {canViewPurchases && <AccountLine label="Purchases" value={money(s?.rangePurchases)} />}
+                {canViewExpenses && <AccountLine label="Expenses" value={money(s?.rangeExpenses)} />}
+                {canViewFinancials && (
+                  <>
+                    <AccountLine label="Gross profit" note="Sales before GST, less the cost of goods" value={money(s?.grossProfit)} />
+                    <AccountLine label="Left after expenses" note="An estimate" value={money(s?.estimatedOperatingProfit)} />
+                  </>
+                )}
+              </dl>
+            </Sheet>
+
+            <Sheet title="Day by day">
+              {!charts || nothingInPeriod ? (
+                <EmptyRow>{charts ? 'Nothing was recorded in this period.' : 'Loading…'}</EmptyRow>
+              ) : (
+                <PeriodBars
+                  caption={periodDates}
+                  series={trends}
+                  points={toBarPoints(charts, trends.map((t) => t.rows))}
+                  currency={currency}
+                />
+              )}
+            </Sheet>
+          </div>
+
+          <div className="mt-4 grid lg:grid-cols-2 gap-4 items-start">
+            {(canViewSales || canViewPurchases) && (
+              <Sheet
+                title="Latest bills"
+                action={
+                  <Link to={shownBills === 'sales' ? '/sales/invoices' : '/purchases'} className={stripLink}>
+                    See all
+                  </Link>
+                }
+              >
+                {canViewSales && canViewPurchases && (
+                  <Tabs
+                    label="Latest bills"
+                    tabs={[
+                      { id: 'sales', label: 'Invoices' },
+                      { id: 'purchases', label: 'Purchases' },
+                    ]}
+                    value={billTab}
+                    onChange={setBillTab}
+                    className="px-2"
+                  />
+                )}
+                {bills.length === 0 ? (
+                  <EmptyRow>
+                    {shownBills === 'sales' ? 'No invoices in this period.' : 'No purchases in this period.'}
+                  </EmptyRow>
+                ) : (
+                  <ul className="divide-y divide-line">
+                    {bills.map((b) => (
+                      <li key={b.id}>
+                        <Link to={b.to} className={rowLink}>
+                          <span className="min-w-0">
+                            <span className="block text-sm font-semibold text-ink truncate">{b.party}</span>
+                            <span className="block text-sm text-ink-secondary truncate">
+                              {b.number}, {formatDate(b.date)}
+                            </span>
+                          </span>
+                          <span className="shrink-0 text-right">
+                            <span className="block text-sm font-semibold text-ink">{money(b.total)}</span>
+                            <StatusBadge status={b.status} />
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Sheet>
+            )}
+
+            {canViewFinancials && (
+              <Sheet
+                title="Best sellers"
+                action={
+                  <Link to="/reports/sales" className={stripLink}>
+                    See the report
+                  </Link>
+                }
+              >
+                {(act?.topSellingProducts ?? []).length === 0 ? (
+                  <EmptyRow>Nothing was sold in this period.</EmptyRow>
+                ) : (
+                  <ul className="divide-y divide-line">
+                    {act?.topSellingProducts.map((p) => (
+                      <li key={p.product_id}>
+                        <Link to={`/inventory/products/${p.product_id}`} className={rowLink}>
+                          <span className="min-w-0">
+                            <span className="block text-sm font-semibold text-ink truncate">{p.product_name}</span>
+                            <span className="block text-sm text-ink-secondary truncate">
+                              {formatNumber(p.total_quantity)} sold, {p.sku}
+                            </span>
+                          </span>
+                          <span className="shrink-0 text-sm font-semibold text-ink">{money(p.total_revenue)}</span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Sheet>
+            )}
+
+            {canViewFinancials && (
+              <Sheet title="Sales by category">
+                {categories.length === 0 ? (
+                  <EmptyRow>Nothing was sold in this period.</EmptyRow>
+                ) : (
+                  <BarList
+                    items={categories.slice(0, 5).map((c) => ({ label: c.category_name, value: Number(c.revenue) }))}
+                    color={CHART_COLORS.sales}
+                    format={money}
+                  />
+                )}
+              </Sheet>
+            )}
+
+            {canViewSales && (
+              <Sheet title="How customers paid">
+                {collections.length === 0 ? (
+                  <EmptyRow>No money came in during this period.</EmptyRow>
+                ) : (
+                  <dl className="divide-y divide-line">
+                    {collections.map((c) => (
+                      <AccountLine
+                        key={c.payment_method}
+                        label={codeLabel(c.payment_method)}
+                        note={c.count === 1 ? '1 payment' : `${c.count} payments`}
+                        value={money(c.total)}
+                      />
+                    ))}
+                  </dl>
+                )}
+              </Sheet>
             )}
           </div>
-          {(act?.pendingApprovals ?? []).length === 0 && (act?.overdueInvoices ?? []).length === 0 ? (
-            <p className="text-xs text-ink-secondary py-6 text-center">
-              No pending approvals or overdue receivables.
-            </p>
-          ) : (
-            <div className="space-y-2.5 text-xs">
-              {canViewApprovals &&
-                act?.pendingApprovals.map((ap) => (
-                <Link
-                  key={ap.id}
-                  to="/approvals"
-                  className="p-2.5 rounded border border-line bg-surface-subtle flex items-center justify-between hover:border-brand"
-                >
-                  <div className="min-w-0">
-                    <p className="font-medium text-ink truncate">
-                      {ap.reference_number || ap.entity_type} | {ap.requested_by_name}
-                    </p>
-                    <p className="text-ink-secondary truncate">{ap.reason}</p>
-                  </div>
-                  <StatusBadge status="pending" />
-                </Link>
-              ))}
-              {canViewSales &&
-                act?.overdueInvoices.map((inv) => (
-                <Link
-                  key={inv.id}
-                  to={`/sales/invoices/${inv.id}`}
-                  className="py-1.5 flex items-center justify-between border-b border-line last:border-0"
-                >
-                  <div className="min-w-0">
-                    <p className="font-medium text-ink truncate">
-                      {inv.invoice_number} | {inv.customer_name_snapshot}
-                    </p>
-                    <p className="text-status-errorText">Due {formatDate(inv.due_date)}</p>
-                  </div>
-                  <span className="font-semibold text-ink shrink-0">
-                    {formatCurrency(inv.balance_due, currency)}
-                  </span>
-                </Link>
-              ))}
-            </div>
-          )}
-        </Card>
-        )}
-
-        {/* Panel 4: Top Selling Products */}
-        {canViewFinancials && (
-        <Card className="p-5">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-ink">Top Selling Products</h2>
-            <Link to="/reports/sales" className="text-xs font-medium text-brand hover:underline">
-              Product report
-            </Link>
-          </div>
-          {(act?.topSellingProducts ?? []).length === 0 ? (
-            <p className="text-xs text-ink-secondary py-6 text-center">No sales recorded in period.</p>
-          ) : (
-            <div className="divide-y divide-line">
-              {act?.topSellingProducts.map((p) => (
-                <Link
-                  key={p.product_id}
-                  to={`/inventory/products/${p.product_id}`}
-                  className="py-2 flex items-center justify-between text-xs hover:bg-surface-subtle/60 px-2 rounded -mx-2"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-ink truncate">{p.product_name}</p>
-                    <p className="text-ink-muted">
-                      SKU: {p.sku} • {formatNumber(p.total_quantity)} sold
-                    </p>
-                  </div>
-                  <p className="text-sm font-semibold text-ink shrink-0 ml-3">
-                    {formatCurrency(p.total_revenue, currency)}
-                  </p>
-                </Link>
-              ))}
-            </div>
-          )}
-        </Card>
-        )}
-      </div>
+        </section>
+      )}
     </div>
   );
 }

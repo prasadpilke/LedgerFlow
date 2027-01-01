@@ -1,18 +1,20 @@
 import { useQuery } from '@tanstack/react-query';
-import { Edit2, FilePlus2 } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button } from '../../components/ui/Button';
+import { LinkButton } from '../../components/ui/Button';
 import { PageHeader, StatusBadge } from '../../components/ui/Card';
-import { DataTable, type ColumnDef } from '../../components/ui/DataTable';
+import { DataTable, RowActions, type ColumnDef } from '../../components/ui/DataTable';
 import { Select } from '../../components/ui/Select';
 import { WhatsAppShareButton } from '../../components/WhatsAppShareButton';
 import { salesDocPermission } from '../../lib/salesDocAccess';
+import { salesDocName, salesDocStatus } from '../../lib/salesDocs';
 import { useAuth } from '../../providers/AuthProvider';
-import { apiClient } from '../../services/apiClient';
+import { apiClient, apiErrorMessage } from '../../services/apiClient';
 import type { PaginatedData, SalesInvoice } from '../../types/api';
 import { formatCurrency, formatDate } from '../../utils/format';
 
+/** The list of invoices. */
 export function InvoicesListPage() {
   const { activeOrg, hasPermission } = useAuth();
   const currency = activeOrg?.currency || 'INR';
@@ -32,65 +34,48 @@ export function InvoicesListPage() {
 
   const columns: ColumnDef<SalesInvoice>[] = [
     {
-      key: 'invoiceNumber',
-      header: 'Invoice #',
-      render: (inv) => (
-        <Link to={`/sales/invoices/${inv.id}`} className="font-medium text-brand hover:underline">
-          {inv.invoiceNumber}
-        </Link>
-      ),
-    },
-    { key: 'invoiceDate', header: 'Date', render: (inv) => formatDate(inv.invoiceDate) },
-    {
       key: 'customerNameSnapshot',
       header: 'Customer',
       render: (inv) => (
-        <div>
-          <p className="font-medium">{inv.customerNameSnapshot}</p>
-          {inv.customerPhoneSnapshot && (
-            <p className="text-xs text-ink-secondary">{inv.customerPhoneSnapshot}</p>
-          )}
-        </div>
+        <>
+          <Link to={`/sales/invoices/${inv.id}`} className="font-semibold text-brand hover:underline">
+            {inv.customerNameSnapshot}
+          </Link>
+          <span className="block text-ink-secondary">
+            {[inv.invoiceNumber, inv.customerPhoneSnapshot].filter(Boolean).join(', ')}
+          </span>
+        </>
       ),
     },
-    {
-      key: 'grandTotal',
-      header: 'Total',
-      align: 'right',
-      render: (inv) => formatCurrency(inv.grandTotal, currency),
-    },
-    {
-      key: 'paidAmount',
-      header: 'Paid',
-      align: 'right',
-      render: (inv) => formatCurrency(inv.paidAmount, currency),
-    },
+    { key: 'docType', header: 'Kind', render: (inv) => salesDocName(inv.docType) },
+    { key: 'invoiceDate', header: 'Date', render: (inv) => formatDate(inv.invoiceDate) },
+    { key: 'grandTotal', header: 'Total', align: 'right', render: (inv) => formatCurrency(inv.grandTotal, inv.currencyCode || currency) },
     {
       key: 'balanceDue',
-      header: 'Balance Due',
+      header: 'Still to pay',
       align: 'right',
       render: (inv) => (
-        <span className={Number(inv.balanceDue) > 0 ? 'font-medium text-status-warningText' : ''}>
-          {formatCurrency(inv.balanceDue, currency)}
+        <span className={Number(inv.balanceDue) > 0 ? 'font-semibold text-status-warningText' : ''}>
+          {formatCurrency(inv.balanceDue, inv.currencyCode || currency)}
         </span>
       ),
     },
-    { key: 'status', header: 'Status', render: (inv) => <StatusBadge status={inv.status} /> },
+    { key: 'status', header: 'Status', render: (inv) => <StatusBadge status={salesDocStatus(inv)} /> },
     {
       key: 'actions',
-      header: 'Actions',
+      header: '',
       align: 'right',
       render: (inv) => (
-        <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
+        <RowActions>
           {inv.status === 'draft' && hasPermission(salesDocPermission(inv.docType, 'edit')) && (
-            <Link
+            <LinkButton
+              size="sm"
+              variant="secondary"
               to={`/sales/invoices/${inv.id}/edit`}
               aria-label={`Edit ${inv.invoiceNumber}`}
-              className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded-md border border-line-strong bg-surface text-ink hover:bg-surface-subtle"
             >
-              <Edit2 className="h-3.5 w-3.5" />
               Edit
-            </Link>
+            </LinkButton>
           )}
           <WhatsAppShareButton
             compact
@@ -98,13 +83,14 @@ export function InvoicesListPage() {
             documentType="INVOICE"
             documentId={inv.id}
             documentNumber={inv.invoiceNumber}
+            documentLabel={salesDocName(inv.docType)}
             customerName={inv.customerNameSnapshot}
             customerPhone={inv.customerPhoneSnapshot}
             totalAmount={inv.grandTotal}
             balanceDue={inv.balanceDue}
-            currency={currency}
+            currency={inv.currencyCode || currency}
           />
-        </div>
+        </RowActions>
       ),
     },
   ];
@@ -112,16 +98,14 @@ export function InvoicesListPage() {
   return (
     <div>
       <PageHeader
-        title="Sales Invoices"
-        subtitle="Manage bills, GST invoices, and customer payment statuses"
+        title="Invoices"
+        subtitle="Every bill you have made, and what is still to be collected."
         actions={
           hasPermission('invoices:create') && (
-            <Link to="/sales/new">
-              <Button>
-                <FilePlus2 className="h-4 w-4" />
-                Create Invoice
-              </Button>
-            </Link>
+            <LinkButton to="/sales/new">
+              <Plus className="h-4 w-4" />
+              New invoice
+            </LinkButton>
           )
         }
       />
@@ -131,12 +115,19 @@ export function InvoicesListPage() {
         data={invoicesQ.data?.items ?? []}
         rowKey={(i) => i.id}
         isLoading={invoicesQ.isLoading}
+        error={invoicesQ.isError ? apiErrorMessage(invoicesQ.error) : null}
+        emptyTitle={search || status !== 'all' ? 'No bill found' : 'No bills yet'}
+        emptyMessage={
+          search || status !== 'all'
+            ? 'Try another name, number or status.'
+            : 'The bills you make are listed here, with the newest first.'
+        }
         search={search}
         onSearchChange={(v) => {
           setSearch(v);
           setPage(1);
         }}
-        searchPlaceholder="Search invoice #, customer name, or phone..."
+        searchPlaceholder="Search customer, bill no. or phone"
         pagination={invoicesQ.data?.pagination}
         onPageChange={setPage}
         filters={
@@ -144,17 +135,18 @@ export function InvoicesListPage() {
             <Select
               size="sm"
               searchable={false}
-              aria-label="Filter by status"
+              aria-label="Status"
               value={status}
               onChange={(e) => {
                 setStatus(e.target.value);
                 setPage(1);
               }}
             >
-              <option value="all">All Statuses</option>
+              <option value="all">Any status</option>
               <option value="draft">Draft</option>
-              <option value="finalized">Finalized (Unpaid)</option>
-              <option value="partially_paid">Partially Paid</option>
+              <option value="unpaid">Not paid</option>
+              <option value="late">Late</option>
+              <option value="partially_paid">Partly paid</option>
               <option value="paid">Paid</option>
               <option value="cancelled">Cancelled</option>
             </Select>

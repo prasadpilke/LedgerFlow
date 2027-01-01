@@ -11,6 +11,7 @@ const unitSchema = z.object({
   shortName: z.string().trim().min(1).max(20),
 });
 
+/** Routes of units such as PCS, BOX and KG. Small enough to need no service. */
 export function createUnitRouter(dbProvider: DatabaseProvider): Router {
   const router = Router();
   const service = new ProductService(dbProvider);

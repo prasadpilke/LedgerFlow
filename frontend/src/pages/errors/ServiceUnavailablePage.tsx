@@ -2,14 +2,15 @@ import { CloudOff } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { ErrorPageTemplate } from './ErrorPageTemplate';
 
+/** 503: the server cannot be reached. */
 export function ServiceUnavailablePage() {
   return (
     <ErrorPageTemplate
-      code="503 | Service Unavailable"
-      title="Service Temporarily Unavailable"
-      description="The application backend or database is temporarily unable to handle requests. Please retry shortly."
+      code="No answer"
+      title="LedgerFlow is not answering"
+      description="The server may just be starting up, which takes up to a minute. Try again shortly."
       icon={CloudOff}
-      actions={<Button onClick={() => window.location.reload()}>Retry Connection</Button>}
+      actions={<Button onClick={() => window.location.reload()}>Try again</Button>}
     />
   );
 }

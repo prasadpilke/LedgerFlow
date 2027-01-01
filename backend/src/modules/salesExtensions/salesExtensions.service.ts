@@ -1,5 +1,4 @@
-import crypto from 'node:crypto';
-import { and, desc, eq, isNull, lte } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lte, ne, sql } from 'drizzle-orm';
 import {
   customers,
   jobWorkOrders,
@@ -9,25 +8,77 @@ import {
   salesInvoices,
   suppliers,
 } from '../../database/schema.js';
-import type { DatabaseProvider } from '../../providers/interfaces.js';
+import type { AppDb, DatabaseProvider } from '../../providers/interfaces.js';
 import { writeAuditLog } from '../../utils/audit.js';
+import { addDays, assertNotBefore, assertNotFuture } from '../../utils/dateRules.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../../utils/errors.js';
-import { getFinancialYear, todayIsoDate } from '../../utils/money.js';
+import { gstStateCode } from '../../utils/gst.js';
+import { dec, getFinancialYear, todayIsoDate } from '../../utils/money.js';
 import { assertNotPeriodLocked } from '../../utils/periodLock.js';
 import { nextSequentialNumber } from '../../utils/sequences.js';
+import { portalUnit } from '../compliance/ewayPayload.js';
 import { SalesService } from '../sales/sales.service.js';
 import { InventoryService } from '../inventory/inventory.service.js';
 import { assertProductQuantities, assertProductsAccessible } from '../products/productAccess.js';
 
-function addFrequencyInterval(isoDate: string, frequency: string): string {
+/** `firstDay` is the day of the month it was set up for, so after a short month the 31st comes back. */
+function addFrequencyInterval(isoDate: string, frequency: string, firstDay: number): string {
+  if (frequency === 'weekly') return addDays(isoDate, 7);
   const d = new Date(`${isoDate.slice(0, 10)}T00:00:00Z`);
-  if (frequency === 'weekly') d.setUTCDate(d.getUTCDate() + 7);
-  else if (frequency === 'monthly') d.setUTCMonth(d.getUTCMonth() + 1);
-  else if (frequency === 'quarterly') d.setUTCMonth(d.getUTCMonth() + 3);
-  else d.setUTCFullYear(d.getUTCFullYear() + 1);
+  // A bill of the 31st falls on the last day of a shorter month, not in the month after it.
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + (frequency === 'monthly' ? 1 : frequency === 'quarterly' ? 3 : 12));
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(firstDay, lastDay));
   return d.toISOString().slice(0, 10);
 }
 
+interface RecurringInput {
+  scheduleName: string;
+  customerId: string;
+  frequency: 'weekly' | 'monthly' | 'quarterly' | 'yearly';
+  /** The first one, or when it is changed the next one. */
+  startDate: string;
+  endDate?: string | null;
+  autoFinalize?: boolean;
+  templatePayload: Record<string, unknown> & {
+    items: Array<{ productId: string; variantId?: string | null; loose?: boolean; quantity: number }>;
+  };
+}
+
+type Invoice = typeof salesInvoices.$inferSelect;
+type InvoiceItem = typeof salesInvoiceItems.$inferSelect;
+type Organization = typeof organizations.$inferSelect;
+
+const E_INVOICE_KINDS = ['tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment'];
+const FINISHED = ['finalized', 'partially_paid', 'paid'];
+const PIN_CODE = /^[1-9]\d{5}$/;
+
+/** What the e-invoice portal would refuse, each said as the thing to do about it. */
+function eInvoiceProblems(
+  org: Organization,
+  inv: Invoice,
+  items: Array<Pick<InvoiceItem, 'hsnSacSnapshot'>>,
+  buyerPin: string | null,
+): string[] {
+  const isExport = inv.docType === 'export_tax';
+  const problems: string[] = [];
+  if (!org.gstin) problems.push('Add your GSTIN under Business settings');
+  if (!org.addressLine1 || !org.city) problems.push('Add your address and city under Business settings');
+  if (!PIN_CODE.test(org.pinCode?.trim() ?? '')) problems.push('Add your PIN code under Business settings');
+  if (!isExport) {
+    if (!inv.customerGstinSnapshot) problems.push('The bill has no GSTIN of the customer');
+    if (!inv.billingAddressSnapshot) problems.push('The bill has no address of the customer');
+    if (!PIN_CODE.test(buyerPin?.trim() ?? '')) problems.push('The customer has no PIN code');
+    if (!gstStateCode({ state: inv.placeOfSupply })) problems.push('The bill has no place of supply');
+  }
+  if (items.some((it) => !/^(\d{4}|\d{6}|\d{8})$/.test(it.hsnSacSnapshot ?? ''))) {
+    problems.push('An item has no HSN or SAC code of 4, 6 or 8 digits');
+  }
+  return problems;
+}
+
+/** Repeat invoices, goods sent out for job work, and the file for an e-invoice. */
 export class SalesExtensionsService {
   private readonly salesService: SalesService;
   private readonly inventoryService: InventoryService;
@@ -54,33 +105,37 @@ export class SalesExtensionsService {
             isNull(recurringSchedules.deletedAt),
           ),
         )
-        .orderBy(desc(recurringSchedules.createdAt));
+        // Running ones first, and of those the one that is due first.
+        .orderBy(
+          sql`CASE ${recurringSchedules.status} WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END`,
+          asc(recurringSchedules.nextRunDate),
+        );
     });
   }
 
-  async createRecurring(
-    organizationId: string,
-    userId: string,
-    input: {
-      scheduleName: string;
-      customerId?: string | null;
-      frequency: 'weekly' | 'monthly' | 'quarterly' | 'yearly';
-      startDate: string;
-      endDate?: string | null;
-      autoFinalize?: boolean;
-      templatePayload: Record<string, unknown> & {
-        items: Array<{ productId: string; quantity: number }>;
-      };
-    },
-  ) {
+  private async assertRecurring(tx: AppDb, organizationId: string, input: RecurringInput) {
+    assertNotBefore('endDate', 'The last date', input.endDate ?? undefined, input.startDate, 'first date');
+    const [buyer] = await tx
+      .select({ name: customers.name, status: customers.status })
+      .from(customers)
+      .where(and(eq(customers.id, input.customerId), eq(customers.organizationId, organizationId)));
+    if (!buyer) throw new NotFoundError('Customer not found');
+    if (buyer.status !== 'active') {
+      throw new ConflictError(`${buyer.name} is archived. Bring this customer back first`);
+    }
+    await assertProductsAccessible(tx, organizationId, input.templatePayload.items);
+    await assertProductQuantities(tx, organizationId, input.templatePayload.items);
+  }
+
+  async createRecurring(organizationId: string, userId: string, input: RecurringInput) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      await assertProductQuantities(tx, organizationId, input.templatePayload.items);
+      await this.assertRecurring(tx, organizationId, input);
       const [created] = await tx
         .insert(recurringSchedules)
         .values({
           organizationId,
           scheduleName: input.scheduleName,
-          customerId: input.customerId ?? null,
+          customerId: input.customerId,
           frequency: input.frequency,
           startDate: input.startDate,
           nextRunDate: input.startDate,
@@ -104,6 +159,54 @@ export class SalesExtensionsService {
     });
   }
 
+  /** Changes everything but the status. `startDate` is when the next one is due. */
+  async updateRecurring(
+    organizationId: string,
+    userId: string,
+    scheduleId: string,
+    input: RecurringInput,
+  ) {
+    return this.dbProvider.withTenant(organizationId, async (tx) => {
+      const mine = and(
+        eq(recurringSchedules.id, scheduleId),
+        eq(recurringSchedules.organizationId, organizationId),
+        isNull(recurringSchedules.deletedAt),
+      );
+      const [sched] = await tx.select().from(recurringSchedules).where(mine).limit(1).for('update');
+      if (!sched) throw new NotFoundError('This repeat invoice was not found');
+      if (sched.status === 'completed') {
+        throw new ConflictError('This repeat invoice was stopped for good. Make a new one');
+      }
+      await this.assertRecurring(tx, organizationId, input);
+      const [updated] = await tx
+        .update(recurringSchedules)
+        .set({
+          scheduleName: input.scheduleName,
+          customerId: input.customerId,
+          frequency: input.frequency,
+          // The day of the month comes from the start date, so it only moves with a new due date.
+          ...(input.startDate === sched.nextRunDate
+            ? {}
+            : { startDate: input.startDate, nextRunDate: input.startDate }),
+          endDate: input.endDate ?? null,
+          autoFinalize: Boolean(input.autoFinalize),
+          templatePayload: input.templatePayload,
+          updatedAt: new Date(),
+        })
+        .where(mine)
+        .returning();
+      await writeAuditLog(tx, {
+        organizationId,
+        userId,
+        action: 'recurring.updated',
+        entityType: 'recurring_schedule',
+        entityId: scheduleId,
+        metadata: { scheduleName: input.scheduleName },
+      });
+      return updated;
+    });
+  }
+
   async updateRecurringStatus(
     organizationId: string,
     scheduleId: string,
@@ -117,10 +220,11 @@ export class SalesExtensionsService {
           and(
             eq(recurringSchedules.id, scheduleId),
             eq(recurringSchedules.organizationId, organizationId),
+            ne(recurringSchedules.status, 'completed'),
           ),
         )
         .returning();
-      if (!updated) throw new NotFoundError('Recurring schedule not found');
+      if (!updated) throw new NotFoundError('This repeat invoice was not found, or it was stopped for good');
       return updated;
     });
   }
@@ -137,15 +241,21 @@ export class SalesExtensionsService {
             isNull(recurringSchedules.deletedAt),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .for('update');
       if (!sched) throw new NotFoundError('Recurring schedule not found');
       if (sched.status === 'completed') {
         throw new ConflictError('Schedule has already completed');
+      }
+      if (sched.status === 'paused') {
+        throw new ConflictError('This repeat invoice is paused. Start it again first');
       }
 
       const payload = (sched.templatePayload || {}) as {
         items?: Array<{
           productId: string;
+          variantId?: string | null;
+          loose?: boolean;
           quantity: number;
           unitPrice?: number;
           taxRate?: number;
@@ -163,12 +273,16 @@ export class SalesExtensionsService {
         warehouseId: payload.warehouseId,
         invoiceDate: todayIsoDate(),
         paymentTerms: payload.paymentTerms,
-        notes: payload.notes || `Auto-billed from ${sched.scheduleName}`,
+        notes: payload.notes || sched.scheduleName,
         items: payload.items,
         finalizeImmediately: sched.autoFinalize,
       });
 
-      const nextDate = addFrequencyInterval(sched.nextRunDate, sched.frequency);
+      const nextDate = addFrequencyInterval(
+        sched.nextRunDate,
+        sched.frequency,
+        Number(String(sched.startDate).slice(8, 10)),
+      );
       const nextStatus =
         sched.endDate && nextDate > String(sched.endDate) ? 'completed' : sched.status;
 
@@ -242,6 +356,7 @@ export class SalesExtensionsService {
         productId?: string;
         itemName: string;
         quantity: number;
+        unit?: string;
         unitCost?: number;
         remarks?: string;
       }>;
@@ -249,6 +364,8 @@ export class SalesExtensionsService {
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
       const issueDate = input.issueDate || todayIsoDate();
+      assertNotFuture('issueDate', 'The date', issueDate);
+      assertNotBefore('expectedReturnDate', 'Back by', input.expectedReturnDate, issueDate, 'day it left');
       await assertNotPeriodLocked(tx, organizationId, issueDate);
       if (input.warehouseId) {
         await this.inventoryService.assertWarehouseAccess(tx, organizationId, input.warehouseId);
@@ -266,8 +383,9 @@ export class SalesExtensionsService {
         ),
       );
 
-      let partyName = 'External Job Worker';
-      if (input.partyType === 'customer' && input.customerId) {
+      let partyName: string;
+      if (input.partyType === 'customer') {
+        if (!input.customerId) throw new BadRequestError('Choose the customer');
         const [c] = await tx
           .select({ name: customers.name })
           .from(customers)
@@ -275,7 +393,8 @@ export class SalesExtensionsService {
           .limit(1);
         if (!c) throw new NotFoundError('Customer not found');
         partyName = c.name;
-      } else if (input.supplierId) {
+      } else {
+        if (!input.supplierId) throw new BadRequestError('Choose the supplier');
         const [s] = await tx
           .select({ name: suppliers.name })
           .from(suppliers)
@@ -348,10 +467,11 @@ export class SalesExtensionsService {
             eq(jobWorkOrders.id, id),
             eq(jobWorkOrders.organizationId, organizationId),
             isNull(jobWorkOrders.deletedAt),
+            inArray(jobWorkOrders.status, ['open', 'in_process']),
           ),
         )
         .returning();
-      if (!updated) throw new NotFoundError('Job work order not found');
+      if (!updated) throw new ConflictError('This job work is already finished or cancelled');
       return updated;
     });
   }
@@ -367,50 +487,64 @@ export class SalesExtensionsService {
         .limit(1);
 
       const invoices = await tx
-        .select()
+        .select({ inv: salesInvoices, buyerPin: customers.pinCode })
         .from(salesInvoices)
+        .leftJoin(customers, eq(customers.id, salesInvoices.customerId))
         .where(
           and(
             eq(salesInvoices.organizationId, organizationId),
             isNull(salesInvoices.deletedAt),
+            inArray(salesInvoices.docType, E_INVOICE_KINDS),
+            // A counter bill only needs one when the buyer has a GSTIN.
+            sql`(${salesInvoices.docType} <> 'pos_bill' OR ${salesInvoices.customerGstinSnapshot} IS NOT NULL)`,
+            inArray(salesInvoices.status, FINISHED),
+            eq(salesInvoices.gstApplicable, true),
           ),
         )
         .orderBy(desc(salesInvoices.invoiceDate), desc(salesInvoices.createdAt))
         .limit(150);
 
-      const eligible = invoices.filter(
-        (inv) =>
-          ['tax_invoice', 'pos_bill', 'export_tax', 'sales_adjustment'].includes(inv.docType) &&
-          ['finalized', 'partially_paid', 'paid'].includes(inv.status),
-      );
-
-      const enriched = await Promise.all(
-        eligible.map(async (inv) => {
-          const items = await tx
-            .select()
+      const items = invoices.length
+        ? await tx
+            .select({ invoiceId: salesInvoiceItems.invoiceId, hsnSacSnapshot: salesInvoiceItems.hsnSacSnapshot })
             .from(salesInvoiceItems)
-            .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, inv.id)));
-          const errors: string[] = [];
-          if (!org?.gstin) errors.push('Business GSTIN missing in Settings');
-          if (!org?.state) errors.push('Supplier State missing in Business Profile');
-          if (inv.docType !== 'export_tax' && !inv.customerGstinSnapshot) {
-            errors.push('Buyer GSTIN missing for B2B e-Invoice');
-          }
-          if (!inv.placeOfSupply) errors.push('Place of Supply state missing');
-          if (items.some((it) => !it.hsnSacSnapshot)) {
-            errors.push('One or more line items are missing HSN/SAC code');
-          }
-          return {
-            ...inv,
-            itemCount: items.length,
-            validationErrors: errors,
-            isEligibleValid: errors.length === 0,
-          };
-        }),
-      );
+            .where(
+              and(
+                eq(salesInvoiceItems.organizationId, organizationId),
+                inArray(salesInvoiceItems.invoiceId, invoices.map(({ inv }) => inv.id)),
+              ),
+            )
+        : [];
+
+      const enriched = invoices.map(({ inv, buyerPin }) => {
+        const own = items.filter((it) => it.invoiceId === inv.id);
+        const problems = eInvoiceProblems(org, inv, own, buyerPin);
+        return { ...inv, itemCount: own.length, validationErrors: problems, isEligibleValid: problems.length === 0 };
+      });
 
       return { items: enriched };
     });
+  }
+
+  /** The bill, when it is a kind that needs an e-invoice and it is finished. */
+  private async eInvoiceBill(tx: AppDb, organizationId: string, invoiceId: string) {
+    const [found] = await tx
+      .select({ inv: salesInvoices, buyerPin: customers.pinCode })
+      .from(salesInvoices)
+      .leftJoin(customers, eq(customers.id, salesInvoices.customerId))
+      .where(
+        and(
+          eq(salesInvoices.id, invoiceId),
+          eq(salesInvoices.organizationId, organizationId),
+          isNull(salesInvoices.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!found) throw new NotFoundError('Invoice not found');
+    if (!E_INVOICE_KINDS.includes(found.inv.docType) || !FINISHED.includes(found.inv.status)) {
+      throw new ConflictError('An e-invoice is only for a finished invoice');
+    }
+    return found;
   }
 
   async getNicEInvoiceJson(organizationId: string, invoiceId: string) {
@@ -420,29 +554,27 @@ export class SalesExtensionsService {
         .from(organizations)
         .where(eq(organizations.id, organizationId))
         .limit(1);
-      const [inv] = await tx
-        .select()
-        .from(salesInvoices)
-        .where(
-          and(
-            eq(salesInvoices.id, invoiceId),
-            eq(salesInvoices.organizationId, organizationId),
-            isNull(salesInvoices.deletedAt),
-          ),
-        )
-        .limit(1);
-      if (!inv) throw new NotFoundError('Invoice not found');
+      const { inv, buyerPin } = await this.eInvoiceBill(tx, organizationId, invoiceId);
 
       const items = await tx
         .select()
         .from(salesInvoiceItems)
-        .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, inv.id)));
+        .where(and(eq(salesInvoiceItems.organizationId, organizationId), eq(salesInvoiceItems.invoiceId, inv.id)))
+        .orderBy(asc(salesInvoiceItems.lineNo));
+      const problems = eInvoiceProblems(org, inv, items, buyerPin);
+      if (problems.length > 0) throw new BadRequestError(`${problems.join('. ')}.`);
+
+      const isExport = inv.docType === 'export_tax';
+      const code = (stateCode: number | null) => String(stateCode ?? '').padStart(2, '0');
+      // The discount of a line is already out of its taxable amount, so only the one on the whole bill is left.
+      const billDiscount = items.reduce((left, it) => left.minus(dec(it.discountAmount)), dec(inv.discountAmount));
+      const charges = dec(inv.shippingCharges).plus(dec(inv.packagingCharges)).plus(dec(inv.additionalCharges));
 
       return {
         Version: '1.1',
         TranDtls: {
           TaxSch: 'GST',
-          SupTyp: inv.docType === 'export_tax' ? 'EXPWP' : 'B2B',
+          SupTyp: !isExport ? 'B2B' : dec(inv.taxAmount).gt(0) ? 'EXPWP' : 'EXPWOP',
           RegRev: 'N',
           IgstOnIntra: 'N',
         },
@@ -452,30 +584,43 @@ export class SalesExtensionsService {
           Dt: inv.invoiceDate.split('-').reverse().join('/'),
         },
         SellerDtls: {
-          Gstin: org?.gstin || '',
-          LglNm: org?.name || '',
-          Addr1: org?.addressLine1 || '',
-          Loc: org?.city || '',
-          Pin: Number(org?.pinCode || 0) || 100001,
-          Stcd: org?.gstin ? org.gstin.slice(0, 2) : '29',
+          Gstin: org.gstin,
+          LglNm: org.name,
+          Addr1: org.addressLine1,
+          Loc: org.city,
+          Pin: Number(org.pinCode),
+          Stcd: code(gstStateCode(org)),
         },
-        BuyerDtls: {
-          Gstin: inv.customerGstinSnapshot || (inv.docType === 'export_tax' ? 'URP' : ''),
-          LglNm: inv.customerNameSnapshot,
-          Pos: inv.customerGstinSnapshot ? inv.customerGstinSnapshot.slice(0, 2) : '29',
-          Addr1: inv.billingAddressSnapshot || inv.placeOfSupply || '',
-          Loc: inv.customerStateSnapshot || inv.placeOfSupply || '',
-          Stcd: inv.customerGstinSnapshot ? inv.customerGstinSnapshot.slice(0, 2) : '29',
-        },
+        // For a buyer abroad the portal wants these fixed values.
+        BuyerDtls: isExport
+          ? {
+              Gstin: 'URP',
+              LglNm: inv.customerNameSnapshot,
+              Pos: '96',
+              Addr1: inv.billingAddressSnapshot || inv.customerNameSnapshot,
+              Loc: inv.customerStateSnapshot || 'Outside India',
+              Pin: 999999,
+              Stcd: '96',
+            }
+          : {
+              Gstin: inv.customerGstinSnapshot,
+              LglNm: inv.customerNameSnapshot,
+              Pos: code(gstStateCode({ state: inv.placeOfSupply })),
+              Addr1: inv.billingAddressSnapshot,
+              Loc: inv.customerStateSnapshot || inv.placeOfSupply,
+              Pin: Number(buyerPin),
+              Stcd: code(gstStateCode({ gstin: inv.customerGstinSnapshot })),
+            },
         ItemList: items.map((it, idx) => ({
           SlNo: String(idx + 1),
           PrdDesc: it.productNameSnapshot,
-          IsServc: 'N',
-          HsnCd: it.hsnSacSnapshot || '9999',
+          // Codes of services start with 99.
+          IsServc: it.hsnSacSnapshot?.startsWith('99') ? 'Y' : 'N',
+          HsnCd: it.hsnSacSnapshot,
           Qty: Number(it.quantity),
-          Unit: it.unitNameSnapshot.toUpperCase(),
+          Unit: portalUnit(it.unitNameSnapshot),
           UnitPrice: Number(it.unitPrice),
-          TotAmt: Number(it.taxableAmount) + Number(it.discountAmount),
+          TotAmt: dec(it.taxableAmount).plus(dec(it.discountAmount)).toNumber(),
           Discount: Number(it.discountAmount),
           AssAmt: Number(it.taxableAmount),
           GstRt: Number(it.taxRate),
@@ -489,7 +634,9 @@ export class SalesExtensionsService {
           CgstVal: Number(inv.cgstAmount),
           SgstVal: Number(inv.sgstAmount),
           IgstVal: Number(inv.igstAmount),
-          Discount: Number(inv.discountAmount),
+          Discount: billDiscount.toNumber(),
+          OthChrg: charges.toNumber(),
+          RndOffAmt: Number(inv.roundOff),
           TotInvVal: Number(inv.grandTotal),
         },
       };
@@ -500,40 +647,29 @@ export class SalesExtensionsService {
     organizationId: string,
     userId: string,
     invoiceId: string,
-    input: { irn?: string; ackNumber?: string; signedQr?: string },
+    input: { irn: string; ackNumber: string },
   ) {
     return this.dbProvider.withTenant(organizationId, async (tx) => {
-      const [inv] = await tx
-        .select()
+      const { inv } = await this.eInvoiceBill(tx, organizationId, invoiceId);
+      const [other] = await tx
+        .select({ number: salesInvoices.invoiceNumber })
         .from(salesInvoices)
         .where(
           and(
-            eq(salesInvoices.id, invoiceId),
             eq(salesInvoices.organizationId, organizationId),
-            isNull(salesInvoices.deletedAt),
+            eq(salesInvoices.irn, input.irn),
+            ne(salesInvoices.id, inv.id),
           ),
         )
         .limit(1);
-      if (!inv) throw new NotFoundError('Invoice not found');
-
-      const irnHash =
-        input.irn?.trim() ||
-        crypto
-          .createHash('sha256')
-          .update(`${organizationId}:${inv.invoiceNumber}:${inv.invoiceDate}`)
-          .digest('hex');
-      const ackNo = input.ackNumber?.trim() || String(Math.floor(100000000000 + Math.random() * 899999999999));
-      const signedQr =
-        input.signedQr?.trim() ||
-        `NIC-EINV|${inv.invoiceNumber}|IRN:${irnHash.slice(0, 16)}|TOTAL:${inv.grandTotal}`;
+      if (other) throw new ConflictError(`This IRN is already saved on ${other.number}`);
 
       const [updated] = await tx
         .update(salesInvoices)
         .set({
-          irn: irnHash,
-          ackNumber: ackNo,
+          irn: input.irn,
+          ackNumber: input.ackNumber,
           ackDate: new Date(),
-          signedQr,
           eInvoiceStatus: 'generated',
           updatedAt: new Date(),
         })
@@ -546,7 +682,7 @@ export class SalesExtensionsService {
         action: 'einvoice.irn_recorded',
         entityType: 'sales_invoice',
         entityId: inv.id,
-        metadata: { invoiceNumber: inv.invoiceNumber, irn: irnHash },
+        metadata: { invoiceNumber: inv.invoiceNumber, irn: input.irn },
       });
 
       return updated;
